@@ -984,6 +984,40 @@ def suspected_weeks(since, now):
     return max(1, math.ceil((t - since) / (7 * 86400)))
 
 
+STANDING_ANSWERS = {
+    "flaky_on_retry": "**Flaky on retry**: a gate that failed and passed on its one retry is green, recorded as flaky; "
+                      "flaky again in the same round, it is ledgered as a known issue and still does not block.",
+    "records_only_authorship": "**Records-only authorship**: a block only about which step wrote a records-only change "
+                               "(the ledger, the README Ports block, gate records, a generated Port CI workflow) is kept "
+                               "when the content is correct, and the step retried with `--allow`.",
+    "s2_at_version": "**S2 at the version being worked**: the fix job runs, then the re-check, instead of a stop; the "
+                     "round stops only when the fixer cannot fix it, and says why.",
+    "tooling_gap": "**Tooling gap**: a gate the round's own tooling cannot run counts as passed when the same gate passed "
+                   "at a lower version this round, the version's own gates are green and nothing the gate tests ships "
+                   "this round; recorded as a tooling gap.",
+}
+
+
+def settings_lines(f):
+    """The plan's lines for a fork's own settings in .github/weekly-plan.json (#356): where its gates run (`gates`)
+    and the standing answers the round takes itself (`standing_answers`). [] when the owner set neither: MMVU's default
+    (the round asks) stands, and the plan says nothing new."""
+    sa = f.get("standing_answers") if isinstance(f.get("standing_answers"), dict) else {}
+    on = [k for k in STANDING_ANSWERS if sa.get(k) is True]
+    gates = f.get("gates")
+    if not on and gates in (None, "local"):
+        return []
+    out = []
+    if gates == "ci":
+        out.append("- **Gates**: Gate A runs on the round's machine; Gate B's and Gate C's gate of record is the "
+                   "version's PR CI (`gates: ci`).")
+    if on:
+        out.append("- **Standing answers** the round takes itself, each listed with its evidence in the closing comment "
+                   "(set in `standing_answers`; remove one to have the round ask again):")
+        out += [f"  - {STANDING_ANSWERS[k]}" for k in on]
+    return out
+
+
 def render_plan(inp):
     """PLAN-INPUT (tools/weekly-plan.py) -> {"title", "body", "decision_needed"}."""
     forks = inp["forks"]
@@ -1105,6 +1139,9 @@ def render_plan(inp):
         sh = f.get("shared")
         if sh is not None:           # a version-branch fork only (weekly-plan.py cascade): a single-version plan stays as it was
             lines += ["", "### Adopt MMVU's shared code", ""] + shared_lines(repo, sh, padopt.get(repo, {}))
+        settings = settings_lines(f)
+        if settings:                 # only a fork whose owner set them: every other plan stays as it was
+            lines += ["", "### How the round decides for this fork", ""] + settings
         lines += ["", "### Decisions", ""]
         c = f.get("cascade")
         decs = []
@@ -2706,8 +2743,8 @@ def self_check():
             push = tpl[tpl.index("  push:"):tpl.index("  pull_request:")].replace("{{RECORDS_IGNORE}}", "")
             m = re.search(r"paths-ignore: (\[.*\])", push)
             ignore = json.loads(m.group(1)) if m else []
-            expect(ignore == [".port/KNOWN-ISSUES.json", ".port/*/KNOWN-ISSUES.json", "README.md"],
-                   f"Port CI's push trigger paths-ignores the ledgers and the root README: {ignore}")
+            expect(ignore == [".port/KNOWN-ISSUES.json", ".port/*/KNOWN-ISSUES.json", ".port/ROUND-STATE.json", "README.md"],
+                   f"Port CI's push trigger paths-ignores the ledgers, the round's saved state and the root README: {ignore}")
             ignored = lambda f: any(gh_glob(p).match(f) for p in ignore)
             expect(all(ignored(f) for f in (".port/KNOWN-ISSUES.json", ".port/examplemod/KNOWN-ISSUES.json", "README.md"))
                    and not any(ignored(f) for f in ("src/main/resources/README.md", "docs/README.md", "build.gradle",
@@ -2965,6 +3002,19 @@ def plan_untaken_check(expect, cli):
     expect("Could not preview merging" in res["body"] and "Could not preview" not in render_plan(sv0)["body"]
            and (h(res), h(fr), h(render_plan(sv0))) == ("203729606498decb", "af5159d1b42a19c3", "c89dbadcd674ba25"),
            f"a single-version fork's plan and frozen input are unchanged: {(h(res), h(fr), h(render_plan(sv0)))}")
+    # #356: a fork's own settings (`gates`, `standing_answers` in .github/weekly-plan.json) are shown in its plan; a fork
+    # with none (above, pinned byte for byte) shows nothing new, and the frozen input reads the same either way
+    on = json.loads(json.dumps(sv))
+    on["forks"][0].update(gates="ci", standing_answers={"flaky_on_retry": True, "tooling_gap": True,
+                                                        "s2_at_version": False})
+    ron = render_plan(on)["body"]
+    sec = ron.split("### How the round decides for this fork", 1)[-1].split("###", 1)[0]
+    expect("### How the round decides for this fork" in ron and "Gate B's and Gate C's gate of record is the version's PR CI"
+           in sec and "**Flaky on retry**" in sec and "**Tooling gap**" in sec and "S2 at the version" not in sec
+           and "Records-only" not in sec
+           and h(read_plan({"number": 3, "body": ron}, [], lambda w: True, "2026-10-21T16:00:00+00:00")) == h(fr)
+           and settings_lines({"gates": "local", "standing_answers": {}}) == [],
+           f"#356: the plan shows a fork's own settings, and only those it set: {sec}")
     pr_ = res["body"].split("## After the round: promote what you played", 1)
     expect(len(pr_) == 2 and DATA_BEGIN in pr_[1] and "comment `/promote` here" in pr_[1]
            and "`/promote 1.21.1 26.3`" in pr_[1] and "Only @someone may" in pr_[1],

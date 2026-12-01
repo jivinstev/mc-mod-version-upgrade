@@ -11,6 +11,8 @@
     python3 tools/round.py resume [--state ...]                  # after a restart: reap dead steps, re-list jobs
     python3 tools/round.py retry  ID [--why TEXT] [--allow] [--state ...]   # a blocked item again, after the owner answered
     python3 tools/round.py waive  ID --signature TEXT [--why TEXT] [--state ...]   # a gate's tooling gap, one route and signature
+    python3 tools/round.py adopt  --plan OWNER/REPO#N --fork OWNER/REPO=DIR ... [--round-dir D]   # another session's round
+    python3 tools/round.py close-anyway --from-record --plan OWNER/REPO#N --fork OWNER/REPO ... [--dry-run]
     python3 tools/round.py gate   [--state ...] -- COMMAND ...   # run a full gate run under the machine's one-gate lock
     python3 tools/round.py --self-check
 
@@ -1163,6 +1165,7 @@ def cmd_init(a):
     print(f"round: {len(items)} item(s) for {len(forks)} fork(s) ("
           + ", ".join(f"{s}: {F['kind']}" + (f" {F['base']}..{F['versions'][-1]}" if F["versions"] else "")
                       for s, F in forks.items()) + f") -> {state}")
+    publish_state(state, force=True, say=print)      # #357: any session that can push to the forks can adopt it
     print(f"round: next: python3 {TOOLS / 'round.py'} drive --state {state}")
     return 0
 
@@ -1431,7 +1434,9 @@ SUMMARY_FORMAT = (f"Write your summary, at most {SUMMARY_LINES} lines, to {{summ
                   "\"failure\": ..., \"visibility\": ..., \"reach\": ..., \"workaround\": \"yes|no\", \"lowest\": \"<version>\"[, "
                   "\"fixed\": \"<sha>\"][, \"files\": [...]]}}` (one JSON line per NEW defect -- not in the fork's "
                   ".port/KNOWN-ISSUES.json -- with the rubric's values (known-issues.py add --help); the driver adds it to "
-                  "the ledger and commits it, `fixed` only when you fixed it here, its commit), `commit: <sha> <subject>`; then what changed, the gate verdicts and the open rows. Never "
+                  "the ledger and commits it, `fixed` only when you fixed it here, its commit), `commit: <sha> <subject>`, "
+                  "`authorship: <path>` (RESULT: blocked ONLY about which step wrote that records-only file -- the "
+                  "ledger, README.md, a .port/ record, a generated Port CI workflow -- one line per file); then what changed, the gate verdicts and the open rows. Never "
                   "paste logs or diffs into it. Your final reply is only that file's path.")
 # By default (not with MMVU_ROUND_REUSE=0): the summary ends with this line, written last, so drive --follow records it as soon as it is there
 # instead of after SUMMARY_SETTLE (measured, round #129: 60-80 s a job); a summary without it is waited for as before
@@ -1604,7 +1609,10 @@ FIX_HINT = {
     "merge": "The merge or its push run failed: keep-current Run step 6's rule (one re-run of a job that failed before "
              "any gate body; anything else is reported as blocking: RESULT: blocked).",
     "release": "The release run failed: Run step 6's rule (one re-run of a job that failed before any gate body; else "
-               "RESULT: blocked with the failing job's summary line). Never promote.",
+               "RESULT: blocked with the failing job's summary line). Never promote. Never commit (#344): the release "
+               "acts on the merged sha, which a commit cannot change -- a code fix you would make is a `finding:` line "
+               "(the round files it as a known issue fixed through the default branch next round); a commit you make is "
+               "held back and listed, never released. A pass on a re-run of the same tree is recorded as flaky.",
     "repin": "The re-pin failed: keep-current \"A fork with version branches\" step 5 (layer-deps.py resolve "
              "--port-release, fork-branches.py ci --target <v> --modid ID --run; a version branch of several mods: "
              "no --modid). A failed after_repin command is the fork's own: fix its cause in the fork's checkout.",
@@ -1728,7 +1736,7 @@ def job_task(st, it):
                 "version and the mechanical-merge share (step 6).",
                 "Add the `### Lessons for the migrator` table (step 6; a `| none | | | |` row when there is none).",
                 *harvest_lines(st), *hand_repin_lines(st), *kit_lines(st), *disproved_lines(st), *filing_lines(st),
-                *waiver_lines(st),
+                *waiver_lines(st), *standing_lines(st), *release_lines(st), *upstream_lines(st),
                 "Close the issue (state completed) only when every item in status is ok, skipped or a blocked item "
                 "that waits on the owner and is named in the comment; a round that stopped leaves it open (step 5).",
                 *trial_lines(st),
@@ -1840,10 +1848,14 @@ def job_task(st, it):
                 "at S3/S4 that the plan left unticked does not block and is not this round's to fix: leave it, name its "
                 "ID in the summary. A row the ledger does not have yet is a new finding: fix it when the fix is small "
                 "and local (its `finding:` line with \"fixed\"), else leave it -- the re-checker grades and ledgers what is left.",
+                *([f"Fix these S2 findings at {v} now (the fork's standing answer: an S2 at the version being worked "
+                   f"is fixed in this round): {'; '.join(it['regressions'])}. A commit each with its `fixed:` line; the "
+                   "re-check follows, and what it still finds goes to the owner."]
+                  if it.get("regressions") and it.get("note", "").startswith("runs (standing answer") else []),
                 *([f"The re-check found this round's own fix commits caused: {'; '.join(it['regressions'])}. Fix "
                    "each first, narrowly (the smallest change that keeps what the fix was for), a commit each with its "
                    "`fixed:` line; a second re-check follows, and anything it still finds goes to the owner."]
-                  if it.get("regressions") else []),
+                  if it.get("regressions") and not it.get("note", "").startswith("runs (standing answer") else []),
                 f"Acceptance: each blocking row fixed and committed on {br} (the rest named), or RESULT: blocked with why."]
     if s == "recheck":
         return [f"You are a FRESH RE-CHECKER of {it['fork']} {v} (neither the reviewer nor the fixer): re-check only the "
@@ -2063,11 +2075,38 @@ def drop_regen_only(d, branch):
     return True
 
 
+def over_state(d, branch):
+    """#357: when origin's `branch` holds commits the local one lacks that change only the round's saved state
+    (ROUND_STATE_PATH, the driver's own commits) while the local one has commits of its own, the local commits are put
+    on top of origin's (a rebase, in the branch's worktree or a throwaway one), so neither is lost. -> True when it
+    rebased."""
+    theirs = git(d, "rev-list", f"refs/heads/{branch}..origin/{branch}").stdout.split()
+    mine = git(d, "rev-list", f"origin/{branch}..refs/heads/{branch}").stdout.split()
+    if not (theirs and mine):
+        return False
+    if set(git(d, "diff", "--name-only", f"refs/heads/{branch}...origin/{branch}").stdout.split()) - {ROUND_STATE_PATH}:
+        return False
+    wt, tmp = worktree_of(d, branch), None
+    if not wt:
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="over-state-"))
+        wt = tmp / "wt"
+        git(d, "worktree", "add", "-q", str(wt), branch, check=True)
+    try:
+        git(wt, "rebase", "-q", f"origin/{branch}", check=True)
+    finally:
+        if tmp:
+            git(d, "worktree", "remove", "--force", str(wt))
+            shutil.rmtree(tmp, ignore_errors=True)
+    return True
+
+
 def ff_local(d, branch):
     """The local branch fast-forwarded to origin's (after a merge), wherever it is checked out; a local workflow
-    regeneration origin no longer needs is dropped first (drop_regen_only)."""
+    regeneration origin no longer needs is dropped first (drop_regen_only); local commits over a saved round state on
+    origin are put on top of it (over_state)."""
     git(d, "fetch", "-q", "origin", branch, check=True)
     drop_regen_only(d, branch)
+    over_state(d, branch)
     wt = worktree_of(d, branch)
     if wt:
         git(wt, "merge", "-q", "--ff-only", f"origin/{branch}", check=True)
@@ -2079,8 +2118,11 @@ def ff_local(d, branch):
 
 
 def push_ahead(d, branch):
-    """Push `branch` when it holds commits origin's lacks -- whether this run made them or an interrupted one did."""
+    """Push `branch` when it holds commits origin's lacks -- whether this run made them or an interrupted one did. When
+    origin moved only by the driver's saved round state (ROUND_STATE_PATH, #357), the local commits are put on top of
+    it first: the head's own pushes never lose to the state copy."""
     git(d, "fetch", "-q", "origin", branch, check=True)
+    over_state(d, branch)
     if git(d, "rev-list", f"origin/{branch}..refs/heads/{branch}").stdout.strip():
         r = git(d, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
         if r.returncode:
@@ -2904,7 +2946,7 @@ def code_changes(d, a, b):
     wfs = None
     # --no-renames: a file moved onto a record path is its deletion (code) plus a record, never a record alone
     for f in git(d, "diff", "--name-only", "--no-renames", a, b, check=True).stdout.splitlines():
-        if RECORD_MD.match(f) or f.endswith("KNOWN-ISSUES.json") and f.startswith(".port/"):
+        if RECORD_MD.match(f) or f.endswith("KNOWN-ISSUES.json") and f.startswith(".port/") or f == ROUND_STATE_PATH:
             continue
         if f == "README.md" and strip_ports(blob(d, a, f)) == strip_ports(blob(d, b, f)):
             continue
@@ -3112,8 +3154,9 @@ def t_gates(st, it, log):
             # fork-port --gates ab: 17 = A/B green with no Gate C on record (none is run here: the PR's CI is the gate of
             # record), 18 = A/B green over a Gate C record whose done list is open; both are this step's green. A branch
             # whose Gate C records are only its Port CI releases (no local GATES.md) always exits 17 (round of 2026-11-26)
+            b_ci = gates_in_ci(st, it["fork"])     # #356: Gate B's gate of record is the PR's CI too (the fork's setting)
             reused, why = fb.ab_reusable(F["dir"], d, v, st.data["frozen"], ok=CI_RECORD_AB_OK) if fb.reuse_on() and not seg_ids(
-                st, it, ("depgate",)) else (None, None)
+                st, it, ("depgate",)) and not b_ci else (None, None)
             if why:
                 say_to(log)(f"round: gates: A/B runs: {why}")
             if reused:
@@ -3122,16 +3165,20 @@ def t_gates(st, it, log):
             else:
                 try:
                     r_ = heavy_sh(st, it, gate_run_cmd(d, v, "measure", st.data["frozen"], gates="ab"), log,
-                                  run=gate_sh, ok=CI_RECORD_AB_OK)
+                                  run=gate_sh, ok=CI_RECORD_AB_OK, **({"env": gate_b_ci_env()} if b_ci else {}))
                 except (StepError, Blocked):
                     fb.drop_ab_green(F["dir"], v)        # red: a retry never reuses an older green
                     raise
-                fb.note_ab_green(F["dir"], d, v, st.data["frozen"], r_.returncode)
+                if not b_ci:                             # an A-only run is no A/B record to reuse
+                    fb.note_ab_green(F["dir"], d, v, st.data["frozen"], r_.returncode)
             c = commit_paths(d, [f".port/{v}"], f"Gate records for {v} (keep-current round)")
-            return ("build and Gate A/B green" + (f" (reused from {reused['commit'][:12]})" if reused else "")
-                    + "; Gate C is the PR's CI (the gate of record)"
-                    + (f", records {pre[:12]} before" if pre else "") + (f", records {c[:12]}" if c else "")), {
-                "gated_head": gated, "gated_at": at, "head_after": head(d), "ci_record": True}
+            what = (("build and Gate A green; Gate B and Gate C are the PR's CI (the gate of record: the fork's `gates: "
+                      "ci`)") if b_ci else ("build and Gate A/B green" + (f" (reused from {reused['commit'][:12]})"
+                                                                         if reused else "")
+                                           + "; Gate C is the PR's CI (the gate of record)"))
+            return what + (f", records {pre[:12]} before" if pre else "") + (f", records {c[:12]}" if c else ""), {
+                "gated_head": gated, "gated_at": at, "head_after": head(d), "ci_record": True,
+                **({"gate_b": "the PR's CI"} if b_ci else {})}
         with full_gate_lock(it["id"], say_to(log)) as lk:
             gate_sh(st, it, gate_run_cmd(d, v, "measure", st.data["frozen"]), log, ok=(0, 18), hold=lk)
         for label, rd in gate_records(d, v):
@@ -3171,9 +3218,12 @@ def t_gates(st, it, log):
             say_to(log)("round: pins:" + (" WARNING" if "REPLACED" in m_ else ""), m_)
     if ci_record(d):                # the PR's CI is the gate of record (both kinds): build and Gate A/B here
         pins()                      # no lock here, as for the build itself: every dependent gate has its own mavenLocal
+        b_ci = gates_in_ci(st, it["fork"])     # #356: Gate B's gate of record is the PR's CI too (the fork's setting)
         for cmd in sv_gate_cmds(d, up, gatec=""):
-            heavy_sh(st, it, cmd, log, run=gate_sh)        # one heavy job at a time on the machine
-        return "ci-gates build and Gate A/B green (full and minimal); Gate C is the PR's CI (the gate of record)", {
+            heavy_sh(st, it, cmd, log, run=gate_sh, **({"env": gate_b_ci_env()} if b_ci else {}))
+        return (("ci-gates build and Gate A green (full and minimal); Gate B and Gate C are the PR's CI (the gate of "
+                 "record: the fork's `gates: ci`)") if b_ci else
+                "ci-gates build and Gate A/B green (full and minimal); Gate C is the PR's CI (the gate of record)"), {
             "gated_head": gated, "gated_at": at, "head_after": head(d), "ci_record": True}
     with full_gate_lock(it["id"], say_to(log)) as lk:
         pins()
@@ -4525,7 +4575,9 @@ def t_ledger(st, it, log):
                     "--fetch-releases", "--write"], log)
         commit_paths(d, ["README.md"], "README Ports block (keep-current round)")
     pushed = push_ahead(d, F["head"])
+    upstream = send_upstream(st, it, F, log) if merged else []
     note = (f"{sets} status update(s){'' if merged else ', no version merged'}" + (", pushed" if pushed else "")
+            + (f"; {len(upstream)} fix(es) for the default branch (the close lists them)" if upstream else "")
             + (f"; {fold_note}" if fold_note else "")
             + (f"; NOT merged this round: {', '.join(unmerged)}" if unmerged else "")
             + (f"; new in the ledger: {', '.join(found_new)}" if found_new else "")
@@ -4536,7 +4588,7 @@ def t_ledger(st, it, log):
     res = {"unmerged": unmerged, "refused": refused, "added": found_new, **({"disproved": disproved} if disproved else {}),
            **({"added_suspected": found_sus} if found_sus else {}), **({"unreasoned": unreasoned} if unreasoned else {}),
            **({"ledger_commits": [c_ for c_ in (fold_c, led_c) if c_]} if (led_c or fold_c) else {}),
-           **({"folded": fold_note} if fold_note else {})}
+           **({"folded": fold_note} if fold_note else {}), **({"upstream": upstream} if upstream else {})}
     if blocked_:          # S4: a disproval the round may not make is the owner's (everything else is committed and pushed)
         raise Blocked(f"{note}; NOT done, the owner's to decide: {'; '.join(blocked_)}. The owner can: close it or "
                       f"re-grade it by hand on {F['head']} (`known-issues.py disprove <ID> --repo {d} --version <v> --kind "
@@ -4595,6 +4647,494 @@ def fold_strays(F, d):
     note = (f"stray ledger copies folded into {F['head']}'s and removed from {', '.join(removed)}: {'; '.join(folded)}"
             if removed else "")
     return note, c
+
+
+# ---------------------------------------------------------------- per-fork settings (.github/weekly-plan.json)
+
+STANDING = ("flaky_on_retry", "records_only_authorship", "s2_at_version", "tooling_gap")
+STANDING_TEXT = {"flaky_on_retry": "flaky on retry: a gate that failed and passed on its one retry is green, recorded "
+                                   "flaky; flaky again in the round, a known issue that does not block",
+                 "records_only_authorship": "records-only authorship: a block only about which step wrote a "
+                                            "records-only change is kept when the content is correct (retry --allow)",
+                 "s2_at_version": "S2 at the version being worked: the fixer runs and the re-check follows, instead "
+                                  "of a stop",
+                 "tooling_gap": "tooling gap: a gate the round's own tooling cannot run (an artifact host refused, a "
+                                "layout the route does not support) counts as passed when it passed at a lower version "
+                                "this round, the version's own gates are green and the gate's dependent ships nothing "
+                                "at this version this round; recorded as a tooling gap"}
+FLAKY_STEPS = ("gates", "depgate")
+TOOLING_GAPS = (NO_ROOT_BUILD, "refused by the egress proxy", "cannot be downloaded here", "HTTP 403")
+
+
+GATE_B_ELSEWHERE_ENV = "PORT_GATE_B_ELSEWHERE"
+
+
+def gate_b_ci_env():
+    """The environment of a gate run on a fork whose `gates` setting is "ci": ci-gates.py records Gate B as run
+    elsewhere -- the PR's CI is its gate of record, as for Gate C on a ci_record fork -- and runs Gate A here."""
+    return dict(os.environ, **{GATE_B_ELSEWHERE_ENV: "1"})
+
+
+def fork_cfg(st, slug):
+    """Fork `slug`'s entry of the set's .github/weekly-plan.json (st.data["config"]), {} when it has none."""
+    for cf in (st.data.get("config") or {}).get("forks", []) or []:
+        if isinstance(cf, dict) and str(cf.get("repo", "")).lower() == str(slug or "").lower():
+            return cf
+    return {}
+
+
+def standing(st, slug, name):
+    """Is the standing answer `name` on for this fork? Off unless its weekly-plan.json entry's `standing_answers`
+    sets it true: MMVU's default (the round stops and asks) is unchanged for every fork that does not."""
+    sa = fork_cfg(st, slug).get("standing_answers")
+    return isinstance(sa, dict) and sa.get(name) is True
+
+
+def gates_in_ci(st, slug):
+    """The fork's `gates` setting is "ci": Gate A runs here, and Gate B's gate of record -- like Gate C's -- is the
+    PR's CI (a ci_record workflow only). "local", or nothing, is the default: unchanged."""
+    return fork_cfg(st, slug).get("gates") == "ci"
+
+
+def took(it, name, what):
+    """Record a call the round made itself under a standing answer (the closing comment lists each)."""
+    it.setdefault("standing_calls", []).append({"answer": name, "what": what[:600], "at": now()})
+
+
+def standing_lines(st):
+    """The close job's lines: each fork's standing answers in force, and every call the round made with them (nothing
+    when no fork set any)."""
+    forks = sorted({x["fork"] for x in st.items if x.get("fork")})
+    on = {f: [n for n in STANDING if standing(st, f, n)] for f in forks}
+    calls = [f"- {x['id']}: {c['answer']} -- {c['what']}" for x in st.items for c in x.get("standing_calls") or []]
+    if not any(on.values()) and not calls:
+        return []
+    return (["Add a section `### Calls the round made itself (standing answers)` to the closing comment: the answers "
+             "in force per fork, then each call, as written here:"]
+            + [f"- {f}: " + (", ".join(on[f]) if on[f] else "none (MMVU's default: the round asks)") for f in forks]
+            + (calls or ["- no call was needed"]))
+
+
+def lower_gate_passed(st, it):
+    """The same gate passed (not waived) at a lower version of this fork this round: -> that version or None."""
+    ki = mod("ki")
+    for x in st.items:
+        if (x["fork"] == it["fork"] and x["step"] == it["step"] and x["status"] == "ok" and x is not it
+                and (x.get("extra") or {}).get("dependent") == (it.get("extra") or {}).get("dependent")
+                and not (x.get("result") or {}).get("waived") and not (x.get("result") or {}).get("skipped")):
+            with contextlib.suppress(ValueError, TypeError):
+                if ki.mc_key(x["version"]) < ki.mc_key(it["version"]):
+                    return x["version"]
+    return None
+
+
+def tooling_gap_waiver(st, it, route, note):
+    """The standing answer `tooling gap` for this failure, or None: the fork opted in, the failure is the round's own
+    tooling on a named route (TOOLING_GAPS), the same gate passed at a lower version this round, the version's own
+    gates are green, and the gate's dependent ships nothing at this version this round."""
+    if not (route and standing(st, it["fork"], "tooling_gap")):
+        return None
+    sig = next((s_ for s_ in TOOLING_GAPS if s_ in (note or "")), None)
+    lower = lower_gate_passed(st, it) if sig else None
+    g = seg_item(st, it, "gates")
+    dep = (it.get("extra") or {}).get("dependent")
+    ships = dep and any(x["fork"] == dep and x["version"] == it["version"] and x["step"] == "release"
+                        and x["status"] != "skipped" for x in st.items)
+    if not (sig and lower and (g is None or g["status"] == "ok") and not ships):
+        return None
+    return {"route": route, "signature": sig, "why": f"standing answer: tooling gap (passed at {lower} this round)",
+            "at": now()}
+
+
+AUTHORSHIP = re.compile(r"^authorship:\s*(\S+)")
+
+
+def records_only_path(path):
+    """A records-only file of the round: the ledger, the README (its Ports block), a .port/ Markdown record, a
+    generated Port CI workflow, the round's state."""
+    return bool(re.match(r"^\.port/(?:[^/]+/)*[^/]+\.md$", path) or re.match(r"^\.port/(?:[^/]+/)?KNOWN-ISSUES\.json$", path)
+                or path in ("README.md", ROUND_STATE_PATH) or re.match(r"^\.github/workflows/port-ci(?:-[\w.-]+)?\.yml$", path))
+
+
+# ---------------------------------------------------------------- #344: a release (or merge) fixer only re-runs
+
+IMMUTABLE = ("release", "merge")
+
+
+def fixer_commits(st, it, parsed):
+    """The commits a fixer of an immutable-input step made: its summary's commit:/fixed: lines, and anything the
+    version's local branch holds that origin's lacks. -> [(sha, subject)]."""
+    F = st.fork(it["fork"])
+    d = F["dir"]
+    shas = [c for c in parsed.get("commits", [])] + [s_ for _i, s_ in parsed.get("fixed", [])]
+    br = branch_of(st, it)
+    if git(d, "rev-parse", "--verify", "--quiet", f"origin/{base_of(st, it)}").returncode == 0:
+        shas += git(d, "rev-list", f"origin/{base_of(st, it)}..{br}").stdout.split()
+    out, seen = [], set()
+    for s_ in shas:
+        full = git(d, "rev-parse", "--verify", "--quiet", f"{s_}^{{commit}}").stdout.strip()
+        if full and full not in seen:
+            seen.add(full)
+            out.append((full, git(d, "log", "-1", "--format=%s", full).stdout.strip()))
+    return out
+
+
+def release_fix_finding(it, commits):
+    """The known issue a release fixer's code change becomes (#344): fixed through the default branch next round."""
+    return {"title": f"{it['step']} at {it['version']}: a fix the {it['step']} fixer made, to land through the default "
+                     f"branch next round ({'; '.join(f'{c[:10]} {s_}' for c, s_ in commits)[:300]})",
+            "failure": "functional", "visibility": "rare", "reach": "normal", "workaround": "yes",
+            "lowest": it["version"]}
+
+
+# ---------------------------------------------------------------- option C: a fix the round makes, sent upstream
+
+def round_fix_commits(st, fork):
+    """The fix commits this round's jobs made on the fork's version branches (their `fixed:` and `commit:` lines, from
+    the backlog, fix and recheck jobs and the fixers), with the version they were made at. -> [(sha, version)]."""
+    out, seen = [], set()
+    for x in st.items:
+        if x["fork"] != fork or x["status"] != "ok" or x["step"] not in ("backlog", "fix", "recheck"):
+            continue
+        r = x.get("result") or {}
+        for s_ in [c for c in r.get("commits", [])] + [c for _i, c in r.get("fixed", [])]:
+            if s_ not in seen:
+                seen.add(s_)
+                out.append((s_, x["version"]))
+    return out
+
+
+def version_specific(d, sha, default_ref):
+    """Is commit `sha` specific to its version? Not when every file it touches was identical on the default branch and
+    on its own branch before it (`sha^`): then the same change applies upstream as it is. -> (bool, files)."""
+    files = git(d, "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", sha).stdout.split()
+    if not files:
+        return True, files
+    for f in files:
+        a_ = git(d, "rev-parse", "--verify", "--quiet", f"{sha}^:{f}").stdout.strip()
+        b_ = git(d, "rev-parse", "--verify", "--quiet", f"{default_ref}:{f}").stdout.strip()
+        if not a_ or a_ != b_:
+            return True, files
+    return False, files
+
+
+def send_upstream(st, it, F, log):
+    """Option C (owner-approved): each fix commit this round made on a version branch that is not version-specific
+    (version_specific) gets its own PR to the default branch on an OWNED repository -- a cherry-pick -x on a branch
+    keep-current/<date>-upstream-<sha7> cut from origin's default branch, pushed and opened, never merged. A cherry-pick
+    that conflicts, a version-specific fix, and every such fix on a fork that is not owned (the authors' repository is
+    never pushed to) are listed for the close instead. Never a stop. -> [lines]."""
+    d = F["dir"]
+    fk = mod("fk")
+    owned = bool(fk.is_owned(d, f"origin/{F['head']}") or fk.is_owned(d))
+    r = git(d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    default = r.stdout.strip().split("/", 1)[1] if r.returncode == 0 and "/" in r.stdout else None
+    out = []
+    if not default:
+        return []
+    git(d, "fetch", "-q", "origin", default)
+    dref = f"origin/{default}"
+    for sha, v in round_fix_commits(st, it["fork"]):
+        full = git(d, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").stdout.strip()
+        if not full or git(d, "merge-base", "--is-ancestor", full, dref).returncode == 0:
+            continue                        # unknown here, or already on the default branch
+        subj = git(d, "log", "-1", "--format=%s", full).stdout.strip()
+        specific, files = version_specific(d, full, dref)
+        if specific:
+            out.append(f"- {full[:10]} {subj} ({v}): version-specific (a file it touches differs on {default}), kept at "
+                       "its version")
+            continue
+        if not owned:
+            out.append(f"- {full[:10]} {subj} ({v}): applies to the authors' {default} as it is -- offer it to the "
+                       "authors (the round never pushes to their repository)")
+            continue
+        br = f"keep-current/{st.data['date']}-upstream-{full[:7]}"
+        have = gh(f"repos/{it['fork']}/pulls?state=all&head={it['fork'].split('/')[0]}:{br}") or []
+        if have:
+            out.append(f"- {full[:10]} {subj} ({v}): PR #{have[0]['number']} to {default} (opened earlier)")
+            continue
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="upstream-fix-"))
+        try:
+            git(d, "worktree", "add", "-q", "-b", br, str(tmp / "wt"), dref, check=True)
+            cp = git(tmp / "wt", "cherry-pick", "-x", full)
+            if cp.returncode:
+                git(tmp / "wt", "cherry-pick", "--abort")
+                out.append(f"- {full[:10]} {subj} ({v}): the cherry-pick onto {default} conflicts -- left for the owner")
+                continue
+            p_ = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
+            if p_.returncode:
+                out.append(f"- {full[:10]} {subj} ({v}): not pushed ({(p_.stderr or p_.stdout).strip()[-160:]})")
+                continue
+            pr = gh(f"repos/{it['fork']}/pulls", "POST", {
+                "title": f"{subj} (from the keep-current round's fix at {v})", "head": br, "base": default,
+                "body": (f"The keep-current round of {st.data['date']} made this fix on the {v} branch "
+                         f"({full[:12]}). Every file it touches was the same on `{default}` before it, so it is "
+                         "cherry-picked here as it is (`-x`). The round opens this PR and never merges it.")})
+            out.append(f"- {full[:10]} {subj} ({v}): PR #{pr.get('number')} to {default}, opened, not merged")
+        finally:
+            git(d, "worktree", "remove", "--force", str(tmp / "wt"))
+            shutil.rmtree(tmp, ignore_errors=True)
+            git(d, "branch", "-D", br)
+    if out:
+        say_to(log)("round: fixes sent upstream or listed:\n" + "\n".join(out))
+    return out
+
+
+def upstream_lines(st):
+    rows = [ln for x in st.items if x["step"] == "ledger" for ln in (x.get("result") or {}).get("upstream", [])]
+    return (["Add a section `### Fixes for the default branch` to the closing comment, as written here (each PR is "
+             "opened, never merged, by the round):", *rows] if rows else [])
+
+
+def release_lines(st):
+    rows = [f"- {x['id']}: {x['result']['flaky']}" for x in st.items
+            if x["status"] == "ok" and (x.get("result") or {}).get("flaky")]
+    rows += [f"- {x['id']}: the fixer's commit {c[:10]} {s_} -- not released; a known issue fixed through the default "
+             "branch next round" for x in st.items for c, s_ in (x.get("result") or {}).get("fixer_commits", [])]
+    return (["Add a section `### Flaky and held-back fixes` to the closing comment, as written here (a pass on a re-run "
+             "is not a clean pass):", *rows] if rows else [])
+
+
+# ---------------------------------------------------------------- the round's state, where any session can read it (#357)
+
+ROUND_STATE_PATH = ".port/ROUND-STATE.json"
+STATE_SCHEMA = 1
+ADOPT_STALE = 3600          # a saved state not updated for this long may be adopted by another session
+STATE_HEARTBEAT = 900       # drive refreshes the saved state's time this often while nothing else changes it
+
+
+def state_home(st):
+    """(slug, fork) the round's state is kept on: the set's first fork in its config (the library: it holds the set's
+    weekly-plan.json), else the first fork of the round."""
+    order = [cf.get("repo") for cf in (st.data.get("config") or {}).get("forks", []) if isinstance(cf, dict)]
+    slugs = [s_ for s_ in order if s_ in st.data.get("forks", {})] or sorted(st.data.get("forks", {}))
+    return (slugs[0], st.data["forks"][slugs[0]]) if slugs else (None, None)
+
+
+def state_record(data, frozen):
+    """What the head-only file holds: STATE.json and frozen.json as they are, the time and who wrote it -- never a log,
+    a summary's text or a secret (STATE.json holds none)."""
+    return {"schema": STATE_SCHEMA, "updated_at": now(), "host": host(), "pid": os.getpid(), "state": data,
+            "frozen": frozen}
+
+
+PUBLISH = True             # the self-check turns the saved copy off for the fixtures that do not test it
+
+
+def publish_state(state_path, force=False, say=None):
+    """Save the round's state to ROUND_STATE_PATH on the state home's head branch (state_home), one commit of the
+    driver's on origin's head, made with git's plumbing (no checkout moves) under the driver's own lock
+    (round/STATE.json.publish.lock), only when the state changed or STATE_HEARTBEAT passed. A HEAD_ONLY file
+    (fork-branches.py): a merge up the chain never carries it, Port CI's push trigger ignores it, and code_changes
+    does not count it. Best effort: a failure is said, never a stop. -> the commit, or None."""
+    sp = pathlib.Path(state_path)
+    if not PUBLISH:
+        return None
+    try:
+        with State.tx(sp, write=False) as st:
+            data = json.loads(json.dumps(st.data))
+            slug, F = state_home(st)
+        if not slug or not F.get("dir") or not F.get("head"):
+            return None
+        fz = pathlib.Path(data["round_dir"]) / "round/frozen.json"
+        frozen = json.loads(fz.read_text(encoding="utf-8")) if fz.is_file() else None
+        digest = hashlib.sha256(json.dumps([data, frozen], sort_keys=True).encode("utf-8")).hexdigest()
+        mark = sp.with_name(sp.name + ".published")
+        last = json.loads(mark.read_text(encoding="utf-8")) if mark.is_file() else {}
+        if not force and last.get("digest") == digest and time.time() - last.get("at", 0) < STATE_HEARTBEAT:
+            return None
+        text = json.dumps(state_record(data, frozen), indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+        d, br = F["dir"], F["head"]
+        with open(str(sp) + ".publish.lock", "a+", encoding="utf-8") as fh:
+            _flock(fh)
+            try:
+                c = commit_file_to(d, br, ROUND_STATE_PATH, text, f"Round state ({data.get('date')}): the keep-current "
+                                   "round's STATE.json and frozen plan, for another session to adopt [skip ci]")
+            finally:
+                _funlock(fh)
+        mark.write_text(json.dumps({"digest": digest, "at": time.time(), "commit": c}), encoding="utf-8")
+        return c
+    except Exception as e:                  # noqa: BLE001 -- the saved copy is a convenience, never the round's stop
+        if say:
+            say(f"round: WARNING the round's state was not saved to its head branch: {type(e).__name__}: {e}")
+        return None
+
+
+def commit_file_to(d, branch, path, text, message, tries=3):
+    """One commit on origin's `branch` of the clone d that sets `path` to `text`, built with plumbing on a private
+    index (no checkout, no local branch moves) and pushed; a push lost to a concurrent one is rebuilt on the new tip.
+    -> the commit, or None when the file already says exactly that."""
+    for _ in range(tries):
+        git(d, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=True)
+        base = git(d, "rev-parse", f"origin/{branch}", check=True).stdout.strip()
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, GIT_INDEX_FILE=str(pathlib.Path(td) / "index"))
+            run = lambda *a, inp=None: subprocess.run(["git", "-C", str(d), *a], input=inp, capture_output=True,
+                                                      text=True, encoding="utf-8", env=env, check=True).stdout.strip()
+            run("read-tree", base)
+            blob = run("hash-object", "-w", "--stdin", inp=text)
+            run("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            tree = run("write-tree")
+            if tree == run("rev-parse", f"{base}^{{tree}}"):
+                return None
+            c = run("commit-tree", tree, "-p", base, "-m", message)
+        r = git(d, "push", "-q", "origin", f"{c}:refs/heads/{branch}")
+        if r.returncode == 0:
+            return c
+    raise StepError(f"push {path} to {branch}: lost to concurrent pushes {tries} times")
+
+
+def saved_state(d, branch):
+    """The round state saved on origin's `branch` of the clone d (ROUND_STATE_PATH), or None."""
+    if git(d, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}").returncode:
+        return None
+    r = git(d, "show", f"origin/{branch}:{ROUND_STATE_PATH}")
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def age_seconds(stamp):
+    try:
+        t = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
+
+
+def cmd_adopt(a, out=print):
+    """#357: a round another session started, adopted here from the copy its driver saved on the state home's head
+    branch: refused while that copy was updated within ADOPT_STALE (another driver may still be running it), and when
+    the plan or the forks given differ from it. The state is restored into this session's round/ with the clones given
+    here (each fork's `dir`, the round directory), its running items put back as interrupted, the lease taken (the
+    copy saved again from here) -- then exactly what `resume` does."""
+    rdir = pathlib.Path(a.round_dir).resolve()
+    sp = rdir / STATE_DEFAULT if a.round_dir not in (".", "") or not a.state else pathlib.Path(a.state).resolve()
+    if sp.exists():
+        out(f"round: {sp} exists: this session has a round already (`round.py resume` continues it)")
+        return 2
+    forks = {}
+    for f in a.fork:
+        slug, sep, d = f.partition("=")
+        if not sep:
+            out(f"round: --fork OWNER/REPO=DIR, got {f!r}")
+            return 2
+        forks[slug] = str(pathlib.Path(d).expanduser().resolve())
+    rec = home = None
+    for slug, d in forks.items():
+        heads = [a.head] if a.head else heads_of_clone(d)
+        for br in heads:
+            got = saved_state(d, br)
+            if got and str((got.get("state") or {}).get("plan", {}).get("issue")) == a.plan.split("#")[-1]:
+                rec, home = got, (slug, br)
+                break
+        if rec:
+            break
+    if not rec:
+        out(f"round: no saved round state for plan {a.plan} on the forks given ({ROUND_STATE_PATH} on a head branch): "
+            "`round.py close-anyway --from-record` writes the close from the record instead")
+        return 2
+    data, frozen = rec.get("state") or {}, rec.get("frozen")
+    P = data.get("plan") or {}
+    if f"{P.get('repo')}#{P.get('issue')}".lower() != a.plan.lower():
+        out(f"round: the saved state is the round of {P.get('repo')}#{P.get('issue')}, not {a.plan}")
+        return 2
+    if set(s_.lower() for s_ in data.get("forks", {})) != set(s_.lower() for s_ in forks):
+        out(f"round: the saved round's forks are {', '.join(sorted(data.get('forks', {})))}; give each one's clone "
+            "(--fork OWNER/REPO=DIR), and no other")
+        return 2
+    age = age_seconds(rec.get("updated_at"))
+    if age < ADOPT_STALE and not a.force_stale:
+        out(f"round: the saved state was updated {int(age // 60)} min ago by {rec.get('host')}: its driver may still be "
+            f"running. A round may be adopted once its state is {ADOPT_STALE // 60} min old")
+        return 3
+    (rdir / "round").mkdir(parents=True, exist_ok=True)
+    data["round_dir"] = str(rdir)
+    canon = {s_.lower(): s_ for s_ in forks}
+    for slug, F in data.get("forks", {}).items():
+        F["dir"] = forks[canon[slug.lower()]]
+    for it in data.get("items", []):
+        if it.get("status") == "running":   # out in the lost container: interrupted, as resume treats a dead process
+            it["status"] = "pending" if it.get("kind") == "tool" and not it.get("fixing") else it["status"]
+            for k in ("pid", "host", "pstart"):
+                it.pop(k, None)
+            it["note"] = f"adopted from {rec.get('host')}: interrupted there; " + (it.get("note") or "")[:1000]
+    data["adopted"] = {"at": now(), "from_host": rec.get("host"), "from_updated_at": rec.get("updated_at"),
+                       "home": f"{home[0]}:{home[1]}"}
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    sp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    if frozen is not None:
+        (rdir / "round/frozen.json").write_text(json.dumps(frozen, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    out(f"round: adopted the round of {a.plan} from {rec.get('host')} (saved {int(age // 60)} min ago) into {sp}")
+    publish_state(sp, force=True, say=out)          # the lease: from now on this session's driver keeps the copy
+    return cmd_resume(argparse.Namespace(state=str(sp)), out)
+
+
+def heads_of_clone(d):
+    """The head branches a clone's origin may hold the round's state on: origin/HEAD's branch and every neoforge-*
+    branch with no .port/<v>/branch.properties of its own (a head), as round-preflight.py reads the set's config."""
+    out = []
+    r = git(d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if r.returncode == 0 and r.stdout.strip():
+        out.append(r.stdout.strip().split("/", 1)[1])
+    for ref in git(d, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/neoforge-*").stdout.split():
+        v = ref.split("neoforge-", 1)[1]
+        if git(d, "cat-file", "-e", f"{ref}:.port/{v}/branch.properties").returncode != 0:
+            out.append(ref.split("/", 1)[1])
+    return list(dict.fromkeys(out))
+
+
+def from_record(plan, forks, since=None, api=None):
+    """#357: the closing comment written from what GitHub holds when no state copy exists: the plan issue and its
+    replies, each fork's keep-current/<date>* PRs (merged, open, closed) and the pre-releases tagged since the freeze
+    (the plan issue's creation, or `since`). It says plainly that it was written from the record, and that the cost
+    table and the ledger updates are missing. -> the comment's text."""
+    api = api or gh
+    repo, _, num = plan.partition("#")
+    issue = api(f"repos/{repo}/issues/{num}") or {}
+    replies = api(f"repos/{repo}/issues/{num}/comments?per_page=100") or []
+    since = since or issue.get("created_at") or ""
+    day = since[:10]
+    lines = [f"## Round closed from the record ({plan})", "",
+             "**Written from the record, not by the round's driver**: no saved round state was found, so this close is "
+             "built from the plan issue, the round's pull requests and the pre-releases. **The cost table and the "
+             "ledger status updates are missing**: the next round's ledger step and plan pick up what merged.", "",
+             f"Plan issue opened {since or 'at an unknown time'}; {len(replies)} repl{'y' if len(replies) == 1 else 'ies'} on it."]
+    for slug in forks:
+        prs = [p for p in api(f"repos/{slug}/pulls?state=all&per_page=100") or []
+               if str((p.get("head") or {}).get("ref", "")).startswith("keep-current/")
+               and (p.get("created_at") or "") >= since]
+        rels = [r for r in api(f"repos/{slug}/releases?per_page=100") or []
+                if r.get("prerelease") and (r.get("created_at") or "") >= since]
+        lines += ["", f"### {slug}"]
+        if not prs:
+            lines.append(f"- no keep-current pull request since {day}")
+        for p in sorted(prs, key=lambda p: p.get("number", 0)):
+            state = "merged" if p.get("merged_at") else ("open -- not merged this round" if p.get("state") == "open"
+                                                          else "closed without a merge")
+            lines.append(f"- #{p.get('number')} {p.get('title', '')} ({(p.get('base') or {}).get('ref', '?')}): {state}")
+        lines += [f"- pre-release {r.get('tag_name')}" for r in sorted(rels, key=lambda r: r.get("tag_name", ""))] or \
+            [f"- no pre-release since {day}"]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_close_from_record(a, out=print):
+    forks = [f.partition("=")[0] for f in a.fork]
+    if not a.plan or not forks:
+        out("round: close-anyway --from-record needs --plan OWNER/REPO#N and every fork (--fork OWNER/REPO[=DIR])")
+        return 2
+    text = from_record(a.plan, forks, since=a.since)
+    if a.out:
+        pathlib.Path(a.out).write_text(text, encoding="utf-8")
+    if a.dry_run:
+        out(text)
+        return 0
+    repo, _, num = a.plan.partition("#")
+    gh(f"repos/{repo}/issues/{num}/comments", "POST", {"body": text})
+    out(f"round: the close was written from the record and posted on {a.plan} (the cost table and ledger updates are "
+        "missing, and it says so)")
+    return 0
 
 
 TOOL_IMPL = {"resync": t_resync, "ci-check": t_ci_check, "grades": t_grades, "setup": t_setup, "upstream": t_upstream, "sync": t_sync,
@@ -4666,14 +5206,44 @@ def run_tool(state_path, iid):
             res["route"] = e.route
     except Exception as e:                       # noqa: BLE001 -- any crash of a step is a failed step, never the driver's
         note, res, status = f"{type(e).__name__}: {e}", {}, "failed"
+    gap = flaky_again = None
     if status in ("failed", "blocked"):
         w = waiver_for(it, res.get("route"), note)
+        if not w:
+            w = gap = tooling_gap_waiver(st_snapshot, it, res.get("route"), note)
         if w:                                    # the very failure a waiver was granted for: recorded, not a stop
             res["waived"] = w
             note, status = f"waived ({w['route']} route: \"{w['signature']}\"; {w['why']}): {note}", "ok"
+    retry_flaky = (status == "failed" and it["step"] in FLAKY_STEPS and not it.get("flaky_retry")
+                   and standing(st_snapshot, it["fork"], "flaky_on_retry"))
+    if status == "ok" and it.get("flaky_retry") and not res.get("waived"):
+        res["flaky"] = f"passed on its one retry, after: {it['flaky_retry']}"[:600]
+        flaky_again = [x["id"] for x in st_snapshot.items if x["fork"] == it["fork"] and x["id"] != it["id"]
+                       and (x.get("result") or {}).get("flaky")]
+        if flaky_again:                          # flaky twice in one round: a known issue, still no stop
+            res.setdefault("findings", []).append({
+                "title": f"{it['step']} at {it['version']} is flaky: it failed and passed on its retry, as "
+                         f"{', '.join(flaky_again[:3])} did this round ({it['flaky_retry'][:160]})",
+                "failure": "functional", "visibility": "rare", "reach": "normal", "workaround": "yes",
+                "lowest": it["version"]})
+    if status == "ok" and it.get("rerun_after_fail") and it["step"] in IMMUTABLE:
+        res["flaky"] = f"passed on re-run of the identical tree, after an in-gate failure: {it['rerun_after_fail']}"[:600]
     res["log"] = str(log)
     with State.tx(state_path) as st:
         x = st.item(iid)
+        if retry_flaky:                          # the standing answer: its one retry, no fixer (the call is recorded)
+            x["flaky_retry"] = note[-400:]
+            took(x, "flaky_on_retry", f"{iid} failed ({note[-200:]}): run once more, no fixer")
+            status, note = "pending", f"runs once more (standing answer: flaky on retry): {note}"
+        if gap:
+            x.setdefault("waivers", []).append(gap)
+            took(x, "tooling_gap", f"{iid}: {gap['route']} route, \"{gap['signature']}\" -- {gap['why']}")
+        if res.get("flaky") and x.get("flaky_retry"):
+            took(x, "flaky_on_retry", f"{iid}: green on its retry, recorded flaky"
+                 + (f"; flaky again this round ({', '.join(flaky_again[:3])}): filed as a known issue" if flaky_again else ""))
+        if status == "ok":
+            x.pop("flaky_retry", None)
+            x.pop("rerun_after_fail", None)
         finish(st, x, status, note, res)
         for y in (res.get("skip") or []) if status == "ok" else []:
             if st.item(y)["status"] == "pending":
@@ -4692,6 +5262,7 @@ def run_tool(state_path, iid):
         if status == "failed" and x["fixes"] >= MAX_FIX:
             x["status"] = "blocked"
             x["note"] = f"failed again after {MAX_FIX} fixer(s): {note}"[-1500:]
+    publish_state(state_path, say=say_to(log))
     return status, note
 
 
@@ -5030,6 +5601,7 @@ def _cmd_drive(a, out=print):
                 else:                   # only agent jobs out: look for their summaries again in a while
                     SLEEP(FOLLOW_POLL)
                     done = set()
+                    publish_state(a.state)      # the lease's heartbeat (only when STATE_HEARTBEAT passed or it changed)
                 for fu in done:
                     iid = running.pop(fu)
                     status, note = fu.result()
@@ -5073,7 +5645,7 @@ def parse_summary(text):
     res = {"status": m.group(1).lower() if m else None, "blocking": [], "fixed": [], "commits": [], "lowest": []}
     for ln in lines[1:]:
         ln = ln.strip()
-        if (ln and not (ln == SUMMARY_END and mod("fb").reuse_on()) and not res.get("why") and not re.match(r"^(not_ok|fixed|commit|lowest|finding|disproved|regrade|regression):", ln)
+        if (ln and not (ln == SUMMARY_END and mod("fb").reuse_on()) and not res.get("why") and not re.match(r"^(not_ok|fixed|commit|lowest|finding|disproved|regrade|regression|authorship):", ln)
                 and not re.match(r"^blocking:\s*\S+\s+S[12]\b", ln)):
             # the first line that says why (a `blocking:` line not in the <ID> <S1|S2> form included): the note of a
             # blocked or failed job, so its BLOCKED line says what (measured, weekly round 2026-10-30: a re-pin job
@@ -5098,6 +5670,9 @@ def parse_summary(text):
         elif (k := re.match(r"^regrade:\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(yes|no)\s*$", ln)):
             # a suspected entry the job reproduced, its rubric corrected (failure visibility reach workaround)
             res.setdefault("regrade", []).append([k.group(i) for i in range(1, 6)])
+        elif (k := AUTHORSHIP.match(ln)):
+            # a block only about which step wrote a records-only file (#356's standing answer reads it)
+            res.setdefault("authorship", []).append(k.group(1))
         elif (k := re.match(r"^finding:\s*(.+?)\s*$", ln)):
             try:
                 fd = json.loads(k.group(1))
@@ -5256,7 +5831,20 @@ def cmd_record(a, out=print):
             res["not_ok"] = parsed["not_ok"]
         if fixing:
             it.pop("fixing", None)
-            if status == "ok":
+            if status == "ok" and it["step"] in IMMUTABLE:
+                # #344: a release (or merge) acts on a sha its fixer cannot change: the fixer may only re-run. A commit
+                # it made is never released over nor dropped -- it becomes a known issue fixed through the default
+                # branch next round -- and a pass on the re-run of the identical tree is recorded as flaky
+                made = fixer_commits(st, it, parsed)
+                it["rerun_after_fail"] = (it.get("note") or "")[-300:]
+                if made:
+                    it.setdefault("result", {}).setdefault("fixer_commits", []).extend([list(c) for c in made])
+                    it["result"].setdefault("findings", []).append(release_fix_finding(it, made))
+                it["status"] = "pending"
+                it["note"] = (f"{a.id}: re-run of the identical tree" + (
+                    f"; its {len(made)} commit(s) held back as a known issue for the default branch next round"
+                    if made else ""))
+            elif status == "ok":
                 it["status"] = "pending"
                 it["note"] = f"fixed by {a.id}; runs again"
                 if it["step"] in POST_GATE:     # code committed after the gates: they (and what follows) run again
@@ -5289,6 +5877,35 @@ def cmd_record(a, out=print):
                     res["not_disproved"] = why_not
             if status == "ok" and parsed["blocking"]:
                 status = "blocked"
+            if (status == "blocked" and parsed.get("authorship") and not parsed["blocking"]
+                    and standing(st, it["fork"], "records_only_authorship")
+                    and all(records_only_path(p_) for p_ in parsed["authorship"]) and not it.get("authorship_kept")):
+                # #356: a block only about which step wrote a records-only change: kept, the job retried with --allow
+                it.update(status="pending", allow_once=True, authorship_kept=True, result=res,
+                          note=f"retried with --allow (standing answer: records-only authorship): {', '.join(parsed['authorship'])}")
+                took(it, "records_only_authorship", f"{it['id']}: {', '.join(parsed['authorship'])[:300]} kept; retried "
+                                                    "with --allow")
+                out(f"round: {a.id}: records-only authorship ({', '.join(parsed['authorship'])}): kept and retried "
+                    "(standing answer)")
+                return 0
+            s2 = [b for b in parsed["blocking"] if re.match(r"^\S+\s+S2\b", b)]
+            if (status == "blocked" and s2 and len(s2) == len(parsed["blocking"]) and it["step"] in ("review", "recheck")
+                    and standing(st, it["fork"], "s2_at_version") and it.get("s2_passes", 0) < 1):
+                # #356: an S2 at the version being worked is fixed now -- the fixer runs, then the re-check -- instead
+                # of a stop deferred to the next plan; a second time it is the owner's, saying the fixer could not
+                fx_, rc_ = seg_item(st, it, "fix"), seg_item(st, it, "recheck")
+                if fx_ and rc_:
+                    it["s2_passes"] = it.get("s2_passes", 0) + 1
+                    fx_.update(status="pending", regressions=s2, note="runs (standing answer: S2 at the version being worked)")
+                    fx_.pop("result", None)
+                    rc_.update(status="pending", s2_passes=it["s2_passes"],
+                               note="runs after the fixer (standing answer: S2 at the version being worked)")
+                    if it is not rc_:
+                        it.update(status="ok", result=res, note=f"S2 handed to the fixer: {'; '.join(s2)}"[:1500])
+                    took(it, "s2_at_version", f"{it['id']}: {'; '.join(s2)[:300]} -- to the fixer, then the re-check")
+                    out(f"round: {a.id}: S2 at {it['version']} goes to the fixer (standing answer): {'; '.join(s2)}")
+                    return 0
+            s2_left = bool(status == "blocked" and s2 and it["step"] == "recheck" and it.get("s2_passes"))
             fx = seg_item(st, it, "fix") if it["step"] == "recheck" else None
             if status == "blocked" and fx and own_regressions(fx, parsed) and it.get("own_passes", 0) < OWN_REGRESSION_PASSES:
                 it["own_passes"] = it.get("own_passes", 0) + 1
@@ -5301,7 +5918,9 @@ def cmd_record(a, out=print):
                     f"the fixer once ({'; '.join(parsed['blocking'])})")
                 return 0
             finish(st, it, status, f"{status}" + (f"; blocking: {'; '.join(parsed['blocking'])}" if parsed["blocking"]
-                                                  else f": {parsed['why']}" if status != "ok" and parsed.get("why") else ""))
+                                                  else f": {parsed['why']}" if status != "ok" and parsed.get("why") else "")
+                   + ("; the fixer could not fix the S2 at this version (the standing answer was used once): the "
+                      "owner's" if s2_left else ""))
             it["result"] = res
             if status == "failed":
                 it["attempts"] = it.get("attempts", 0) + 1
@@ -5314,6 +5933,7 @@ def cmd_record(a, out=print):
                     x = seg_item(st, it, s)
                     if x and x["status"] == "pending":
                         finish(st, x, "skipped", "the review left no not-ok row")
+    publish_state(a.state, say=out)
     out(f"round: {a.id} recorded {status}" + (f" (WARNING: the summary has {len(text.splitlines())} lines, over "
                                               f"{SUMMARY_LINES})" if long_ else ""))
     out(summary_line(a.state))
@@ -5449,6 +6069,7 @@ def cmd_retry(a, out=print):
             # #337: the owner moves the round's kit pin (a fix the round needs shipped in a newer kit): every check and
             # regeneration from here on is against it
             st.data["kit"] = int(a.kit)
+    publish_state(a.state, force=True, say=out)
     out(f"round: {a.id} pending again" + (f"; the round's Port CI kit is now {a.kit}" if getattr(a, "kit", None) else ""))
     return 0
 
@@ -5476,16 +6097,21 @@ def cmd_waive(a, out=print):
         it.pop("fixing", None)
         finish(st, it, "ok", f"waived ({route} route: \"{a.signature}\"; {w['why']}): {it.get('note') or ''}",
                {"waived": w})
+    publish_state(a.state, force=True, say=out)
     out(f"round: {a.id} waived on the {route} route for \"{a.signature}\": drive again")
     return 0
 
 
 def cmd_close_anyway(a, out=print):
     """The owner chose to close the round over the blocked items `owner_can_unblock` names: the close is handed out at
-    the next drive, which reports them as not done."""
+    the next drive, which reports them as not done. --from-record: a round with no state at all (#357), closed from
+    what GitHub holds (cmd_close_from_record)."""
+    if getattr(a, "from_record", False):
+        return cmd_close_from_record(a, out)
     with State.tx(a.state) as st:
         held = owner_can_unblock(st)
         st.data["close_anyway"] = {"at": now(), "why": a.why or "", "over": held}
+    publish_state(a.state, force=True, say=out)
     out(f"round: the close is released over {', '.join(held) or 'nothing'}: drive again")
     return 0
 
@@ -7688,6 +8314,366 @@ def self_check_depgate_waiver_fence(expect):
                    f"#359 ({kind_}): one re-gate per tip, never a loop: {a1} {a2} {a3} {a4}")
 
 
+def self_check_settings_state(expect):
+    """PR 3 (#356, #344, #357, option C), on both kinds of fork: the standing answers off by default and each one taken
+    when on; a release fixer's commit held back as a known issue and the re-run recorded flaky; `gates: ci` running
+    Gate A here only; a fix sent to the default branch of an owned repository; the round's state saved head-only on the
+    head branch, adopted by another clone once stale, and a close written from the record."""
+    global PUBLISH
+    G = globals()
+    keep = {k: G[k] for k in ("gh", "TOOL_IMPL", "heavy_sh", "checkout", "ci_record", "sv_gate_cmds", "vco",
+                              "release_gate_carried", "narrowed_guard", "commit_records", "clean", "built_jars",
+                              "commit_paths", "seg_ids")}
+    keep["TOOL_IMPL"] = dict(TOOL_IMPL)
+    keep_pub = PUBLISH
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+
+        def repo(name, branch, files):
+            r = tmp / name
+            git(tmp, "init", "-q", "-b", branch, str(r), check=True)
+            git(r, "config", "core.autocrlf", "false")
+            for k_, v_ in files.items():
+                (r / k_).parent.mkdir(parents=True, exist_ok=True)
+                (r / k_).write_text(v_, encoding="utf-8")
+            git(r, "add", "-A"); git(r, "commit", "-qm", "init", check=True)
+            return r
+
+        def bare_of(r, name):
+            b = tmp / f"{name}.git"
+            git(tmp, "clone", "-q", "--bare", str(r), str(b), check=True)
+            git(r, "remote", "add", "origin", str(b))
+            git(r, "fetch", "-q", "origin", check=True)
+            return b
+        on_all = {k: True for k in STANDING}
+        for kind_, v_ in (("single", "1.21.1"), ("branches", "1.21.4")):
+            sp = tmp / f"STATE-{kind_}.json"
+            mk = lambda step, status="running", kind="tool", v=v_, **k_: dict(
+                {"id": f"m@{v}:{step}", "fork": "o/m", "version": v, "step": step, "kind": kind, "status": status,
+                 "deps": [], "dirs": [], "result": {}, "fixes": 0, "phase": "overhead", "extra": {}}, **k_)
+
+            def state(items, sa=None, gates=None):
+                cf = {"repo": "o/m", **({"standing_answers": sa} if sa is not None else {}),
+                      **({"gates": gates} if gates else {})}
+                sp.write_text(json.dumps({"round_dir": str(tmp), "date": "2026-12-02", "allow": [], "frozen": "frozen.json",
+                                          "config": {"forks": [cf]}, "plan": {"repo": "o/m", "issue": 9},
+                                          "forks": {"o/m": {"name": "m", "kind": kind_, "base": "1.21.1",
+                                                            "head": "neoforge-1.21.1", "dir": str(tmp), "versions":
+                                                                ["1.21.4"] if kind_ == "branches" else []}},
+                                          "items": items}), encoding="utf-8")
+            # MMVU's default: no standing answer is on unless the fork's config sets it
+            state([mk("gates")])
+            with State.tx(sp, write=False) as s_:
+                expect(not any(standing(s_, "o/m", n_) for n_ in STANDING) and not gates_in_ci(s_, "o/m")
+                       and standing_lines(s_) == [], f"#356 ({kind_}): every standing answer off by default, gates local")
+            # flaky on retry
+            outcome = []
+            TOOL_IMPL["gates"] = lambda st_, it_, log_: outcome.pop(0)()
+            fail = lambda: (_ for _ in ()).throw(StepError("Gate B: 1 test failed (a timing budget)"))
+            green = lambda: ("full gates green", {"gated_head": "a" * 40})
+            try:
+                for sa, want_status in ((None, "failed"), (on_all, "pending")):
+                    state([mk("gates")], sa)
+                    outcome[:] = [fail]
+                    st1, _n = run_tool(sp, "m@%s:gates" % v_)
+                    expect(st1 == want_status, f"#356 ({kind_}): flaky on retry {'on' if sa else 'off'}: {st1}")
+                with State.tx(sp) as s_:
+                    claim(s_, s_.item(f"m@{v_}:gates"))
+                outcome[:] = [green]
+                st2, _n = run_tool(sp, f"m@{v_}:gates")
+                with State.tx(sp, write=False) as s_:
+                    g_ = s_.item(f"m@{v_}:gates")
+                    lines = standing_lines(s_)
+                expect(st2 == "ok" and "passed on its one retry" in g_["result"].get("flaky", "")
+                       and [c["answer"] for c in g_["standing_calls"]] == ["flaky_on_retry", "flaky_on_retry"]
+                       and any("flaky_on_retry" in ln for ln in lines) and "findings" not in g_["result"],
+                       f"#356 ({kind_}): a gate green on its retry is recorded flaky, the call listed: {g_} {lines}")
+                # flaky again in the same round: a known issue, still no stop
+                with State.tx(sp) as s_:
+                    s_.items.append(mk("depgate"))
+                TOOL_IMPL["depgate"] = lambda st_, it_, log_: outcome.pop(0)()
+                outcome[:] = [fail]
+                run_tool(sp, f"m@{v_}:depgate")
+                with State.tx(sp) as s_:
+                    claim(s_, s_.item(f"m@{v_}:depgate"))
+                outcome[:] = [green]
+                st3, _n = run_tool(sp, f"m@{v_}:depgate")
+                with State.tx(sp, write=False) as s_:
+                    dg_ = s_.item(f"m@{v_}:depgate")
+                expect(st3 == "ok" and dg_["result"].get("findings") and "is flaky" in dg_["result"]["findings"][0]["title"],
+                       f"#356 ({kind_}): flaky twice in a round is filed as a known issue and does not block: {dg_}")
+                # tooling gap: the same gate passed lower down, the version's gates green, the dependent ships nothing
+                lower = "1.21.1" if kind_ == "branches" else "1.20.6"
+                gap_items = lambda: [mk("depgate", status="ok", v=lower, extra={"dependent": "o/d"}),
+                                     mk("gates", status="ok"), mk("depgate", extra={"dependent": "o/d"})]
+                TOOL_IMPL["depgate"] = lambda st_, it_, log_: (_ for _ in ()).throw(
+                    Blocked(f"o/d {v_}: {NO_ROOT_BUILD} at its root ...", route="local"))
+                for sa, want_status in ((None, "blocked"), (on_all, "ok")):
+                    state(gap_items(), sa)
+                    st4, n4 = run_tool(sp, f"m@{v_}:depgate")
+                    expect(st4 == want_status and (sa is None or "standing answer: tooling gap" in n4),
+                           f"#356 ({kind_}): tooling gap {'on' if sa else 'off'}: {st4} {n4}")
+                state([mk("gates", status="ok"), mk("depgate", extra={"dependent": "o/d"})], on_all)
+                st5, _n = run_tool(sp, f"m@{v_}:depgate")
+                expect(st5 == "blocked", f"#356 ({kind_}): no lower version passed it: not a tooling gap: {st5}")
+            finally:
+                TOOL_IMPL.clear()
+                TOOL_IMPL.update(keep["TOOL_IMPL"])
+            # records-only authorship and S2 at the version being worked, through `record`
+            summ = tmp / f"summ-{kind_}.md"
+
+            def rec(iid, text, items, sa):
+                state(items, sa)
+                summ.write_text(text, encoding="utf-8")
+                buf = []
+                cmd_record(argparse.Namespace(id=iid, status=None, summary=str(summ), state=str(sp)), buf.append)
+                with State.tx(sp, write=False) as s_:
+                    return {x["id"]: x for x in s_.items}
+            for sa, want_status in ((None, "blocked"), (on_all, "pending")):
+                got = rec(f"m@{v_}:review", "RESULT: blocked\nauthorship: .port/KNOWN-ISSUES.json\n",
+                          [mk("review", kind="agent")], sa)
+                r_ = got[f"m@{v_}:review"]
+                expect(r_["status"] == want_status and (sa is None or r_.get("allow_once")),
+                       f"#356 ({kind_}): records-only authorship {'on' if sa else 'off'}: {r_}")
+            got = rec(f"m@{v_}:review", "RESULT: blocked\nauthorship: src/main/java/a/A.java\n",
+                      [mk("review", kind="agent")], on_all)
+            expect(got[f"m@{v_}:review"]["status"] == "blocked", f"#356 ({kind_}): a code file is no records-only block")
+            s2_items = lambda: [mk("fix", status="ok", kind="agent"), mk("recheck", kind="agent")]
+            for sa, want_fix in ((None, "ok"), (on_all, "pending")):
+                got = rec(f"m@{v_}:recheck", "RESULT: ok\nblocking: KI-7 S2 the item loses its enchantment\n",
+                          s2_items(), sa)
+                expect(got[f"m@{v_}:fix"]["status"] == want_fix and got[f"m@{v_}:recheck"]["status"] ==
+                       ("blocked" if sa is None else "pending")
+                       and (sa is None or "KI-7 S2" in " ".join(got[f"m@{v_}:fix"].get("regressions", []))),
+                       f"#356 ({kind_}): S2 at the version {'on' if sa else 'off'}: {got[f'm@{v_}:fix']} "
+                       f"{got[f'm@{v_}:recheck']}")
+            items2 = [dict(x, status="pending" if x["step"] == "fix" else "running") for x in got.values()]
+            items2 = [dict(x, s2_passes=1) if x["step"] == "recheck" else x for x in items2]
+            got = rec(f"m@{v_}:recheck", "RESULT: ok\nblocking: KI-7 S2 the item loses its enchantment\n", items2, on_all)
+            expect(got[f"m@{v_}:recheck"]["status"] == "blocked"
+                   and "could not fix" in got[f"m@{v_}:recheck"]["note"] + json.dumps(got[f"m@{v_}:recheck"]),
+                   f"#356 ({kind_}): the second S2 is the owner's, saying the fixer could not fix it")
+            expect(rec(f"m@{v_}:recheck", "RESULT: ok\nblocking: KI-1 S1 a crash\n", s2_items(), on_all)[
+                       f"m@{v_}:recheck"]["status"] == "blocked", f"#356 ({kind_}): an S1 is never a standing answer's")
+
+            # #344: a release fixer's commit is held back as a known issue; the re-run is recorded flaky
+            fr = repo(f"rel-{kind_}", "neoforge-1.21.1", {"A.java": "class A {}\n"})
+            bare_of(fr, f"rel-{kind_}")
+            br = f"neoforge-{v_}" if kind_ == "branches" else "keep-current/2026-12-02"
+            git(fr, "checkout", "-q", "-B", br, check=True)
+            if kind_ == "branches":
+                git(fr, "push", "-q", "origin", br, check=True)
+            else:
+                git(fr, "push", "-q", "origin", "neoforge-1.21.1", check=True)
+            (fr / "A.java").write_text("class A { int fixed; }\n", encoding="utf-8")
+            git(fr, "commit", "-qam", "fix the flaky test", check=True)
+            items = [mk("release", fixing=True)]
+            state(items, None)
+            with State.tx(sp) as s_:
+                s_.data["forks"]["o/m"]["dir"] = str(fr)
+                s_.item(f"m@{v_}:release")["note"] = "release run: Gate B: 1 test failed in the gate body"
+            summ.write_text("RESULT: ok\n", encoding="utf-8")
+            cmd_record(argparse.Namespace(id=f"m@{v_}:release+fix", status=None, summary=str(summ), state=str(sp)),
+                       lambda *_: None)
+            with State.tx(sp) as s_:
+                rl = s_.item(f"m@{v_}:release")
+                held = dict(rl)
+                claim(s_, rl)
+            TOOL_IMPL["release"] = lambda st_, it_, log_: ("pre-release cut", {"tag": "m-1.0-mc" + v_})
+            try:
+                stR, _n = run_tool(sp, f"m@{v_}:release")
+            finally:
+                TOOL_IMPL.clear()
+                TOOL_IMPL.update(keep["TOOL_IMPL"])
+            with State.tx(sp, write=False) as s_:
+                rl = s_.item(f"m@{v_}:release")
+                rlines = release_lines(s_)
+            expect(held["status"] == "pending" and held["result"].get("fixer_commits")
+                   and "fix the flaky test" in held["result"]["fixer_commits"][0][1]
+                   and "next round" in held["result"]["findings"][0]["title"]
+                   and stR == "ok" and "re-run of the identical tree" in rl["result"].get("flaky", "")
+                   and any("fix the flaky test" in ln for ln in rlines) and any("identical tree" in ln for ln in rlines),
+                   f"#344 ({kind_}): the fixer's commit is a known issue, never released; the re-run's pass is flaky: "
+                   f"{held} {rl} {rlines}")
+
+            # gates: ci -- Gate A here, Gate B's gate of record the PR's CI (default: local, unchanged)
+            seen = []
+            fake_heavy = lambda st_, it_, cmd, log_, run=None, **kw: seen.append(kw.get("env", {}).get(GATE_B_ELSEWHERE_ENV)) \
+                or subprocess.CompletedProcess(cmd, 0, "", "")
+            try:
+                G.update(heavy_sh=fake_heavy, ci_record=lambda *a_, **k_: True, checkout=lambda d_, b_, *a_: str(fr),
+                         sv_gate_cmds=lambda *a_, **k_: [["ci-gates", "full"], ["ci-gates", "minimal"]],
+                         vco=lambda *a_: str(fr), release_gate_carried=lambda *a_: None,
+                         narrowed_guard=lambda *a_, **k_: None, commit_records=lambda *a_: None, clean=lambda *a_: None,
+                         built_jars=lambda *a_: [], commit_paths=lambda *a_: None, seg_ids=lambda *a_: [])
+                fb_keep = {k: getattr(mod("fb"), k) for k in ("reuse_on", "note_ab_green", "drop_ab_green")}
+                mod("fb").reuse_on, mod("fb").note_ab_green = (lambda: False), (lambda *a_, **k_: None)
+                mod("fb").drop_ab_green = lambda *a_, **k_: None
+                for gates_, want in ((None, None), ("ci", "1")):
+                    state([mk("gates")], None, gates_)
+                    seen.clear()
+                    with State.tx(sp, write=False) as s_:
+                        note_, res_ = t_gates(s_, s_.item(f"m@{v_}:gates"), str(tmp / "g.log"))
+                    expect(seen and all(x == want for x in seen)
+                           and (("Gate B and Gate C are the PR's CI" in note_) == (gates_ == "ci")),
+                           f"#356 ({kind_}): gates {gates_ or 'local'}: {seen} {note_}")
+            finally:
+                G.update({k: v for k, v in keep.items() if k != "TOOL_IMPL"})
+                for k, v in (fb_keep if "fb_keep" in dir() else {}).items():
+                    setattr(mod("fb"), k, v)
+
+        # option C: a round's fix that is not version-specific gets its own PR to an owned repository's default branch
+        for kind_, v_, br in (("single", "1.21.1", "neoforge-1.21.1"), ("branches", "1.21.4", "neoforge-1.21.4")):
+            for owned in (True, False):
+                name = f"up-{kind_}-{owned}"
+                files = {"Shared.java": "class Shared {}\n", "Ver.java": "class Ver { int v1; }\n"}
+                if owned:
+                    files[".github/port-publish.json"] = '{"own_mod": true}\n'
+                ur = repo(name, "main", files)
+                git(ur, "checkout", "-q", "-b", br, check=True)
+                (ur / "Ver.java").write_text("class Ver { int v2; }\n", encoding="utf-8")
+                git(ur, "commit", "-qam", "the version's own code", check=True)
+                (ur / "Shared.java").write_text("class Shared { int fixed; }\n", encoding="utf-8")
+                git(ur, "commit", "-qam", "fix a shared defect", check=True)
+                shared_fix = git(ur, "rev-parse", "HEAD").stdout.strip()
+                (ur / "Ver.java").write_text("class Ver { int v2; int fixed; }\n", encoding="utf-8")
+                git(ur, "commit", "-qam", "fix a version-specific defect", check=True)
+                ver_fix = git(ur, "rev-parse", "HEAD").stdout.strip()
+                ub = bare_of(ur, name)
+                git(ur, "push", "-q", "origin", "main", br, check=True)
+                git(ur, "remote", "set-head", "origin", "main", check=True)
+                posted = []
+                G["gh"] = lambda path, method="GET", data=None: (posted.append((method, path, data)),
+                                                                 {"number": 41} if method == "POST" else [])[1]
+                F_ = {"dir": str(ur), "head": "neoforge-1.21.1", "kind": kind_}
+
+                class _Su:
+                    data = {"date": "2026-12-02"}
+                    items = [{"id": f"m@{v_}:fix", "fork": "o/m", "version": v_, "step": "fix", "status": "ok",
+                              "result": {"fixed": [["KI-1", shared_fix], ["KI-2", ver_fix]], "commits": []}}]
+                try:
+                    lines = send_upstream(_Su(), {"fork": "o/m", "version": "1.21.1"}, F_, str(tmp / "u.log"))
+                finally:
+                    G["gh"] = keep["gh"]
+                pushed = git(ub, "for-each-ref", "--format=%(refname:short)", "refs/heads/keep-current/").stdout.split()
+                pick = git(ub, "log", "-1", "--format=%B", pushed[0]).stdout if pushed else ""
+                if owned:
+                    expect(any("PR #41 to main, opened, not merged" in ln for ln in lines)
+                           and any("version-specific" in ln and ver_fix[:10] in ln for ln in lines)
+                           and pushed == [f"keep-current/2026-12-02-upstream-{shared_fix[:7]}"]
+                           and f"(cherry picked from commit {shared_fix})" in pick
+                           and [p_ for p_ in posted if p_[0] == "POST"][0][2]["base"] == "main"
+                           and not any(p_[1].endswith("/merge") for p_ in posted),
+                           f"option C ({kind_}, owned): the shared fix gets its own -x PR to main, never merged; the "
+                           f"version-specific one is listed: {lines} {pushed} {posted}")
+                else:
+                    expect(not pushed and not [p_ for p_ in posted if p_[0] == "POST"]
+                           and any("offer it to the authors" in ln for ln in lines),
+                           f"option C ({kind_}, a port): listed for the close, nothing pushed: {lines} {pushed}")
+
+        # #357: the round's state saved head-only on the head branch, adopted by another clone once stale
+        PUBLISH = True
+        hd = repo("statefork", "neoforge-1.21.1", {"A.java": "class A {}\n"})
+        hb = bare_of(hd, "statefork")
+        git(hd, "push", "-q", "origin", "neoforge-1.21.1", check=True)
+        rd = tmp / "rd1"
+        (rd / "round").mkdir(parents=True)
+        sp1 = rd / "round/STATE.json"
+        (rd / "round/frozen.json").write_text('{"forks": [{"repo": "o/sf"}]}\n', encoding="utf-8")
+        items = [{"id": "sf@1.21.1:merge", "fork": "o/sf", "version": "1.21.1", "step": "merge", "kind": "tool", "arg": "",
+                  "phase": "overhead", "status": "ok", "deps": [], "dirs": [], "result": {"merge_sha": "a" * 40},
+                  "fixes": 0},
+                 {"id": "sf@1.21.1:release", "fork": "o/sf", "version": "1.21.1", "step": "release", "kind": "tool",
+                  "arg": "", "phase": "overhead", "status": "running", "deps": [], "dirs": [], "result": {}, "pid": 1,
+                  "host": "lost", "fixes": 0}]
+        sp1.write_text(json.dumps({"round_dir": str(rd), "date": "2026-12-02", "allow": [], "plan": {"repo": "o/sf", "issue": 12},
+                                   "config": {"forks": [{"repo": "o/sf"}]},
+                                   "forks": {"o/sf": {"name": "sf", "kind": "single", "base": "1.21.1",
+                                                      "head": "neoforge-1.21.1", "dir": str(hd), "versions": []}},
+                                   "items": items}), encoding="utf-8")
+        c1 = publish_state(sp1, force=True)
+        c2 = publish_state(sp1)
+        saved = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout or "{}")
+        changed = git(hb, "show", "--name-only", "--format=", "neoforge-1.21.1").stdout.split()
+        expect(c1 and c2 is None and saved.get("state", {}).get("plan", {}).get("issue") == 12
+               and saved.get("frozen") == {"forks": [{"repo": "o/sf"}]} and changed == [ROUND_STATE_PATH]
+               and "[skip ci]" in git(hb, "log", "-1", "--format=%s", "neoforge-1.21.1").stdout,
+               f"#357: the state and the frozen plan saved on the head branch, one file, unchanged not saved again: "
+               f"{c1} {c2} {changed}")
+        expect(mod("fb").head_only(ROUND_STATE_PATH) and code_changes(str(hd), "HEAD", f"origin/neoforge-1.21.1") == []
+               if not git(hd, "fetch", "-q", "origin").returncode else False,
+               "#357: the saved state is head-only and no code change")
+        # the head's own unpushed commit and the state commit on origin: both kept, the head's push goes through
+        (hd / "A.java").write_text("class A { int x; }\n", encoding="utf-8")
+        git(hd, "commit", "-qam", "the driver's own head commit", check=True)
+        mine = git(hd, "rev-parse", "HEAD").stdout.strip()
+        expect(push_ahead(str(hd), "neoforge-1.21.1")
+               and git(hb, "merge-base", "--is-ancestor", c1, "neoforge-1.21.1").returncode == 0
+               and git(hb, "log", "-1", "--format=%s", "neoforge-1.21.1").stdout.strip() == "the driver's own head commit"
+               and mine != git(hb, "rev-parse", "neoforge-1.21.1").stdout.strip(),
+               "#357: the head's own commit goes on top of the saved state on origin, neither lost")
+        # adopt: refused while fresh, taken once stale, by a second clone (a lost container's state, running item reaped)
+        clone2 = tmp / "clone2"
+        git(tmp, "clone", "-q", str(hb), str(clone2), check=True)
+        rd2 = tmp / "rd2"
+        rd2.mkdir()
+        ad = lambda **k_: argparse.Namespace(**dict(dict(plan="o/sf#12", fork=[f"o/sf={clone2}"], head=None,
+                                                          round_dir=str(rd2), state=None, force_stale=False), **k_))
+        buf = []
+        rc_fresh = cmd_adopt(ad(), buf.append)
+        rc_plan = cmd_adopt(ad(plan="o/sf#13"), buf.append)
+        old = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout)
+        old["updated_at"] = "2026-01-01T00:00:00Z"
+        commit_file_to(str(hd), "neoforge-1.21.1", ROUND_STATE_PATH, json.dumps(old), "an old saved state [skip ci]")
+        buf.clear()
+        rc_ok = cmd_adopt(ad(), buf.append)
+        rs2 = json.loads((rd2 / "round/STATE.json").read_text(encoding="utf-8"))
+        rel2 = next(x for x in rs2["items"] if x["step"] == "release")
+        lease = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout)
+        expect(rc_fresh == 3 and rc_plan == 2 and rc_ok == 0 and rs2["round_dir"] == str(rd2.resolve())
+               and rs2["forks"]["o/sf"]["dir"] == str(clone2.resolve()) and rel2["status"] == "pending"
+               and "pid" not in rel2 and (rd2 / "round/frozen.json").is_file()
+               and age_seconds(lease["updated_at"]) < 600 and lease["state"].get("adopted")
+               and any("resumed" in ln for ln in buf),
+               f"#357: adopt refuses a fresh state and another plan, then restores a stale one with this clone, the "
+               f"lost step re-queued, the lease taken, and resumes: {rc_fresh} {rc_plan} {rc_ok} {rel2} {buf[-3:]}")
+        expect(cmd_adopt(ad(), lambda *_: None) == 2, "#357: adopt refuses over a round this session already has")
+        PUBLISH = False
+
+        # close-anyway --from-record: the plan issue, the round's PRs and the pre-releases, saying it is from the record
+        fake = {"repos/o/sf/issues/12": {"created_at": "2026-12-02T15:00:00Z"},
+                "repos/o/sf/issues/12/comments?per_page=100": [{"body": "retry"}],
+                "repos/o/sf/pulls?state=all&per_page=100": [
+                    {"number": 7, "title": "keep-current 2026-12-02: 1.21.1", "head": {"ref": "keep-current/2026-12-02"},
+                     "base": {"ref": "neoforge-1.21.1"}, "merged_at": "2026-12-02T18:00:00Z", "created_at": "2026-12-02T16:00:00Z"},
+                    {"number": 8, "title": "keep-current 2026-12-02: 1.21.4", "head": {"ref": "keep-current/2026-12-02-1.21.4"},
+                     "base": {"ref": "neoforge-1.21.4"}, "state": "open", "created_at": "2026-12-02T17:00:00Z"},
+                    {"number": 3, "title": "old", "head": {"ref": "keep-current/2026-11-25"}, "base": {"ref": "x"},
+                     "created_at": "2026-11-25T16:00:00Z"},
+                    {"number": 9, "title": "someone's", "head": {"ref": "feature"}, "base": {"ref": "x"},
+                     "created_at": "2026-12-02T16:00:00Z"}],
+                "repos/o/sf/releases?per_page=100": [{"tag_name": "sf-1.0-mc1.21.1", "prerelease": True,
+                                                      "created_at": "2026-12-02T19:00:00Z"},
+                                                     {"tag_name": "sf-0.9-mc1.21.1", "prerelease": True,
+                                                      "created_at": "2026-11-20T19:00:00Z"}]}
+        text = from_record("o/sf#12", ["o/sf"], api=lambda p_, *a_: fake.get(p_, []))
+        expect("Written from the record" in text and "cost table and the ledger status updates are missing" in text
+               and "#7 keep-current 2026-12-02: 1.21.1 (neoforge-1.21.1): merged" in text
+               and "#8 keep-current 2026-12-02: 1.21.4 (neoforge-1.21.4): open -- not merged this round" in text
+               and "pre-release sf-1.0-mc1.21.1" in text and "sf-0.9" not in text and "#3 " not in text
+               and "#9 " not in text, f"#357: the close from the record: {text}")
+        posted = []
+        G["gh"] = lambda path, method="GET", data=None: (posted.append((method, path)), fake.get(path, []))[1]
+        try:
+            rc_ = main(["close-anyway", "--from-record", "--plan", "o/sf#12", "--fork", "o/sf", "--state",
+                        str(tmp / "no-such-state.json")])
+        finally:
+            G["gh"] = keep["gh"]
+        expect(rc_ == 0 and ("POST", "repos/o/sf/issues/12/comments") in posted,
+               f"#357: close-anyway --from-record needs no state and posts the close: {rc_} {posted}")
+    PUBLISH = keep_pub
+
+
 def self_check():
     t0 = time.monotonic()
     ok = True
@@ -7700,8 +8686,9 @@ def self_check():
                                                "GIT_COMMITTER_EMAIL")}
     os.environ.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
                        "GIT_COMMITTER_EMAIL": "t@example.com"})
-    global gh, sh, PIN_JAR, KIT_NEWEST
+    global gh, sh, PIN_JAR, KIT_NEWEST, PUBLISH
     real_gh, real_sh = gh, sh
+    PUBLISH = False            # the saved state copy is tested by its own fixtures (self_check_round_state)
     KIT_NEWEST = lambda: None   # never the network: a test that needs a published kit sets its own
     saved = dict(TOOL_IMPL)
     pinned_jars = []           # a head job's workflow pins (head_pins): recorded, never downloaded
@@ -7779,6 +8766,7 @@ def self_check():
         return rc, "\n".join(buf)
     self_check_bump(expect)
     self_check_depgate_waiver_fence(expect)
+    self_check_settings_state(expect)
     self_check_narrowed_guard(expect)
     self_check_post_merge(expect)
     self_check_owned_round(expect)
@@ -10256,7 +11244,8 @@ def main(argv=None):
                     ("record", "record an agent job's outcome"), ("gate", "a full gate run under the one-gate lock"),
                     ("retry", "a blocked or failed item back to pending"),
                     ("close-anyway", "the owner chose to close over the blocked items"),
-                    ("waive", "the owner waived a gate's failure on one route for one failure signature (#356)")):
+                    ("waive", "the owner waived a gate's failure on one route for one failure signature (#356)"),
+                    ("adopt", "restore a round another session started from its saved state, then resume it (#357)")):
         s = sub.add_parser(name, help=h)
         s.add_argument("--state", default=STATE_DEFAULT)
         if name in ("run", "record", "retry", "waive"):
@@ -10267,6 +11256,19 @@ def main(argv=None):
             s.add_argument("--why", help="the owner's reason (default: tooling gap)")
         if name == "close-anyway":
             s.add_argument("--why", help="the owner's answer (recorded)")
+            s.add_argument("--from-record", action="store_true", help="no saved state: write the close from the plan "
+                           "issue, the round's PRs and the pre-releases, saying so (#357)")
+        if name in ("close-anyway", "adopt"):
+            s.add_argument("--plan", help="the plan issue, OWNER/REPO#N")
+            s.add_argument("--fork", action="append", default=[], metavar="OWNER/REPO=DIR", help="every fork of the round")
+        if name == "close-anyway":
+            s.add_argument("--since", help="the round's start (ISO; default: the plan issue's creation)")
+            s.add_argument("--dry-run", action="store_true", help="print the close, post nothing")
+            s.add_argument("--out", help="also write the close to this file")
+        if name == "adopt":
+            s.add_argument("--head", help="the head branch holding the saved state (default: each clone's heads)")
+            s.add_argument("--round-dir", default=".", help="this session's round directory (default .)")
+            s.add_argument("--force-stale", action="store_true", help=argparse.SUPPRESS)
         if name == "retry":
             s.add_argument("--why", help="what changed (recorded)")
             s.add_argument("--allow", action="store_true", help="the owner allowed this one step on the plan issue")
@@ -10286,12 +11288,16 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd != "init":
         a.state = str(pathlib.Path(a.state).resolve())   # every job and record line names it absolutely (workers run in worktrees)
-    if a.cmd != "init" and not pathlib.Path(a.state).is_file():
+    fresh = a.cmd == "adopt" or (a.cmd == "close-anyway" and a.from_record)
+    if a.cmd == "adopt" and not a.plan:
+        print("round: adopt needs --plan OWNER/REPO#N and --fork OWNER/REPO=DIR for every fork of the round")
+        return 2
+    if a.cmd != "init" and not fresh and not pathlib.Path(a.state).is_file():
         print(f"round: no {a.state}: run `round.py init` first")
         return 2
     return {"init": cmd_init, "drive": cmd_drive, "next": cmd_next, "status": cmd_status, "resume": cmd_resume,
             "run": cmd_run, "record": cmd_record, "gate": cmd_gate, "retry": cmd_retry,
-            "close-anyway": cmd_close_anyway, "waive": cmd_waive}[a.cmd](a)
+            "close-anyway": cmd_close_anyway, "waive": cmd_waive, "adopt": cmd_adopt}[a.cmd](a)
 
 
 if __name__ == "__main__":

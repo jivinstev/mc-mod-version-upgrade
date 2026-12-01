@@ -197,6 +197,10 @@ DRIVER_PHASE_RULE = ("The driver marks every item with python3 mmvu/tools/port-c
 GOLDEN_SV_PROMPT = TOOLS / "golden/round-task-single-version.txt"
 # the per-fork fields `install` rebuilds from flags only: an existing config's values are warned about or kept
 KEPT = (("ledger_issues", "--ledger-issues"), ("depends_on", "--depends-on"))
+# the per-fork settings the owner writes into the config by hand (no flag sets them), carried over as they are by every
+# re-install: where the round's gates run (`gates`: local, the default, or ci) and the standing answers it may take
+# itself (`standing_answers`), both read by tools/round.py; `gate_hosts`, read by tools/round-preflight.py
+OWNER_SET = ("gates", "standing_answers", "gate_hosts")
 TRAILER_RE = re.compile(r"^[A-Za-z][\w-]*: \S.*$")
 
 
@@ -659,7 +663,15 @@ def install(a, say=print, repo_info=None):
             again = " ".join(f"--post-merge {of['repo']}={shlex.quote(json.dumps(c, sort_keys=True))}" for c in old_pm)
             print(f"weekly-plan: warning: the existing {CONFIG} has post_merge commands for {of['repo']}, which this "
                   f"run drops: re-pass {again}, or rerun with --keep-existing", file=sys.stderr)
+    olds = {of.get("repo"): of for of in ((old or {}).get("forks") or []) if isinstance(of, dict)} \
+        if isinstance(old, dict) else {}
+    for k_ in ("gate_hosts",):                  # a set-wide owner setting
+        if isinstance(old, dict) and k_ in old:
+            cfg[k_] = old[k_]
     for f in cfg["forks"]:
+        for k_ in OWNER_SET:
+            if k_ in olds.get(f["repo"], {}):
+                f[k_] = olds[f["repo"]][k_]
         if f["repo"] in pmerge:
             f["post_merge"] = pmerge[f["repo"]]
         if f["repo"] in rbump:
@@ -1892,6 +1904,18 @@ def self_check():
         rc, o = inst("--plan-owner", "someone", "--keep-existing", argv=argv2, info=par)
         expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8"))["forks"][0]["after_repin"]
                == c6["forks"][0]["after_repin"], f"--keep-existing keeps it: {o}")
+        # #356: the settings the owner writes by hand (gates, standing_answers, gate_hosts) survive every re-install
+        cfg_h = json.loads((fork / CONFIG).read_text(encoding="utf-8"))
+        cfg_h["forks"][0].update(gates="ci", standing_answers={"flaky_on_retry": True}, gate_hosts=["cdn.example.io"])
+        cfg_h["gate_hosts"] = ["mirror.example.com"]
+        (fork / CONFIG).write_text(json.dumps(cfg_h), encoding="utf-8")
+        gq(fork, "commit", "-qam", "the owner's settings")
+        rc, o = inst("--plan-owner", "someone", argv=argv2, info=par)
+        c8 = json.loads((fork / CONFIG).read_text(encoding="utf-8"))
+        expect(rc == 0 and c8["forks"][0].get("gates") == "ci" and c8["forks"][0].get("standing_answers") ==
+               {"flaky_on_retry": True} and c8["forks"][0].get("gate_hosts") == ["cdn.example.io"]
+               and c8.get("gate_hosts") == ["mirror.example.com"],
+               f"#356: a re-install keeps the owner's hand-set settings: {c8}")
         for spec in ("o/other=x", "o/lib=", "x", 'o/lib=echo "open'):
             rc, o = inst("--plan-owner", "someone", "--after-repin", spec, argv=argv2, info=par)
             expect(rc == 2 and "--after-repin" in o, f"--after-repin {spec!r} refused: {rc} {o}")

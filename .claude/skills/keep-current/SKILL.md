@@ -579,6 +579,29 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   and certified another commit, the PR step blocks naming both instead of looping (#359). A job whose worker a restart killed is offered again by `round.py resume` and never
   counts as an attempt (its earlier attempt's summary is set aside as `<job>.prevN.md`). `round.py status` is a
   compact table.
+- **Per-fork settings the owner writes into `.github/weekly-plan.json`** (#356; MMVU's default is unchanged for a fork
+  that sets none, and a re-install keeps them): `"gates": "ci"` in a fork's entry makes the PR's CI Gate B's gate of
+  record as it already is Gate C's on a `ci_record` workflow -- the round's gates step runs the build and Gate A only
+  (ci-gates.py records Gate B as `elsewhere`), then the PR's CI decides (`"local"`, the default, runs Gate A/B here as
+  before). `"standing_answers"` turns on, each by name, the calls the round then takes itself, each listed with its
+  evidence in the closing comment (and shown in the plan issue): `flaky_on_retry` (a gate that failed and passed on
+  its one retry is green, recorded flaky; flaky again in the round, a known issue that does not block),
+  `records_only_authorship` (a job blocked only about which step wrote a records-only file -- its `authorship: <path>`
+  lines name only the ledger, README.md, a `.port/` record or a generated Port CI workflow -- is retried with
+  `--allow`), `s2_at_version` (an S2 found at the version being worked goes to the fixer and then the re-check, once,
+  instead of a stop; a second time it is the owner's, saying the fixer could not fix it), `tooling_gap` (a gate failing
+  for the round's own tooling -- no root build, a refused artifact host -- is waived for that route and signature when
+  the same gate passed at a lower version this round, the version's gates are green and its dependent ships nothing
+  there). None is on unless the owner sets it.
+- **A release (or merge) fixer only re-runs** (#344): those steps act on a sha a commit cannot change. A commit the
+  fixer makes is never released over and never dropped: it becomes a known issue fixed through the default branch next
+  round, listed with its sha in the close; a release that passes on the re-run of the identical tree after an in-gate
+  failure is recorded as `passed on re-run of the identical tree` (flaky), not a clean pass.
+- **Fixes back to the default branch** (option C): at each fork's ledger step, every fix commit the round's jobs made
+  on a version branch whose files were all identical on the default branch and that branch before it gets, on an owned
+  repository, its own PR to the default branch -- a `cherry-pick -x` on `keep-current/<date>-upstream-<sha7>`, opened
+  and never merged; a version-specific fix, a cherry-pick that conflicts, and on a port (not owned) every such fix are
+  listed in the close instead (the authors' repository is never pushed to). Never a stop.
 - **The library pre-merge dependent gate.** A library version merges only after the dependent's Gate C passed against
   the library's candidate jar: after the library version's own gates and review, the driver gates each dependent that
   has that version on a throwaway worktree of the dependent's branch, `fork-port.py --from-stage setup --gates full
@@ -908,7 +931,17 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    version the fix did not reach stays open, and the note names it. The next plan lists the entries added since the
    last plan issue under "New in the ledger since the last plan" (a plan with none is unchanged).
    **A round that stops** (a missing clone, a stop that needs the owner, no quota) **leaves the plan issue open**: say why in
-   one comment; next Tuesday's plan carries its ticks and replies forward. Only step 6 closes it.
+   one comment; next Tuesday's plan carries its ticks and replies forward. Only step 6 closes it. **Another session or
+   account can finish it** (#357), rather than wait for Tuesday: the driver keeps the round's state (`STATE.json` and
+   `frozen.json`) in `.port/ROUND-STATE.json` on the set's first fork's head branch -- head-only (never merged up),
+   written by the driver alone under its lock after each step and on a heartbeat, ignored by Port CI's push trigger.
+   `python3 tools/round.py adopt --plan <owner/repo>#<N> --fork <owner/repo>=<clone> ...` restores it into a new session
+   (each fork's clone given here) and then does what `resume` does; it refuses while the saved state is under an hour
+   old (its driver may still run), another plan, or a different fork set. A round with no saved state (one started
+   before this, or a lost copy) is closed with `python3 tools/round.py close-anyway --from-record --plan <owner/repo>#<N>
+   --fork <owner/repo> ...`: the close from the plan issue and its replies, the round's `keep-current/<date>*` PRs and
+   the pre-releases since the plan opened, saying plainly that it was written from the record and that the cost table
+   and the ledger updates are missing (`--dry-run` prints it instead of posting).
 6. **Close.** On the plan issue, one closing comment with the outcome -- per fork: the merged PRs, the pre-releases cut
    (each by its full tag, which the owner's `/promote` reads; the comment says, mid-line, that once they have played
    them the owner comments `/promote` on this issue, or `/promote <version> ...` for some versions only),
