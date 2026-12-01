@@ -10,6 +10,7 @@
     python3 tools/round.py status [--state ...] [--json | --markdown]
     python3 tools/round.py resume [--state ...]                  # after a restart: reap dead steps, re-list jobs
     python3 tools/round.py retry  ID [--why TEXT] [--allow] [--state ...]   # a blocked item again, after the owner answered
+    python3 tools/round.py waive  ID --signature TEXT [--why TEXT] [--state ...]   # a gate's tooling gap, one route and signature
     python3 tools/round.py gate   [--state ...] -- COMMAND ...   # run a full gate run under the machine's one-gate lock
     python3 tools/round.py --self-check
 
@@ -228,10 +229,20 @@ class StepError(Exception):
     pass
 
 
+class GateFail(StepError):
+    """A gate's failure on a named route ("local": this machine's build; "ci": the dependent's CI): a waiver granted for
+    a tooling gap covers one route and one failure signature (#356), never the step's name."""
+
+    def __init__(self, msg, route):
+        super().__init__(msg)
+        self.route = route
+
+
 class Blocked(Exception):
-    def __init__(self, msg="", res=None):
+    def __init__(self, msg="", res=None, route=None):
         super().__init__(msg)
         self.res = res or {}
+        self.route = route
 
 
 REVIEW_AGAIN = ("reviewref", "review", "fix", "recheck")
@@ -1231,12 +1242,26 @@ def runnable(st):
             continue
         if it["status"] != "pending" or not free(it):
             continue
+        if it["step"] == "gates" and fixer_out(st, it):
+            continue                    # #359: fenced -- a fixer's commits land before the gated commit, never after it
         if all(st.item(d)["status"] in ("ok", "skipped") for d in it["deps"]):
             take(it)
     if not out and not running and (not owner_can_unblock(st) or st.data.get("close_anyway")):
         close = [it for it in st.items if it.get("close") and it["status"] == "pending"]
         out += close
     return out
+
+
+def fixer_out(st, it):
+    """The fixer or agent job of the same fork and version that is out (or a failed tool step whose fixer is about to
+    be), which the version's gates wait for (#359: fixer commits that landed after the gated commit sent one version
+    back to its gates four times; fenced, every fixer commit is in the commit the gates certify, and a fixer of a
+    post-gate step that commits later causes exactly one re-gate of the new tip). -> its id or None."""
+    for x in st.items:
+        if x is not it and x["fork"] == it["fork"] and x["version"] == it["version"] and (
+                (x["status"] == "running" and is_agent_work(x)) or (x["status"] == "failed" and x["kind"] == "tool")):
+            return x["id"]
+    return None
 
 
 def owner_can_unblock(st):
@@ -1278,6 +1303,8 @@ def proc_start(pid):
 
 
 def claim(st, it):
+    for k in ("waived", "route"):           # a waiver stands for one result: a new run's own decides (#356)
+        (it.get("result") or {}).pop(k, None)
     it["status"] = "running"
     it["started"] = now()
     it["pid"] = os.getpid()
@@ -1552,14 +1579,15 @@ FIX_HINT = {
     "gates": "A red full gate run: read .port/<v>/GATES-RED.md and RESIDUE.md (or the ci-gates summary on a "
              "single-version branch), fix the cause at this version, commit. Do not re-run the full gates yourself.",
     "depgate": "The DEPENDENT's Gate C failed against this LIBRARY version's candidate jar (built from this version's "
-               "branch, before its merge). That is a finding on the library version: grade it with known-issues.py add "
-               "(a crash is S1) on the library's head, find the cause in the library at this version (the dependent's "
+               "branch, before its merge). That is a finding on the library version: write its `finding:` line, graded "
+               "by the rubric (a crash is S1; never commit to a known-issues ledger: only the driver writes it), find the cause in the library at this version (the dependent's "
                "GATES-RED.md / RESIDUE.md copied into the log directory name it), fix it on the library's version "
                "branch, commit. The driver re-runs the library's full gates and this dependent gate before the merge.",
     "depgate-head": "The DEPENDENT's gates (ci-gates.py full and minimal on its head, the library's candidate jar put "
                     "into mavenLocal where its Port CI pins the library's release) failed against this LIBRARY head's "
                     "candidate jar, built by the library's own gate run before its merge. That is a finding on the "
-                    "library: grade it with known-issues.py add (a crash is S1) where the library keeps its ledger, find "
+                    "library: write its `finding:` line, graded by the rubric (a crash is S1; never commit to a known-issues "
+                    "ledger: only the driver writes it), find "
                     "the cause in the library (the dependent's ci-gates summaries copied into the log directory name "
                     "it), fix it on the library's work branch, commit. The driver re-runs the library's gates and this "
                     "dependent gate before the merge.",
@@ -1700,6 +1728,7 @@ def job_task(st, it):
                 "version and the mechanical-merge share (step 6).",
                 "Add the `### Lessons for the migrator` table (step 6; a `| none | | | |` row when there is none).",
                 *harvest_lines(st), *hand_repin_lines(st), *kit_lines(st), *disproved_lines(st), *filing_lines(st),
+                *waiver_lines(st),
                 "Close the issue (state completed) only when every item in status is ok, skipped or a blocked item "
                 "that waits on the owner and is named in the comment; a round that stopped leaves it open (step 5).",
                 *trial_lines(st),
@@ -1766,7 +1795,8 @@ def job_task(st, it):
                 f"origin/{F['head']}`), fix it with its reproduction where it has one, keep A/B green ("
                 + (f"`python3 {T / 'fork-port.py'} --repo {co} --target {v} --from-stage measure --gates ab`"
                    if vb else "ci-gates.py with --gatec none") + "), commit each fix on its own. A new finding is "
-                "graded with known-issues.py add (step 5). Write a `fixed: <ID> <sha>` line per fixed issue: the "
+                "its `finding:` line, graded by the rubric (step 5): never a commit to a known-issues ledger -- only the "
+                "driver writes it, and takes out a job's ledger commit. Write a `fixed: <ID> <sha>` line per fixed issue: the "
                 "driver sets the ledger statuses from them. The versions below were checked before this job (the round's "
                 f"lowest check); if you still find a listed defect at a version below {v} (`git show "
                 "origin/neoforge-<lower>:<file>`), fix it here as asked and write `lowest: <ID> <that version>`: the "
@@ -3290,6 +3320,14 @@ def t_depgate(st, it, log):
     if not (dep["kind"] == "branches" and v in dep["versions"]):
         return depgate_head(st, it, lib, dep, v, lco, jars, log)
     git(dep["dir"], "fetch", "-q", "origin", f"neoforge-{v}", check=True)
+    layout = local_layout(dep["dir"], f"origin/neoforge-{v}")
+    if layout == "mods":                    # one Gradle build per mod folder, no root build: each mod gated by itself
+        return depgate_head(st, it, lib, dep, v, lco, jars, log, br=f"neoforge-{v}")
+    if layout is None:
+        raise Blocked(f"{it['extra']['dependent']} {v}: {NO_ROOT_BUILD} at its root, and no mod folder with its own "
+                      "build and Port CI workflow (port-ci.py --mod-dir): the local dependent gate does not support this "
+                      "layout. The CI route (a dependent workflow with dep_override) gates it; else the owner decides",
+                      route="local")
     work = st.rdir / "round/work" / f"depgate-{dep['name']}-{v}"
     evid = st.rdir / "round/logs" / job_id(it)
     evid.mkdir(parents=True, exist_ok=True)
@@ -3317,8 +3355,9 @@ def t_depgate(st, it, log):
             why = why or (f"{label}/GATES-RED.md" if (rd / "GATES-RED.md").is_file()
                           else gates_green(rd / "GATES.md", wt_head, v, overlay=True))
         if why:
-            raise StepError(f"{it['extra']['dependent']} {v}: Gate C against {it['fork']}'s candidate jar is NOT green "
-                            f"({why}; evidence in {evid}): a blocking finding on the library version, which does not merge")
+            raise GateFail(f"{it['extra']['dependent']} {v}: Gate C against {it['fork']}'s candidate jar is NOT green "
+                           f"({why}; evidence in {evid}): a blocking finding on the library version, which does not merge",
+                           "local")
     finally:
         git(dep["dir"], "worktree", "remove", "--force", str(work))
         shutil.rmtree(work, ignore_errors=True)
@@ -3467,6 +3506,25 @@ def run_jar_digests(slug, run_id):
     return out
 
 
+def release_digests(slug, run_id, sha):
+    """The candidate's jars as a release of `slug` carries them, when one was cut from this candidate -- its tag at the
+    PR head `sha`, or its notes naming the run -- with GitHub's own sha256 of each asset (the release API's `digest`,
+    over api.github.com alone): the CI route's fallback when the run annotated no digests (#356). -> (tag, {name:
+    sha256}), (None, {}) when there is none."""
+    try:
+        rels = gh(f"repos/{slug}/releases?per_page=30") or []
+    except Exception:                       # noqa: BLE001 -- a fallback that cannot read is no fallback
+        return None, {}
+    for r in rels:
+        if not ((sha and r.get("target_commitish") == sha) or f"actions/runs/{run_id}" in (r.get("body") or "")):
+            continue
+        out = {a["name"]: a["digest"].split(":", 1)[1] for a in r.get("assets") or []
+               if a.get("name", "").endswith(".jar") and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")}
+        if out:
+            return r["tag_name"], out
+    return None, {}
+
+
 def run_jars(slug, run_id, into):
     """The `jars` artifact of a Port CI run unpacked into `into`. -> the jar paths."""
     import io
@@ -3510,28 +3568,43 @@ def depgate_ci(st, it, dep, v, log):
     run_id = ci.get("run_id")
     if not run_id:
         raise StepError(f"{lib_slug} {v}: its PR's Port CI run is not recorded (the ci step names it): run ci again")
-    digests, art = run_jar_digests(lib_slug, run_id), "jars"
-    if not digests:                         # a run before the digest annotations: the jars themselves
+    digests, art, source = run_jar_digests(lib_slug, run_id), "jars", f"{lib_slug}#{run_id}/jars"
+    if not digests:
+        # #356: no digest annotations. First the checksum GitHub keeps for a release asset built from this candidate
+        # (api.github.com alone), then the `jars` artifact (a re-download through api.github.com and the storage it
+        # redirects to); only when neither is reachable does the local route run
+        tried = []
         try:
-            jars, art = run_jars(lib_slug, run_id, st.rdir / "round/work" / f"candidate-{st.fork(lib_slug)['name']}-{v}")
-        except OSError as e:                # URLError: this session cannot reach the artifact storage
-            say_to(log)(f"{lib_slug} run {run_id} names no jar digests and its `jars` artifact cannot be downloaded "
-                        f"here ({e}): the local dependent gate runs instead")
+            pr_sha = ((seg_item(st, it, "pr") or {}).get("result") or {}).get("sha")
+        except (KeyError, StopIteration):
+            pr_sha = None
+        tag, digests = release_digests(lib_slug, run_id, pr_sha)
+        if digests:
+            source = f"{lib_slug}@{tag}"
+        else:
+            tried.append("no release of the candidate carries a sha256")
+            try:
+                jars, art = run_jars(lib_slug, run_id, st.rdir / "round/work" / f"candidate-{st.fork(lib_slug)['name']}-{v}")
+                digests, source = {j.name: hashlib.sha256(j.read_bytes()).hexdigest() for j in jars}, f"{lib_slug}#{run_id}/{art}"
+            except (OSError, StepError) as e:   # URLError, or a refused redirect: no artifact storage from here
+                tried.append(f"its `jars` artifact cannot be downloaded here ({e})")
+        if not digests:
+            say_to(log)(f"{lib_slug} run {run_id} names no jar digests; {'; '.join(tried)}: the local dependent gate "
+                        "runs instead")
             return None
-        digests = {j.name: hashlib.sha256(j.read_bytes()).hexdigest() for j in jars}
     entry = {}
     for ga, p in sorted(pins.items()):
         jar, why = candidate_jar([pathlib.Path(n) for n in sorted(digests)], p["asset"], v)
         if not jar:
             raise StepError(f"{lib_slug} run {run_id}'s jars: {why} (the asset {dep_slug} pins): which is the candidate?")
-        entry[ga] = f"{lib_slug}#{run_id}/{art}/{jar.name}={ga}:{p['version']}@{digests[jar.name]}"
+        entry[ga] = f"{source}/{jar.name}={ga}:{p['version']}@{digests[jar.name]}"
     if len(per) > 1 or per[0][0]:           # several mods: each mod's workflow, its own pins, one after another
         texts = []
         for n_, p_, ps in per:
             ok, text = depgate_dispatch(st, it, dep_slug, br, run_id, p_, [entry[ga] for ga in sorted(ps)], log, key=n_)
             if not ok:
-                raise StepError(f"{dep_slug} {v} ({n_}): its CI against {lib_slug}'s candidate jar (run {run_id}) is NOT "
-                                f"green ({text}): a blocking finding on the library version, which does not merge")
+                raise GateFail(f"{dep_slug} {v} ({n_}): its CI against {lib_slug}'s candidate jar (run {run_id}) is NOT "
+                               f"green ({text}): a blocking finding on the library version, which does not merge", "ci")
             texts.append(f"{n_}: {text}")
         return (f"{dep_slug} {v}: every mod's CI green against {lib_slug}'s candidate jar (PR run {run_id})",
                 {"evidence": "; ".join(texts)[:600], "candidate_run": run_id})
@@ -3557,8 +3630,8 @@ def depgate_ci(st, it, dep, v, log):
             for k in ("dispatched_at", "dispatched_for"):
                 s2.item(it["id"])["result"].pop(k, None)
     if not ok:
-        raise StepError(f"{dep_slug} {v}: its CI against {lib_slug}'s candidate jar (run {run_id}) is NOT green ({text}): "
-                        "a blocking finding on the library version, which does not merge")
+        raise GateFail(f"{dep_slug} {v}: its CI against {lib_slug}'s candidate jar (run {run_id}) is NOT green ({text}): "
+                       "a blocking finding on the library version, which does not merge", "ci")
     return (f"{dep_slug} {v}: its CI green against {lib_slug}'s candidate jar (PR run {run_id})",
             {"evidence": text[:600], "candidate_run": run_id})
 
@@ -3593,15 +3666,17 @@ def candidate_jar(jars, asset, v):
     return (next(j for j in jars if j.name == name), None) if name else (None, why)
 
 
-def depgate_head(st, it, lib, dep, v, lco, jars, log):
+def depgate_head(st, it, lib, dep, v, lco, jars, log, br=None):
     """The pre-merge dependent gate when the dependent's version v is its HEAD (a single-version dependent, or a
     version-branch dependent's head): origin's head on a throwaway worktree, gated by ci-gates.py full and minimal (the
     head path's commands, its workflow's own --base) under the machine's gate lock, against a PRIVATE mavenLocal
     (private_m2: round/work/depgate-<dep>-<v>-m2, Gradle pointed at it with -Dmaven.repo.local through PORT_GRADLE_ARGS,
     which every Gradle call of a gate run carries) holding the library's candidate jar where the dependent's Port CI
     puts the library's release (port-ci.py --dep-jar: same group, artifact and version). ~/.m2 is never written. Green
-    only when every command exits 0."""
-    br = dep["head"]
+    only when every command exits 0. `br`: a version branch of a dependent of several mods with no root build
+    (local_layout "mods"): the same route, each mod's gates on its own folder (sv_gate_cmds), its pins read from every
+    mod's workflow."""
+    br = br or dep["head"]
     git(dep["dir"], "fetch", "-q", "origin", br, check=True)
     work = st.rdir / "round/work" / f"depgate-{dep['name']}-{v}"
     m2 = private_dir(st, f"depgate-{dep['name']}-{v}-m2")
@@ -3612,10 +3687,11 @@ def depgate_head(st, it, lib, dep, v, lco, jars, log):
         shutil.rmtree(work, ignore_errors=True)
     git(dep["dir"], "worktree", "add", "-q", "--detach", str(work), f"origin/{br}", check=True)
     try:
-        wf = (work / PORT_CI_WF).read_text(encoding="utf-8") if (work / PORT_CI_WF).is_file() else ""
-        pins = {ga: p for ga, p in mod("ld").port_deps(wf).items() if p["repo"].lower() == it["fork"].lower()}
+        wfs = [wf_text(work, p_) for _n, p_ in port_ci_wfs(work)]
+        wf = "\n".join(wfs)
+        pins = {ga: p for t_ in wfs for ga, p in mod("ld").port_deps(t_).items() if p["repo"].lower() == it["fork"].lower()}
         if not pins:
-            raise StepError(f"{dep['head']} of {it['extra']['dependent']}: its Port CI workflow pins no release of "
+            raise StepError(f"{br} of {it['extra']['dependent']}: its Port CI workflow pins no release of "
                             f"{it['fork']} (port-ci.py --dep-jar): nothing to gate against the candidate jar")
         m = re.search(r'--base "?(origin/[\w./-]+)', wf)
         if m:
@@ -3640,9 +3716,9 @@ def depgate_head(st, it, lib, dep, v, lco, jars, log):
             shutil.copy2(f_, evid / f_.name)
         bad = [r for r in rcs if r]
         if bad:
-            raise StepError(f"{it['extra']['dependent']} {v}: its gates against {it['fork']}'s candidate jar are NOT "
-                            f"green (ci-gates exit {bad[0]}; evidence in {evid}): a blocking finding on the library, "
-                            "which does not merge")
+            raise GateFail(f"{it['extra']['dependent']} {v}: its gates against {it['fork']}'s candidate jar are NOT "
+                           f"green (ci-gates exit {bad[0]}; evidence in {evid}): a blocking finding on the library, "
+                           "which does not merge", "local")
     finally:
         git(dep["dir"], "worktree", "remove", "--force", str(work))
         shutil.rmtree(work, ignore_errors=True)
@@ -3650,6 +3726,34 @@ def depgate_head(st, it, lib, dep, v, lco, jars, log):
         git(dep["dir"], "worktree", "prune")
     return (f"{it['extra']['dependent']} {v} gates green against the candidate jar",
             {"evidence": str(evid), "library_head": head(lco)})
+
+
+NO_ROOT_BUILD = "does not contain a Gradle build"
+ROOT_BUILD_FILES = ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
+
+
+def local_layout(d, ref):
+    """How the local dependent gate builds the tree at `ref` of the clone d: "root" (a Gradle build at the root, as
+    fork-port.py's gate run expects; also a tree with no mod folder, which fork-port judges as before), "mods" (no root
+    build; mod folders each with their own build and Port CI workflow: gated one mod at a time, #356), None (mod
+    folders with no root build that the local route cannot gate one by one: it does not support the layout)."""
+    top = set(git(d, "ls-tree", "--name-only", ref).stdout.split())
+    mods = [] if top & set(ROOT_BUILD_FILES) else mod("fb").mod_dirs(d, ref)
+    if not mods:                            # a root build, or no mod folder: fork-port's run, as it always was
+        return "root"
+    built = set()                           # the folders the mods' Port CI workflows build (their --mod-dir)
+    for n_, p_ in port_ci_wfs(d, ref):
+        try:
+            args = mod("pc").recover_args(wf_text(d, p_, ref)) if n_ else []
+        except SystemExit:                  # not a workflow port-ci.py rendered: it names no folder to build
+            args = []
+        if "--mod-dir" in args:
+            built.add(args[args.index("--mod-dir") + 1].removeprefix("./").rstrip("/"))
+    if mods and all(m_ in built for m_ in mods) and all(
+            top_ & set(ROOT_BUILD_FILES) for m_ in mods
+            for top_ in [set(x.rsplit("/", 1)[-1] for x in git(d, "ls-tree", "--name-only", f"{ref}:{m_}").stdout.split())]):
+        return "mods"
+    return None
 
 
 def t_freeze(st, it, log):
@@ -3732,24 +3836,74 @@ LEDGER_PATHS = (".port/KNOWN-ISSUES.json", ".port/*/KNOWN-ISSUES.json")
 
 
 def ledger_guard(st, it, d, base, local):
-    """F3: during a round the driver is the only writer of the head's known-issues ledger (its ledger and grades steps,
-    each commit recorded in its result's `ledger_commits`). A branch about to go out as a PR -- the head's work branch,
-    or a version branch, which never carries the ledger -- with any other commit touching a ledger blocks for the owner,
-    naming it: a worker's commit could otherwise give itself a disproval or a grade. `retry --allow` lets one PR through
-    once the owner has read it. On the head's branch a worker may only APPEND confirmed open findings (the job texts
-    tell it to grade a new finding with known-issues.py add): ledger_appends_only."""
+    """F3 (#359): during a round the driver is the only writer of the head's known-issues ledger (its ledger and grades
+    steps, each commit recorded in its result's `ledger_commits`). A branch about to go out as a PR -- the head's work
+    branch, or a version branch, which never carries the ledger -- with any other commit touching a ledger does not go
+    out with it: the driver takes the ledger back to origin's (ledger_strip, its own commit), and each row the job
+    added becomes a finding the ledger step files under the head's numbering, beside the job's own `finding:` lines.
+    The round goes on. `retry --allow` keeps one such change as it is, once the owner has read it. -> (note, result)."""
     r = git(d, "rev-list", f"origin/{base}..{local}", "--", *LEDGER_PATHS)
     mine = {c for x in st.items for c in (x.get("result") or {}).get("ledger_commits", [])}
     bad = [c for c in r.stdout.split() if c not in mine]
-    if bad and not is_vb(st, it) and ledger_appends_only(d, f"origin/{base}", local):
-        return
-    if bad and not it.get("allow_once"):
-        subj = [git(d, "log", "-1", "--format=%h %s", c).stdout.strip() for c in bad[:5]]
-        diff = git(d, "diff", "--stat", f"origin/{base}...{local}", "--", *LEDGER_PATHS).stdout.strip().splitlines()
-        raise Blocked(f"{local} changes the known-issues ledger outside the driver ({'; '.join(subj)}; "
-                      f"{diff[-1] if diff else 'see git diff'}): during a round only the driver writes it. The owner "
-                      f"reads it: revert it on {local} and `round.py retry {it.get('id', '<this item>')}`, or keep it with "
-                      f"`round.py retry {it.get('id', '<this item>')} --allow`")
+    if not bad or it.get("allow_once"):
+        return "", {}
+    subj = [git(d, "log", "-1", "--format=%h %s", c).stdout.strip() for c in bad[:5]]
+    findings, dropped, c = ledger_strip(d, f"origin/{base}", local)
+    note = (f"the ledger change outside the driver ({'; '.join(subj)}) was taken out by the driver"
+            + (f"; its {len(findings)} new row(s) go to the ledger step as findings" if findings else "")
+            + (f"; dropped (changes to rows already there): {', '.join(dropped)}" if dropped else ""))
+    return note, {"findings": findings, "ledger_dropped": dropped, "ledger_commits": [c] if c else []}
+
+
+def ledger_strip(d, base, local):
+    """Take branch `local` of the clone d back to `base`'s ledgers (a ledger `base` lacks is removed) in one commit of
+    the driver's, through a throwaway worktree (or the branch's own when it is checked out). -> (findings: the rows the
+    branch added, as `finding:` dicts; the ids of rows it changed or removed, dropped; the commit or None)."""
+    ki = mod("ki")
+    mb = git(d, "merge-base", base, local).stdout.strip() or base
+    changed = sorted(set(git(d, "diff", "--name-only", mb, local, "--", *LEDGER_PATHS).stdout.split()))
+    findings, dropped = [], []
+
+    def load(ref, path):
+        r = git(d, "show", f"{ref}:{path}")
+        try:
+            return json.loads(r.stdout) if r.returncode == 0 else ki.empty()
+        except ValueError:
+            return ki.empty()
+    for path in changed:
+        old = {e.get("id"): e for e in load(mb, path).get("issues", [])}
+        for e in load(local, path).get("issues", []):
+            if e.get("id") not in old and str(e.get("title") or "").strip():
+                st_, rb = e.get("status") or {}, e.get("rubric") if isinstance(e.get("rubric"), dict) else {}
+                findings.append({"title": e["title"], "lowest": e.get("lowest"),
+                                 **{k: rb[k] for k in ("failure", "visibility", "reach") if k in rb},
+                                 **({"workaround": "yes" if rb["workaround"] else "no"} if "workaround" in rb else {}),
+                                 **({"files": e["files"]} if e.get("files") else {}),
+                                 **({"fixed": next(iter(v.split("@", 1)[1] for v in st_.values()
+                                                        if str(v).startswith("fixed@")))}
+                                    if any(str(v).startswith("fixed@") for v in st_.values()) else {})})
+            elif e.get("id") in old and old[e["id"]] != e:
+                dropped.append(e["id"])
+    wt, temp = worktree_of(d, local), None
+    if not wt:
+        temp = pathlib.Path(tempfile.mkdtemp(prefix="ledger-strip-"))
+        wt = temp / "wt"
+        git(d, "worktree", "add", "-q", str(wt), local, check=True)
+    try:
+        for path in changed:
+            if git(wt, "cat-file", "-e", f"{base}:{path}").returncode == 0:
+                git(wt, "checkout", base, "--", path, check=True)
+            else:
+                git(wt, "rm", "-q", "--", path, check=True)
+        if git(wt, "diff", "--cached", "--quiet").returncode == 0:
+            return findings, dropped, None
+        git(wt, "commit", "-qm", "Known issues: a job's ledger change taken out -- only the driver writes the ledger "
+                                 "(keep-current round)", check=True)
+        return findings, dropped, git(wt, "rev-parse", "HEAD").stdout.strip()
+    finally:
+        if temp:
+            git(d, "worktree", "remove", "--force", str(wt))
+            shutil.rmtree(temp, ignore_errors=True)
 
 
 def ledger_appends_only(d, base, local):
@@ -3781,6 +3935,22 @@ def ledger_appends_only(d, base, local):
     except (ValueError, ki.Invalid):
         return False
     return True
+
+
+def regate_once(st, it, tip, ids, why):
+    """#359: code after the gated commit sends the gates back ONCE for that tip: the gates item records the tip it was
+    sent back for (`regated_for`) and gates the tip when it runs. Asked again for the same tip after the gates ran and
+    certified another commit, the step blocks naming both instead of looping between the PR and the gates. Raises."""
+    g = seg_item(st, it, "gates")
+    if g is not None:
+        with State.tx(st.path) as s2:
+            gr = s2.item(g["id"]).setdefault("result", {})
+            if (gr.get("regated_for") == tip and gr.get("gated_head") not in (None, tip)
+                    and gr.get("gated_head") != gr.get("regated_from")):
+                raise Blocked(f"the gates were sent back once for {tip[:12]}, ran, and certify {gr['gated_head'][:12]}: "
+                              "a commit lands on the branch during each gate run -- find what writes it")
+            gr["regated_for"], gr["regated_from"] = tip, gr.get("gated_head")
+    raise Reset(ids, why)
 
 
 def remote_has(d, branch):
@@ -3819,8 +3989,8 @@ def t_pr(st, it, log):
             # stayed on the old commit and round-audit's I3 failed at every one)
             ids = seg_ids(st, it, REVIEW_AGAIN) + ids
             why += f"; {', '.join(below[:4])} came up from the version below: its review is checked again first"
-        raise Reset(ids, why)
-    ledger_guard(st, it, d, base, local)
+        regate_once(st, it, git(d, "rev-parse", local).stdout.strip(), ids, why)
+    lnote, lres = ledger_guard(st, it, d, base, local)
     work = f"keep-current/{st.data['date']}-{v}" if is_vb(st, it) else f"keep-current/{st.data['date']}"
     owner = slug.split("/")[0]
     have = gh(f"repos/{slug}/pulls?state=all&head={owner}:{work}&base={base}")
@@ -3839,7 +4009,7 @@ def t_pr(st, it, log):
         p = gh(f"repos/{slug}/pulls", "POST", {"title": f"keep-current {st.data['date']}: {v}", "head": work,
                                               "base": base, "body": pr_body(st, it)})
         n = p["number"]
-    return f"#{n} ({work} -> {base})", {"pr": n, "sha": sha, "work": work}
+    return f"#{n} ({work} -> {base})" + (f"; {lnote}" if lnote else ""), {"pr": n, "sha": sha, "work": work, **lres}
 
 
 def wait_runs(slug, sha, log, event=None, branch=None, since=None, appear=900, limit=6 * 3600, want=1, first=False,
@@ -4111,6 +4281,7 @@ def t_ledger(st, it, log):
                 and x["status"] not in ("ok", "skipped") and x["version"] not in merged]
     d = checkout(d, F["head"])
     ff_local(d, F["head"])
+    fold_note, fold_c = fold_strays(F, d) if F["kind"] == "branches" else ("", None)
     sets, refused, found_new, disproved, blocked_, led_c = 0, [], [], [], [], None
     found_sus, unreasoned = [], []          # the new ids filed suspected (marked, or in notes on old readers); the
                                             # suspected lines with no reason, added confirmed (titles)
@@ -4355,6 +4526,7 @@ def t_ledger(st, it, log):
         commit_paths(d, ["README.md"], "README Ports block (keep-current round)")
     pushed = push_ahead(d, F["head"])
     note = (f"{sets} status update(s){'' if merged else ', no version merged'}" + (", pushed" if pushed else "")
+            + (f"; {fold_note}" if fold_note else "")
             + (f"; NOT merged this round: {', '.join(unmerged)}" if unmerged else "")
             + (f"; new in the ledger: {', '.join(found_new)}" if found_new else "")
             + (f" ({len(found_sus)} suspected: {', '.join(found_sus)})" if found_sus else "")
@@ -4363,7 +4535,8 @@ def t_ledger(st, it, log):
             + (f"; refused: {'; '.join(refused)}" if refused else ""))
     res = {"unmerged": unmerged, "refused": refused, "added": found_new, **({"disproved": disproved} if disproved else {}),
            **({"added_suspected": found_sus} if found_sus else {}), **({"unreasoned": unreasoned} if unreasoned else {}),
-           **({"ledger_commits": [led_c]} if led_c else {})}
+           **({"ledger_commits": [c_ for c_ in (fold_c, led_c) if c_]} if (led_c or fold_c) else {}),
+           **({"folded": fold_note} if fold_note else {})}
     if blocked_:          # S4: a disproval the round may not make is the owner's (everything else is committed and pushed)
         raise Blocked(f"{note}; NOT done, the owner's to decide: {'; '.join(blocked_)}. The owner can: close it or "
                       f"re-grade it by hand on {F['head']} (`known-issues.py disprove <ID> --repo {d} --version <v> --kind "
@@ -4374,12 +4547,81 @@ def t_ledger(st, it, log):
     return note, res
 
 
+def fold_strays(F, d):
+    """#359: a known-issues ledger copy on a version branch (the ledger lives on the head only: fork-branches.py
+    LEDGER_PATH and HEAD_ONLY, issue #135 section 3) folded into the head's in the checkout d (known-issues.py fold: its
+    rows under the head's numbering, an existing head row's id unchanged), committed there, and the stray removed from
+    the version branch on origin (one commit of the driver's each). A single-version fork has no version branch: never
+    called. -> (note, the head's fold commit or None)."""
+    ki, fb = mod("ki"), mod("fb")
+    folded, removed = [], []
+    paths = set()
+    for v in F.get("versions") or []:
+        br = f"neoforge-{v}"
+        if git(d, "fetch", "-q", "origin", f"+refs/heads/{br}:refs/remotes/origin/{br}").returncode:
+            continue
+        ref = f"origin/{br}"
+        strays = [x for x in git(d, "ls-tree", "-r", "--name-only", ref, "--", ".port").stdout.split()
+                  if fb.LEDGER_PATH.match(x)]
+        if not strays:
+            continue
+        for path in strays:
+            try:
+                stray = ki.validate(json.loads(git(d, "show", f"{ref}:{path}").stdout))
+            except (ValueError, ki.Invalid) as e:
+                folded.append(f"{br}:{path} not folded (not a valid ledger: {e}), removed")
+                stray = None
+            if stray is not None:
+                merged, mapping = ki.fold(ki.read_ledger(pathlib.Path(d) / path), stray, br)
+                ki.write_ledger(pathlib.Path(d) / path, merged)
+                paths.add(path)
+                moved = [f"{o}->{n}" for o, n in mapping if n]
+                folded.append(f"{br}: {len(moved)} row(s) folded" + (f" ({', '.join(moved)})" if moved else ""))
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="stray-ledger-"))
+        try:
+            git(d, "worktree", "add", "-q", "--detach", str(tmp / "wt"), ref, check=True)
+            git(tmp / "wt", "rm", "-q", "--", *strays, check=True)
+            git(tmp / "wt", "commit", "-qm", "Remove a stray known-issues ledger copy: the ledger lives on the head branch "
+                                             f"{F['head']} (keep-current round)", check=True)
+            r = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
+            if r.returncode:
+                raise StepError(f"push {br} (the stray ledger removed): {(r.stderr or r.stdout).strip()[-300:]}")
+            removed.append(br)
+        finally:
+            git(d, "worktree", "remove", "--force", str(tmp / "wt"))
+            shutil.rmtree(tmp, ignore_errors=True)
+    c = commit_paths(d, sorted(paths), "Known issues: stray version-branch ledger copies folded into the head's "
+                                       "(keep-current round)") if paths else None
+    note = (f"stray ledger copies folded into {F['head']}'s and removed from {', '.join(removed)}: {'; '.join(folded)}"
+            if removed else "")
+    return note, c
+
+
 TOOL_IMPL = {"resync": t_resync, "ci-check": t_ci_check, "grades": t_grades, "setup": t_setup, "upstream": t_upstream, "sync": t_sync,
              "records": t_records, "done": t_done,
              "mergeup": t_mergeup,
              "repin": t_repin, "nochange": t_nochange, "reviewref": t_reviewref,
              "gates": t_gates, "depgate": t_depgate, "freeze": t_freeze, "pr": t_pr, "ci": t_ci, "merge": t_merge, "bump": t_bump,
              "release": t_release, "librecord": t_librecord, "ledger": t_ledger}
+
+
+def waiver_for(it, route, note):
+    """The waiver (#356) that covers this failure of item `it`: one recorded with the same route and a signature the
+    failure's text holds. A failure on another route, or with another signature, is a real gate result."""
+    for w in it.get("waivers") or []:
+        if route and w["route"] == route and w["signature"] in (note or ""):
+            return w
+    return None
+
+
+def waiver_lines(st):
+    """The close job's lines for the waivers this round applied: each gate passed over by one, with its route and the
+    failure signature it covers (nothing when none was)."""
+    rows = [f"- {x['id']}: {x['result']['waived']['route']} route, \"{x['result']['waived']['signature']}\" "
+            f"({x['result']['waived']['why']})" for x in st.items
+            if x["status"] == "ok" and (x.get("result") or {}).get("waived")]
+    return ["Add a section `### Gates waived` to the closing comment, one line per gate, as written here (a waiver "
+            "covers one route and one failure signature: a different failure was a real result):", *rows] if rows else []
 
 
 def owner_login(plan):
@@ -4416,10 +4658,19 @@ def run_tool(state_path, iid):
         note, res, status, reset = str(e), {}, "pending", e.ids
     except Blocked as e:
         note, res, status = str(e), dict(e.res), "blocked"
+        if e.route:
+            res["route"] = e.route
     except StepError as e:
         note, res, status = str(e), {}, "failed"
+        if getattr(e, "route", None):
+            res["route"] = e.route
     except Exception as e:                       # noqa: BLE001 -- any crash of a step is a failed step, never the driver's
         note, res, status = f"{type(e).__name__}: {e}", {}, "failed"
+    if status in ("failed", "blocked"):
+        w = waiver_for(it, res.get("route"), note)
+        if w:                                    # the very failure a waiver was granted for: recorded, not a stop
+            res["waived"] = w
+            note, status = f"waived ({w['route']} route: \"{w['signature']}\"; {w['why']}): {note}", "ok"
     res["log"] = str(log)
     with State.tx(state_path) as st:
         x = st.item(iid)
@@ -4435,7 +4686,9 @@ def run_tool(state_path, iid):
                 for r in reset:
                     y = st.item(r)
                     if resettable(y, reset):
-                        y["status"], y["note"] = "pending", f"runs again: {note}"[-1500:]
+                        withdrawn = (y.get("result") or {}).pop("waived", None)
+                        y["status"], y["note"] = "pending", (("its waiver is withdrawn until the new result is known; "
+                                                              if withdrawn else "") + f"runs again: {note}")[-1500:]
         if status == "failed" and x["fixes"] >= MAX_FIX:
             x["status"] = "blocked"
             x["note"] = f"failed again after {MAX_FIX} fixer(s): {note}"[-1500:]
@@ -5011,7 +5264,9 @@ def cmd_record(a, out=print):
                         if (x["fork"] == it["fork"] and x["version"] == it["version"]
                                 and x["step"] in ("gates",) + POST_GATE and x["status"] in ("ok", "failed", "pending")):
                             x["status"] = "pending"
-                            x["note"] = f"runs again: {a.id} may have changed the code it gated"
+                            x["note"] = (("its waiver is withdrawn until the new result is known; "
+                                          if (x.get("result") or {}).pop("waived", None) else "")
+                                         + f"runs again: {a.id} may have changed the code it gated")
             else:
                 finish(st, it, "blocked" if status == "blocked" or it["fixes"] >= MAX_FIX else "failed",
                        f"{a.id}: {status}" + (f": {parsed['why']}" if parsed.get("why") else ""))
@@ -5195,6 +5450,33 @@ def cmd_retry(a, out=print):
             # regeneration from here on is against it
             st.data["kit"] = int(a.kit)
     out(f"round: {a.id} pending again" + (f"; the round's Port CI kit is now {a.kit}" if getattr(a, "kit", None) else ""))
+    return 0
+
+
+def cmd_waive(a, out=print):
+    """The owner's waiver of a failed or blocked gate for a tooling gap (#356): recorded with the route the failure
+    came from and a signature its text holds. It applies now, and again only to a failure on the same route with the
+    same signature; a reset or retry of the gate withdraws it until the new result is known."""
+    with State.tx(a.state) as st:
+        try:
+            it = next(x for x in st.items if job_id(x) == a.id or x["id"] == a.id)
+        except StopIteration:
+            out(f"round: no item {a.id}")
+            return 2
+        route = (it.get("result") or {}).get("route")
+        if it["status"] not in ("failed", "blocked") or not route:
+            out(f"round: {it['id']} is {it['status']}" + ("" if route else ", with no gate route recorded")
+                + ": only a gate's failure on a named route is waived")
+            return 2
+        if not a.signature.strip() or a.signature not in (it.get("note") or ""):
+            out(f"round: {it['id']}: the signature must be text of its failure: {(it.get('note') or '')[:300]}")
+            return 2
+        w = {"route": route, "signature": a.signature, "why": a.why or "tooling gap", "at": now()}
+        it.setdefault("waivers", []).append(w)
+        it.pop("fixing", None)
+        finish(st, it, "ok", f"waived ({route} route: \"{a.signature}\"; {w['why']}): {it.get('note') or ''}",
+               {"waived": w})
+    out(f"round: {a.id} waived on the {route} route for \"{a.signature}\": drive again")
     return 0
 
 
@@ -5497,9 +5779,10 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
         want(bk["status"] == "blocked" and any(x_.startswith(f"- {SU} SU-5 at 1.21.1") and "held back with the blocked job"
                                                in x_ for x_ in pre),
              f"N6: a valid disproval of a job another line blocked is said to be held back with it: {pre}")
-        # F3: a worker commit that only APPENDS confirmed open findings to the head's ledger goes out (the job texts tell
-        # workers to grade new findings with known-issues.py add); a suspected or closed new entry, or any change to an
-        # existing one, stops the PR; on a version branch any ledger commit does
+        # F3 (#359): a worker commit that touches the ledger never goes out -- on the head (single-version) or a version
+        # branch alike: the driver takes the ledger back to origin's in its own commit, every row the job added becomes
+        # a finding for the ledger step (its fields kept), a change to a row already there is dropped and named, and
+        # the PR goes on instead of stopping for the owner. `retry --allow` keeps it as it is, once.
         class _Gst:
             items = []
 
@@ -5509,30 +5792,32 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
             def fork(self, _):
                 return {"kind": self.kind, "base": "1.21.1", "head": "neoforge-1.21.1"}
 
-        def guard(extra, kind="single", version="1.21.1"):
+        def guard(extra, kind="single", version="1.21.1", allow=False):
             git(su, "checkout", "-q", "-B", "guard-x", "origin/neoforge-1.21.1", check=True)
             for args_ in extra:
                 subprocess.run([sys.executable, str(TOOLS / "known-issues.py"), *args_[:1], "--repo", str(su),
                                 *args_[1:]], capture_output=True, check=True)
             git(su, "commit", "-qam", "a worker's ledger edit", check=True)
-            try:
-                ledger_guard(_Gst(kind), {"id": "x@1.21.1:pr", "fork": SU, "version": version}, su, "neoforge-1.21.1", "guard-x")
-                out_ = "ok"
-            except Blocked as e_:
-                out_ = str(e_)
             git(su, "checkout", "-q", "neoforge-1.21.1", check=True)
-            return out_
+            it_ = {"id": "x@1.21.1:pr", "fork": SU, "version": version, **({"allow_once": True} if allow else {})}
+            note_, res_ = ledger_guard(_Gst(kind), it_, su, "neoforge-1.21.1", "guard-x")
+            same = git(su, "diff", "--quiet", "origin/neoforge-1.21.1", "guard-x", "--", *LEDGER_PATHS).returncode == 0
+            return note_, res_, same
         newf = ["add", "--title", "a new crash on load", "--failure", "crash", "--visibility", "common", "--reach",
                 "normal", "--workaround", "no", "--lowest", "1.21.1"]
-        g_ok = guard([newf])
-        g_sus = guard([newf + ["--suspected", "--unverified", "not reproduced here", "--verify-by", "a client test"]])
-        g_closed = guard([newf[:-1] + ["1.21.1", "--status", "1.21.1=fixed@abcdef1"]])
-        g_chg = guard([["status", "SU-2", "--set", "1.21.1=wontfix:not ours"]])
-        g_vb = guard([newf], kind="branches", version="1.21.4")
-        want(g_ok == "ok" and "outside the driver" in g_sus and "outside the driver" in g_closed
-             and "outside the driver" in g_chg and "outside the driver" in g_vb,
-             f"F3: an appended confirmed open finding goes out; a suspected or closed one, a changed entry, or a "
-             f"version branch's ledger commit stops the PR: {g_ok} | {g_sus[:80]} | {g_closed[:80]} | {g_chg[:80]} | {g_vb[:80]}")
+        for kind_, v_ in (("single", "1.21.1"), ("branches", "1.21.4")):
+            n_ok, r_ok, s_ok = guard([newf], kind_, v_)
+            n_cl, r_cl, s_cl = guard([newf[:-1] + ["1.21.1", "--status", "1.21.1=fixed@abcdef1"]], kind_, v_)
+            n_ch, r_ch, s_ch = guard([["status", "SU-2", "--set", "1.21.1=wontfix:not ours"]], kind_, v_)
+            want(s_ok and s_cl and s_ch and r_ok["ledger_commits"] and "taken out by the driver" in n_ok
+                 and r_ok["findings"] == [{"title": "a new crash on load", "lowest": "1.21.1", "failure": "crash",
+                                           "visibility": "common", "reach": "normal", "workaround": "no"}]
+                 and r_cl["findings"][0].get("fixed") == "abcdef1" and r_ch["findings"] == []
+                 and r_ch["ledger_dropped"] == ["SU-2"] and "SU-2" in n_ch,
+                 f"F3/#359 ({kind_}): a worker's ledger commit is taken out by the driver and its new rows become "
+                 f"findings, a changed row is dropped and named, no stop: {n_ok} {r_ok} | {r_cl} | {n_ch} {r_ch}")
+        n_al, r_al, s_al = guard([newf], allow=True)
+        want(n_al == "" and r_al == {} and not s_al, "F3: retry --allow keeps a worker's ledger change once, as it is")
         # N7: a citation is looked for on origin's head, the job's branch and the authors' branch only
         git(su, "checkout", "-q", "-b", "elsewhere", check=True)
         (su / "Other.java").write_text("class Other {}\n", encoding="utf-8")
@@ -6151,12 +6436,14 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
                         "off", "--failure", "cosmetic", "--visibility", "rare", "--reach", "normal", "--workaround", "no",
                         "--lowest", "1.21.1", "--suspected", "--unverified", "not reproduced here", "--verify-by", "a client test"], capture_output=True, check=True)
         led_sha = commit_paths(sl, [".port/KNOWN-ISSUES.json"], "Known issues: the round's fixes (keep-current round)")
-        try:
-            step(sa2, "examplesvlib@1.21.1:pr")
-            want(False, "a worker's ledger commit on the work branch went out")
-        except Blocked as e:
-            want("changes the known-issues ledger outside the driver" in str(e) and led_sha[:7] in str(e)
-                 and "--allow" in str(e), f"F3: a ledger edit on the work branch blocks the PR, named: {e}")
+        note, r_ = step(sa2, "examplesvlib@1.21.1:pr")
+        want(led_sha[:7] in note and "taken out by the driver" in note and r_.get("ledger_commits")
+             and git(sl, "diff", "--quiet", f"origin/{git(sl, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip()}", "HEAD",
+                     "--", ".port/KNOWN-ISSUES.json").returncode in (0, 1),
+             f"F3/#359: a ledger edit on the work branch is taken out by the driver, named, and the PR goes on: {note} {r_}")
+        git(sl, "reset", "-q", "--hard", led_sha, check=True)      # back to the worker's commit, for the case below
+        git(sl, "push", "-q", "origin", "--delete", r_["work"], check=True)
+        prs["listed"] = []
         with State.tx(sa2) as st_:
             st_.item("examplesvlib@1.21.1:grades" if any(x["id"] == "examplesvlib@1.21.1:grades" for x in st_.items)
                      else "examplesvlib@1.21.1:ledger")["result"]["ledger_commits"] = [led_sha]
@@ -6223,7 +6510,13 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
             mg_["status"], mg_["result"] = "ok", {"merge_sha": prs["sha"]}
         cmds.clear()
         sh = rec_sh()
-        note, r_ = step(sa2, "examplesvlib@1.21.1:ledger")
+        folds, real_fold = [], globals()["fold_strays"]
+        globals()["fold_strays"] = lambda F_, d_: (folds.append(F_["kind"]), real_fold(F_, d_))[1]
+        try:
+            note, r_ = step(sa2, "examplesvlib@1.21.1:ledger")
+        finally:
+            globals()["fold_strays"] = real_fold
+        want(folds == [], f"#359 (single-version): the ledger step reads no version branch for stray copies: {folds}")
         want(not any("render-ports" in c for c_, _h, _w in cmds for c in c_), f"no ledger: no Ports block: {note} {cmds}")
         (sl / ".port").mkdir(exist_ok=True)
         (sl / ".port/KNOWN-ISSUES.json").write_text("[]\n", encoding="utf-8")
@@ -7090,6 +7383,311 @@ def self_check_bump(expect):
             G.update(keep)
 
 
+def self_check_depgate_waiver_fence(expect):
+    """#356 and #359, on both kinds of fork: the local dependent gate on a dependent of several mods with no root build
+    (each mod gated by itself; a layout it cannot build reported plainly), the CI route's fallbacks before the local
+    route, a waiver bound to a route and a failure signature, a stray version-branch ledger folded into the head's, and
+    the gates fenced while a fixer of the same version is out."""
+    G = globals()
+    keep = {k: G[k] for k in ("vco", "ci_record", "code_changes", "built_jars", "depgate_head", "gh", "run_jar_digests",
+                              "run_jars", "wait_runs", "git", "port_ci_wfs", "wf_text", "TOOL_IMPL")}
+    keep["TOOL_IMPL"] = dict(TOOL_IMPL)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+
+        def repo(name, files, branch):
+            r = tmp / name
+            git(tmp, "init", "-q", "-b", branch, str(r), check=True)
+            git(r, "config", "core.autocrlf", "false")
+            for k_, v_ in files.items():
+                (r / k_).parent.mkdir(parents=True, exist_ok=True)
+                (r / k_).write_text(v_, encoding="utf-8")
+            git(r, "add", "-A"); git(r, "commit", "-qm", "init", check=True)
+            return r
+        mod_wf = lambda n_: (f"name: Port CI {n_}\n          curl -fsSL https://github.com/o/m/releases/download/"
+                             "port-ci-kit-v9/port-ci-kit-v9.tar.gz\n"
+                             f"          echo \"{'a' * 64}  $RUNNER_TEMP/kit.tar.gz\" | sha256sum -c -\n"
+                             f"          python3 .port-tools/tools/ci-gates.py --repo {n_} --modid "
+                             f"\"example{n_}\" --base \"origin/main\" \\\n            --gatec \"launch\" --env \"x\"\n")
+        root = repo("root", {"settings.gradle": "", "gradle.properties": "mod_id=examplemod\n"}, "neoforge-1.21.11")
+        mods = repo("mods", {"gradle.properties": "minecraft_version=1.21.11\n",
+                             "alpha/gradle.properties": "mod_id=examplealpha\n", "alpha/settings.gradle": "",
+                             "beta/gradle.properties": "mod_id=examplebeta\n", "beta/build.gradle": "",
+                             ".github/workflows/port-ci-alpha.yml": mod_wf("alpha"),
+                             ".github/workflows/port-ci-beta.yml": mod_wf("beta")}, "neoforge-1.21.11")
+        bare = repo("bare", {"gradle.properties": "minecraft_version=1.21.11\n",
+                             "alpha/gradle.properties": "mod_id=examplealpha\n", "alpha/settings.gradle": ""},
+                    "neoforge-1.21.11")
+        expect(local_layout(root, "HEAD") == "root" and local_layout(mods, "HEAD") == "mods"
+               and local_layout(bare, "HEAD") is None,
+               f"#356: the local route's layouts: a root build, mod folders each with a build and a workflow, neither: "
+               f"{local_layout(root, 'HEAD')} {local_layout(mods, 'HEAD')} {local_layout(bare, 'HEAD')}")
+
+        # t_depgate on a version-branch dependent: "mods" goes to the per-mod route on that version branch, an
+        # unsupported layout is a plain Blocked on the local route (no fixer); a root build keeps fork-port's run
+        lib = repo("lib", {"gradle.properties": "minecraft_version=1.21.11\n"}, "neoforge-1.21.11")
+        jar = lib / "build/libs/examplelib-1.0.jar"
+        jar.parent.mkdir(parents=True)
+        jar.write_bytes(b"jar")
+        calls = []
+        for name_, dep_dir in (("mods", mods), ("bare", bare)):
+            origin = tmp / f"{name_}-origin.git"
+            git(tmp, "clone", "-q", "--bare", str(dep_dir), str(origin), check=True)
+            git(dep_dir, "remote", "add", "origin", str(origin))
+
+        class _St:
+            rdir = tmp
+
+            def __init__(self, dep_dir):
+                self.dep_dir = dep_dir
+
+            def fork(self, slug):
+                return ({"name": "lib", "kind": "branches", "dir": str(lib), "base": "1.21.1", "versions": ["1.21.11"]}
+                        if slug == "o/lib" else
+                        {"name": "dep", "kind": "branches", "dir": str(self.dep_dir), "base": "1.21.1",
+                         "versions": ["1.21.11"], "head": "neoforge-1.21.1"})
+
+            def item(self, i):
+                if i.endswith(":gates"):
+                    return {"id": i, "result": {"gated_head": "a" * 40, "gated_at": 0}}
+                if i.endswith(":pr"):
+                    return {"id": i, "result": {}}
+                raise KeyError(i)
+        itd = {"id": "lib@1.21.11:depgate:dep", "fork": "o/lib", "version": "1.21.11", "extra": {"dependent": "o/dep"},
+               "result": {}}
+        try:
+            G.update(vco=lambda st_, f_, v_: str(lib), ci_record=lambda *a_, **k_: False,
+                     code_changes=lambda *a_: [], built_jars=lambda co: [jar],
+                     depgate_head=lambda st_, it_, lb, dp, v_, lco, jars, log, br=None: (
+                         calls.append(br), ("per-mod gates green", {}))[1])
+            got = t_depgate(_St(mods), itd, str(tmp / "d.log"))
+            expect(got[0] == "per-mod gates green" and calls == ["neoforge-1.21.11"],
+                   f"#356: a dependent of several mods with no root build is gated mod by mod on its version branch: "
+                   f"{got} {calls}")
+            try:
+                t_depgate(_St(bare), itd, str(tmp / "d.log"))
+                expect(False, "#356: an unsupported layout passed the local dependent gate")
+            except Blocked as e_:
+                expect(e_.route == "local" and NO_ROOT_BUILD in str(e_) and "does not support this layout" in str(e_),
+                       f"#356: a layout the local route cannot build is reported plainly, on the local route: {e_}")
+        finally:
+            G.update({k: v for k, v in keep.items() if k != "TOOL_IMPL"})
+
+        # the CI route's fallbacks (#356): no digest annotations -> a release of this candidate's sha256 -> the
+        # artifact; only when neither is reachable, the local route (None), the log naming why
+        dispatched, said = [], tmp / "ci.log"
+        wf = ("      from_run:\n      dep_override:\n          echo m2/com/example/examplelib/1.0 "
+              "https://github.com/o/lib/releases/download/v1/examplelib-1.0.jar\n")
+
+        class _StC:
+            rdir = tmp
+            path = tmp / "STATE-ci.json"
+
+            def fork(self, slug):
+                return {"name": slug.split("/")[1], "kind": "single", "dir": str(lib), "head": "main", "versions": []}
+
+            def item(self, i):
+                if i.endswith(":ci"):
+                    return {"id": i, "result": {"run_id": 77}}
+                if i.endswith(":pr"):
+                    return {"id": i, "result": {"sha": "c" * 40}}
+                return {"id": i, "result": {}}
+        _StC.path.write_text(json.dumps({"items": [dict(itd, id="lib@1.21.11:depgate:dep")], "round_dir": str(tmp)}),
+                             encoding="utf-8")
+        releases = []
+
+        def fake_gh(path, method="GET", data=None):
+            if path.endswith("/dispatches"):
+                dispatched.append(data["inputs"]["dep_override"])
+                return {}
+            if "/releases" in path:
+                return releases
+            return {}
+        try:
+            G.update(git=lambda *a_, **k_: subprocess.CompletedProcess(a_, 0, "", ""),
+                     port_ci_wfs=lambda d_, ref=None: [("", PORT_CI_WF)], wf_text=lambda d_, p_, ref=None: wf,
+                     run_jar_digests=lambda s_, r_: {}, gh=fake_gh,
+                     run_jars=lambda *a_: (_ for _ in ()).throw(StepError("GET storage: HTTP 403")),
+                     wait_runs=lambda *a_, **k_: (True, "green"))
+            orig_port_deps = mod("ld").port_deps
+            mod("ld").port_deps = lambda t_: {"com.example:examplelib": {"repo": "o/lib", "tag": "v1",
+                                                                          "asset": "examplelib-1.0.jar", "version": "1.0"}}
+            itc = dict(itd, result={})
+            r0 = depgate_ci(_StC(), itc, {"kind": "single", "dir": str(lib), "head": "main"}, "1.21.11", str(said))
+            expect(r0 is None and not dispatched and "no release of the candidate" in said.read_text(encoding="utf-8")
+                   and "HTTP 403" in said.read_text(encoding="utf-8"),
+                   f"#356: with no digests, no release and the artifact refused, the CI route hands over to the local "
+                   f"route, saying why: {r0} {said.read_text(encoding='utf-8')}")
+            releases.append({"tag_name": "examplelib-1.0-mc1.21.11", "target_commitish": "c" * 40,
+                             "assets": [{"name": "examplelib-1.0.jar", "digest": "sha256:" + "d" * 64}]})
+            r1 = depgate_ci(_StC(), dict(itd, result={}), {"kind": "single", "dir": str(lib), "head": "main"}, "1.21.11",
+                            str(said))
+            expect(r1 and dispatched == ["o/lib@examplelib-1.0-mc1.21.11/examplelib-1.0.jar=com.example:examplelib:1.0@"
+                                         + "d" * 64],
+                   f"#356: the release's own sha256 names the candidate on the CI route (release form): {r1} {dispatched}")
+        finally:
+            mod("ld").port_deps = orig_port_deps
+            G.update({k: v for k, v in keep.items() if k != "TOOL_IMPL"})
+
+        # a waiver (#356 comment): bound to the route and the failure signature; a reset withdraws it until the new
+        # result; a later failure on another route, or with another signature, is a real result -- on a version
+        # branch's dependent gate and on a single-version head's alike
+        for kind_, v_ in (("single", "1.21.1"), ("branches", "1.21.11")):
+            sp = tmp / f"STATE-w-{kind_}.json"
+            iid = f"lib@{v_}:depgate:dep"
+            sp.write_text(json.dumps({"round_dir": str(tmp), "forks": {"o/lib": {"name": "lib", "kind": kind_}},
+                                      "items": [{"id": iid, "fork": "o/lib", "version": v_, "step": "depgate",
+                                                 "kind": "tool", "status": "running", "fixes": 0, "deps": [],
+                                                 "dirs": [], "result": {}, "extra": {"dependent": "o/dep"},
+                                                 "phase": "gates"}]}),
+                          encoding="utf-8")
+            outcome = []
+
+            def fake_dep(st_, it_, log_):
+                raise outcome[-1]
+            try:
+                TOOL_IMPL["depgate"] = fake_dep
+                outcome.append(Blocked(f"o/dep {v_}: {NO_ROOT_BUILD} at its root ...", route="local"))
+                run_tool(sp, iid)
+                buf = []
+                rc_bad = cmd_waive(argparse.Namespace(state=str(sp), id=iid, signature="no such text", why=None),
+                                   buf.append)
+                rc_w = cmd_waive(argparse.Namespace(state=str(sp), id=iid, signature=NO_ROOT_BUILD, why="tooling gap"),
+                                 buf.append)
+                with State.tx(sp, write=False) as s_:
+                    w_it = dict(s_.item(iid))
+                    lines = waiver_lines(s_)
+                with State.tx(sp) as s_:                 # run again as it is (round.py run), green this time
+                    claim(s_, s_.item(iid))
+                TOOL_IMPL["depgate"] = lambda st_, it_, log_: ("green", {})
+                st0, _n0 = run_tool(sp, iid)
+                with State.tx(sp) as s_:
+                    stale = "waived" in s_.item(iid)["result"]
+                    s_.item(iid).update(status="ok", result=dict(w_it["result"]))
+                TOOL_IMPL["depgate"] = fake_dep
+                expect(st0 == "ok" and not stale, f"#356 ({kind_}): a green run after a waiver carries no stale waiver")
+                expect(rc_bad == 2 and rc_w == 0 and w_it["status"] == "ok" and w_it["result"]["waived"]["route"] == "local"
+                       and lines and NO_ROOT_BUILD in lines[1],
+                       f"#356 ({kind_}): a waiver is recorded with its route and signature, the gate ok, the close told: "
+                       f"{rc_bad} {rc_w} {w_it} {lines}")
+                # a retry of the version's gates resets the dependent gate: the waiver is withdrawn
+                with State.tx(sp) as s_:
+                    s_.items.append({"id": f"lib@{v_}:pr", "fork": "o/lib", "version": v_, "step": "pr", "kind": "tool",
+                                     "status": "running", "fixes": 0, "deps": [], "dirs": [], "result": {}})
+                TOOL_IMPL["pr"] = lambda st_, it_, log_: (_ for _ in ()).throw(Reset([iid], "code after the gated commit"))
+                run_tool(sp, f"lib@{v_}:pr")
+                with State.tx(sp) as s_:
+                    r_it = s_.item(iid)
+                    withdrawn = r_it["status"] == "pending" and "waiver is withdrawn" in r_it["note"] \
+                        and "waived" not in r_it["result"]
+                    claim(s_, r_it)
+                outcome.append(GateFail(f"o/dep {v_}: its CI against o/lib's candidate jar is NOT green (download "
+                                        "failed)", "ci"))
+                st1, n1 = run_tool(sp, iid)
+                with State.tx(sp) as s_:
+                    s_.item(iid)["fixes"] = 0
+                    claim(s_, s_.item(iid))
+                outcome.append(GateFail(f"o/dep {v_}: tests failed; {NO_ROOT_BUILD}", "ci"))
+                st2, _n2 = run_tool(sp, iid)
+                with State.tx(sp) as s_:
+                    claim(s_, s_.item(iid))
+                outcome.append(Blocked(f"o/dep {v_}: {NO_ROOT_BUILD} at its root (again)", route="local"))
+                st3, n3 = run_tool(sp, iid)
+                expect(withdrawn and st1 == "failed" and st2 == "failed" and st3 == "ok" and n3.startswith("waived (local"),
+                       f"#356 ({kind_}): the reset withdraws the waiver; a failure on another route (whatever its text) "
+                       f"is real; the same route and signature is waived again: {withdrawn} {st1} {st2} {st3} {n1} {n3}")
+            finally:
+                TOOL_IMPL.clear()
+                TOOL_IMPL.update(keep["TOOL_IMPL"])
+
+        # #359: a stray ledger copy on a version branch folds into the head's (head ids kept) and is removed from the
+        # version branch on origin; a single-version fork has no version branch: nothing is read or written
+        ki = mod("ki")
+        hl = {"schema": ki.SCHEMA, "issues": []}
+        led_row = lambda i_, t_: {"id": i_, "title": t_, "rubric": {"failure": "functional", "visibility": "common",
+                                                                    "reach": "normal", "workaround": False},
+                                  "severity": "S2", "lowest": "1.21.8", "status": {"1.21.8": "open"}, "source": "review"}
+        hl["issues"] = [led_row("KI-9", "docs typo")]
+        head = repo("ledger-fork", {"gradle.properties": "minecraft_version=1.21.8\n",
+                                    ".port/KNOWN-ISSUES.json": ki.dump(hl)}, "neoforge-1.21.8")
+        git(head, "checkout", "-q", "-b", "neoforge-26.1", check=True)
+        git(head, "rm", "-q", ".port/KNOWN-ISSUES.json", check=True)
+        (head / ".port/26.1").mkdir(parents=True)
+        (head / ".port/26.1/branch.properties").write_text("minecraft_version=26.1\nbranch=neoforge-26.1\n"
+                                                          "port_branch=neoforge-1.21.8\n", encoding="utf-8")
+        (head / ".port/KNOWN-ISSUES.json").write_text(ki.dump({"schema": ki.SCHEMA, "issues": [
+            led_row("KI-9", "world upgrade loses data")]}), encoding="utf-8")
+        git(head, "add", "-A"); git(head, "commit", "-qm", "a job's stray ledger copy", check=True)
+        lorigin = tmp / "ledger-origin.git"
+        git(tmp, "clone", "-q", "--bare", str(head), str(lorigin), check=True)
+        git(head, "remote", "add", "origin", str(lorigin))
+        git(head, "checkout", "-q", "neoforge-1.21.8", check=True)
+        F_ = {"kind": "branches", "head": "neoforge-1.21.8", "base": "1.21.8", "versions": ["26.1"], "dir": str(head)}
+        note_, c_ = fold_strays(F_, head)
+        rows = {e["id"]: e["title"] for e in ki.read_ledger(head / ".port/KNOWN-ISSUES.json")["issues"]}
+        gone = git(head, "cat-file", "-e", "origin/neoforge-26.1:.port/KNOWN-ISSUES.json").returncode != 0
+        git(head, "fetch", "-q", "origin", check=True)
+        gone = git(head, "cat-file", "-e", "origin/neoforge-26.1:.port/KNOWN-ISSUES.json").returncode != 0
+        expect(rows == {"KI-9": "docs typo", "KI-10": "world upgrade loses data"} and c_ and gone
+               and "KI-9->KI-10" in note_ and "neoforge-26.1" in note_,
+               f"#359: the stray copy's row folds in under the head's next id (KI-9 keeps its defect), the stray is "
+               f"removed from the version branch: {rows} {note_} {gone}")
+        expect(fold_strays(F_, head) == ("", None), "#359: with no stray left, the step changes nothing")
+        single = dict(F_, kind="single", versions=[])
+        before = git(head, "rev-parse", "HEAD").stdout
+        expect(fold_strays(single, head) == ("", None) and git(head, "rev-parse", "HEAD").stdout == before,
+               "#359 (single-version): no version branch, nothing read or written")
+
+        # #359: the gates wait while a fixer of the same version is out (its commits land before the gated commit), a
+        # fixer elsewhere does not hold them; then a post-gate fixer's commit sends the gates back once, for its tip
+        for kind_, v_ in (("single", "1.21.1"), ("branches", "1.21.4")):
+            mk = lambda step, status, kind="tool", v=v_, **k_: dict(
+                {"id": f"m@{v}:{step}", "fork": "o/m", "version": v, "step": step, "kind": kind, "status": status,
+                 "deps": [], "dirs": [f"o/m#{v}-{step}"], "result": {}, "fixes": 0}, **k_)
+
+            class _Sf:
+                def __init__(self, items):
+                    self.items, self.data = items, {}
+
+                def item(self, i):
+                    return next(x for x in self.items if x["id"] == i)
+            gates = mk("gates", "pending")
+            fixer = mk("depgate", "running", fixing=True)
+            other = mk("review", "running", kind="agent", v="9.9")
+            ids = lambda items: [x["id"] for x in runnable(_Sf(items))]
+            expect(gates["id"] not in ids([gates, fixer]) and gates["id"] in ids([gates, other])
+                   and gates["id"] not in ids([gates, mk("pr", "failed")]) and gates["id"] in ids([gates]),
+                   f"#359 ({kind_}): the gates are fenced while a fixer of the same version is out, not otherwise: "
+                   f"{ids([gates, fixer])} {ids([gates, other])} {ids([gates])}")
+            # one re-gate per tip: the first ask resets the gates and records the tip; once the gates certified it, a
+            # new tip is a new (single) re-gate; the same tip asked again while the gates certify another commit blocks
+            sp = tmp / f"STATE-fence-{kind_}.json"
+            g_id, p_id = f"m@{v_}:gates", f"m@{v_}:pr"
+            sp.write_text(json.dumps({"round_dir": str(tmp), "forks": {"o/m": {"name": "m", "kind": kind_}},
+                                      "items": [mk("gates", "ok", result={"gated_head": "1" * 40}),
+                                                mk("pr", "running")]}), encoding="utf-8")
+            with State.tx(sp, write=False) as s_:
+                snap = s_
+
+            def ask(tip):
+                try:
+                    regate_once(snap, snap.item(p_id), tip, [g_id], "code after the gated commit")
+                except Reset:
+                    return "reset"
+                except Blocked as e_:
+                    return f"blocked: {e_}"
+            a1 = ask("2" * 40)
+            with State.tx(sp) as s_:
+                s_.item(g_id)["result"]["gated_head"] = "2" * 40       # the gates ran and gated that tip
+            a2 = ask("3" * 40)
+            a3 = ask("3" * 40)                                           # not run yet: still the one re-gate
+            with State.tx(sp) as s_:
+                s_.item(g_id)["result"]["gated_head"] = "4" * 40       # ran, but certified another commit
+            a4 = ask("3" * 40)
+            expect(a1 == "reset" and a2 == "reset" and a3 == "reset" and a4.startswith("blocked") and "3" * 12 in a4,
+                   f"#359 ({kind_}): one re-gate per tip, never a loop: {a1} {a2} {a3} {a4}")
+
+
 def self_check():
     t0 = time.monotonic()
     ok = True
@@ -7180,6 +7778,7 @@ def self_check():
         rc = fn(*a_, out=buf.append)
         return rc, "\n".join(buf)
     self_check_bump(expect)
+    self_check_depgate_waiver_fence(expect)
     self_check_narrowed_guard(expect)
     self_check_post_merge(expect)
     self_check_owned_round(expect)
@@ -8258,14 +8857,15 @@ def self_check():
                 expect(set(e.ids) == {"examplelib@1.21.4:gates", dg} and path in str(e),
                        f"code after the gated commit ({path}) sends the gates and the dependent gate back: {e.ids} {e}")
         git(lco, "reset", "-q", "--hard", lsha["pr"], check=True)
-        # F3 on a version branch (which never carries the ledger): a commit adding one blocks its PR for the owner
+        # F3/#359 on a version branch (which never carries the ledger): a commit adding one never goes out -- the
+        # driver takes it out in its own commit and the PR goes on
         commit(lco, ".port/KNOWN-ISSUES.json", '{"issues": [], "schema": 1}\n')
-        try:
-            step("examplelib@1.21.4:pr")
-            expect(False, "a ledger commit on a version branch went out")
-        except Blocked as e:
-            expect("changes the known-issues ledger outside the driver" in str(e), f"F3: a version branch's ledger edit: {e}")
+        note, r_ = step("examplelib@1.21.4:pr")
+        pushed = git(tmp / "examplelib.git", "ls-tree", "--name-only", "keep-current/2026-10-21-1.21.4", ".port/").stdout
+        expect("taken out by the driver" in note and r_.get("ledger_commits") and "KNOWN-ISSUES.json" not in pushed,
+               f"F3/#359: a version branch's ledger edit is taken out by the driver, not pushed, no stop: {note} {r_}")
         git(lco, "reset", "-q", "--hard", lsha["pr"], check=True)
+        git(tmp / "examplelib.git", "update-ref", "refs/heads/keep-current/2026-10-21-1.21.4", lsha["pr"], check=True)
         git(lco, "mv", "Main.java", ".port/1.21.4/NOTES.md", check=True)
         git(lco, "commit", "-q", "-m", "move", check=True)
         try:
@@ -8499,7 +9099,13 @@ def self_check():
         gh = lambda path, method="GET", data=None: []
         with State.tx(rs, write=False) as st:
             pass
-        note, r_ = t_ledger(st, st.item("examplemod@1.21.1:ledger"), tmp / "ledger.log")
+        folds, real_fold = [], globals()["fold_strays"]
+        globals()["fold_strays"] = lambda F_, d_: (folds.append(F_["kind"]), real_fold(F_, d_))[1]
+        try:
+            note, r_ = t_ledger(st, st.item("examplemod@1.21.1:ledger"), tmp / "ledger.log")
+        finally:
+            globals()["fold_strays"] = real_fold
+        expect(folds == ["branches"], f"#359: a version-branch fork's ledger step looks for stray copies first: {folds}")
         expect(os.path.samefile(holder(dep, "neoforge-1.21.1") or tmp, hw)
                and os.path.samefile(checkout(str(dep), "neoforge-1.21.1"), hw)
                and git(dep, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "selfcheck-elsewhere",
@@ -9310,6 +9916,8 @@ def self_check():
             def gh_dg(path, method="GET", data=None):
                 if path.endswith("/branches/neoforge-1.21.10"):
                     return {"commit": {"sha": head(nc_)}}
+                if "/releases?" in path:            # #356's release fallback finds no release of this candidate
+                    return []
                 posted.append((method, path, data))
                 return {}
             keep_ = {k: G[k] for k in ("gh", "run_jars", "wait_runs", "run_jar_digests")}
@@ -9647,11 +10255,16 @@ def main(argv=None):
                     ("status", "a compact table"), ("resume", "after a restart"), ("run", "run one mechanical step"),
                     ("record", "record an agent job's outcome"), ("gate", "a full gate run under the one-gate lock"),
                     ("retry", "a blocked or failed item back to pending"),
-                    ("close-anyway", "the owner chose to close over the blocked items")):
+                    ("close-anyway", "the owner chose to close over the blocked items"),
+                    ("waive", "the owner waived a gate's failure on one route for one failure signature (#356)")):
         s = sub.add_parser(name, help=h)
         s.add_argument("--state", default=STATE_DEFAULT)
-        if name in ("run", "record", "retry"):
+        if name in ("run", "record", "retry", "waive"):
             s.add_argument("id")
+        if name == "waive":
+            s.add_argument("--signature", required=True, help="text of the failure the waiver covers (e.g. \"does not "
+                           "contain a Gradle build\"); the route is the one the failure came from")
+            s.add_argument("--why", help="the owner's reason (default: tooling gap)")
         if name == "close-anyway":
             s.add_argument("--why", help="the owner's answer (recorded)")
         if name == "retry":
@@ -9678,7 +10291,7 @@ def main(argv=None):
         return 2
     return {"init": cmd_init, "drive": cmd_drive, "next": cmd_next, "status": cmd_status, "resume": cmd_resume,
             "run": cmd_run, "record": cmd_record, "gate": cmd_gate, "retry": cmd_retry,
-            "close-anyway": cmd_close_anyway}[a.cmd](a)
+            "close-anyway": cmd_close_anyway, "waive": cmd_waive}[a.cmd](a)
 
 
 if __name__ == "__main__":
