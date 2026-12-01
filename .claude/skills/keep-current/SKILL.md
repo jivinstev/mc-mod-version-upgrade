@@ -547,8 +547,10 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   only its Port CI releases -- or 18 is green there); the PR's CI (Gate C in
   three environments, in parallel) certifies the version; a library's dependent gate runs after that CI, as the
   dependent's Port CI dispatched with `dep_override` naming the PR run's candidate jar (by the sha256 the run's gates
-  job annotates, read over the API: a cloud session cannot reach the artifact storage; without those annotations and
-  without that storage, the local dependent gate); the release reuses the PR run
+  job annotates, read over the API: a cloud session cannot reach the artifact storage; without those annotations, by
+  the sha256 GitHub keeps for a release asset cut from that candidate, else by the downloaded artifact; only without all
+  three, the local dependent gate, which gates a dependent of several mods with no root build one mod at a time, or
+  says plainly that it cannot build the layout); the release reuses the PR run
   (`from_run`) when the merge is the PR head's tree and carries its `gates-<env>.md` summaries, which `check-done`
   accepts as the Gate C record -- nothing is committed after the merge. A workflow rendered before those inputs keeps
   the local full gates and the local dependent gate until `ci-check` regenerates it. **A worker MAY carry
@@ -566,9 +568,15 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   that holds other work: then `drive` exits 3 and the session asks the owner on the plan issue, retry or close. Once the
   owner answered (a re-grade below S2 recorded, that one step allowed, or `retry` in a plan-issue reply),
   `round.py retry <id> --why "<the answer>"` (`--allow` for the allowed step) puts it back, and a close handed out
-  before goes back to the queue; an answer `close` is `round.py close-anyway --why "<the answer>"`, and the next
+  before goes back to the queue; an owner's waiver of a gate for a tooling gap is `round.py waive <id> --signature
+  "<text of the failure>" --why "<the answer>"`: it covers that route (local or CI) and that failure signature only, a
+  reset or retry of the gate withdraws it until the new result is known, a later failure on another route or with
+  another signature is a real result, and the close lists every gate waived (#356); an answer `close` is
+  `round.py close-anyway --why "<the answer>"`, and the next
   `drive` hands out the close, which reports those items as not done. A graded S1/S2 needs no answer: the close reports
-  it and the next plan takes it. A job whose worker a restart killed is offered again by `round.py resume` and never
+  it and the next plan takes it. The gates of a version wait while a fixer job of that version is out, and code
+  committed after the gated commit sends them back once for that tip -- asked again for the same tip after they ran
+  and certified another commit, the PR step blocks naming both instead of looping (#359). A job whose worker a restart killed is offered again by `round.py resume` and never
   counts as an attempt (its earlier attempt's summary is set aside as `<job>.prevN.md`). `round.py status` is a
   compact table.
 - **The library pre-merge dependent gate.** A library version merges only after the dependent's Gate C passed against
@@ -750,11 +758,16 @@ it small, so the orchestration is a tool, which replaces the four rules above:
      and an S1/S2 the job did not fix blocks the version like any S1/S2 finding. A regrade only raises or keeps a
      grade: one that would lower it blocks the job for the owner (`/grade`) and is not applied. A ledger step blocked
      on a disproval or regrade it may not make says what the owner can do; `round.py retry` of that step then leaves
-     what it refused as it is and goes on. During a round the driver is the only writer of the head's ledger: a branch
-     about to go out as a PR (the head's work branch, or a version branch) with any other commit touching a ledger
-     blocks for the owner, naming the commit (`round.py retry <pr item> --allow` lets it through once read) -- except,
-     on the head's work branch, a worker's commit that only appends new confirmed findings, open (or n/a) at every
-     version (a finding graded with `known-issues.py add`, as the jobs say); every existing entry must be unchanged. **To reopen** a closed one for good:
+     what it refused as it is and goes on. During a round the driver is the only writer of the head's ledger (#359): a
+     worker writes each new finding as its `finding:` line, never a ledger commit. A branch about to go out as a PR
+     (the head's work branch -- a single-version fork's too -- or a version branch) with any other commit touching a
+     ledger does not go out with it, and the round does not stop: the driver takes the ledger back to origin's in its
+     own commit, each row the job added becomes a finding its ledger step files under the head's numbering, and a change
+     to a row already there is dropped and named in the PR step's note (`round.py retry <pr item> --allow` keeps one
+     such change as it is, once the owner has read it). `known-issues.py` refuses to write a ledger in a version
+     branch's checkout, and on a fork of version branches the ledger step first folds any stray copy found on a version
+     branch into the head's ledger -- each row the head lacks under the head's next id, never changing an existing head
+     row's id -- and removes the stray from that version branch (a single-version fork has none). **To reopen** a closed one for good:
      `known-issues.py status <ID> --set <v>=open` and `confirm <ID>`; a round never closes a version twice. Before
      any agent job on a head checkout (a single-version fork's, or a version-branch fork's head) the driver installs the
      head workflow's `--dep-jar` pins into `~/.m2`, sha256-checked (a REPLACED jar is warned about), so the worker's
