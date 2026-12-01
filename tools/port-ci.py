@@ -1514,7 +1514,11 @@ def records_check():
                + list(VERSION_RECORDS_IGNORE), "base + records", ign)
     hit = lambda f: any(_gh_glob(g).match(f) for g in ign)
     recs = [".port/1.21.4/GATES.md", ".port/1.21.4/REVIEW.md", ".port/26.3/COST.md", ".port/26.3/DEPS.md",
-            ".port/26.3/TEST-ITEMS.md", ".port/26.3/DRIFT.md", ".port/DECISIONS.md", ".port/KNOWN-ISSUES.json", "README.md"]
+            ".port/26.3/TEST-ITEMS.md", ".port/26.3/DRIFT.md", ".port/DECISIONS.md", ".port/KNOWN-ISSUES.json", "README.md",
+            ".port/ROUND-STATE.json"]
+    ok &= want("records (#357): a push of only the round's saved state runs no Port CI, on a single-version fork too",
+               any(_gh_glob(g).match(".port/ROUND-STATE.json") for g in json.loads(line(single).split("paths-ignore:", 1)[1])),
+               "ignored", line(single))
     code = [".port/26.3/branch.properties", ".port/26.3/renames.tsv", ".port/26.3/STUBS.json", ".port/26.3/REMERGE.json",
             ".port/26.3/shipped-expect-cf.txt", ".port/branch.gradle", ".port/26.3/examplemod/NOTES.md", "src/main/resources/README.md",
             "src/main/resources/assets/examplemod/x.md", "docs/README.md", "build.gradle", "gradle.properties", ".github/workflows/port-ci.yml"]
@@ -1555,7 +1559,8 @@ def records_check():
             s, v_ = outs["single"], outs["version-branch"]
             for c_ in ("single", "single-shipped"):
                 ok &= want(f"records: main() on a {c_} checkout: the base list only", line(outs[c_]).strip()
-                           == 'paths-ignore: [".port/KNOWN-ISSUES.json", ".port/*/KNOWN-ISSUES.json", "README.md"]',
+                           == 'paths-ignore: [".port/KNOWN-ISSUES.json", ".port/*/KNOWN-ISSUES.json", ".port/ROUND-STATE.json", '
+                           '"README.md"]',
                            "the base list", line(outs[c_]))
             ok &= want("records: main() on a version branch: the records too", json.loads(line(v_).split("paths-ignore:", 1)[1])
                        == ign and 'branches: ["neoforge-1.21.4"]' in v_, ign, line(v_))
@@ -2052,6 +2057,7 @@ def _without_reuse(wf):
     if "\n\n  player-install:\n" in wf:
         wf = wf[:wf.index("\n\n  player-install:\n") + 1]
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
+    wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
     wf = wf.replace(pre, "").replace(post, "").replace("            ${{ runner.temp }}/port-ci/cache-record.json\n", "")
     w = _cut(wf, "#\n# Every pre-release carries", "name: Port CI (")
     w = _cut(w, "      from_run:\n", "\npermissions:")

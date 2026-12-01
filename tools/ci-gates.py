@@ -1665,6 +1665,12 @@ def main():
         if not ok:
             rows.append(f"| {label} | not run | an earlier gate failed |")
             continue
+        if not extra and os.environ.get("PORT_GATE_B_ELSEWHERE") == "1" and not a.port_ci:
+            # the keep-current round on a fork whose `gates` setting is "ci" (tools/round.py gate_b_ci_env): the PR's CI
+            # is Gate B's gate of record, as it is Gate C's; this run is Gate A's. Never in Port CI itself (--port-ci)
+            rows.append(f"| {label} | elsewhere | the PR's CI is its gate of record (the fork's `gates: ci`) |")
+            print(f"[ci-gates] {label}: elsewhere -- the PR's CI is its gate of record", flush=True)
+            continue
         log = work / ("gate-" + (extra[1] if extra else "b") + ".jsonl")
         r = subprocess.run([sys.executable, str(ROOT / "tools/gate-loop.py"), "--work", str(repo), "--namespace",
                             a.modid, "--no-workers", "--log", str(log), *extra], env=env, capture_output=True,
