@@ -918,10 +918,13 @@ def rel_path(repo, path, what):
 #
 # A PUBLIC repository's cache is readable by anyone: GitHub's docs (Dependency caching, "Restrictions for accessing a
 # cache") say "forks of a repository can create pull requests on the base branch and access caches on the base branch".
-# So there, nothing derived from Minecraft is cached -- Mojang's files must not be redistributed: the cache keeps the
-# plugins and open-source libraries, and the Minecraft-derived files are deleted from modules-2 before it is saved
-# (deleting, not `!` patterns, so what is left out never depends on glob semantics). A PRIVATE repository also caches
-# those, in a second cache of its own. Each run records whether its cache was a hit, a partial (a restore key) or a
+# So the main cache never holds anything derived from Minecraft, on ANY repository (#353: a private repository made
+# public later would otherwise keep such entries readable until GitHub evicts them) -- Mojang's files must not be
+# redistributed: the cache keeps the plugins and open-source libraries, and the Minecraft-derived modules are deleted
+# from modules-2 before it is saved, whatever the visibility (deleting, not `!` patterns, so what is left out never
+# depends on glob semantics). A PRIVATE repository keeps them, and the decompiled and transformed jars, in a second
+# cache of its own (the `mc-` keys), saved before the prune. Before making such a repository public, delete its
+# Actions caches (README, Port CI's cache line). Each run records whether its cache was a hit, a partial (a restore key) or a
 # miss, and how many artifacts Gradle downloaded: the cold-miss rate is what would justify a repository proxy.
 GRADLE_CACHE_FILES = ("settings.gradle", "build.gradle", "gradle.properties")
 WRAPPER_PROPS = "gradle/wrapper/gradle-wrapper.properties"
@@ -938,12 +941,18 @@ def gradle_cache_steps(mod_dir=".", name=""):
     prefix = f"port-gradle-{name + '-' if name else ''}${{{{ runner.os }}}}-"
     key = f"{prefix}${{{{ hashFiles({hashed}) }}}}"
     mods = "~/.gradle/caches/modules-2/files-2.1"
-    mc_caches = "\n".join(f"            ~/.gradle/caches/{c}" for c in MC_DERIVED_CACHES)
+    # #353: the Minecraft-derived modules live in the private-only cache alone, so the main cache is safe whatever the
+    # repository's visibility (a private repository made public later keeps no such entry in its main cache)
+    mc_caches = "\n".join([f"            ~/.gradle/caches/{c}" for c in MC_DERIVED_CACHES]
+                          + [f"            {mods_}/{m}" for mods_ in ("~/.gradle/caches/modules-2/files-2.1",)
+                             for m in MC_DERIVED_MODULES])
     prune = " ".join(f"{mods}/{m}" for m in MC_DERIVED_MODULES)
     pre = f"""
       # The Gradle cache (tools/port-ci.py, gradle_cache_steps): a public repository's cache is readable by any fork's
       # pull request ("forks of a repository can create pull requests on the base branch and access caches on the base
-      # branch", GitHub's docs, Dependency caching), so there nothing derived from Minecraft is kept; see the prune below.
+      # branch", GitHub's docs, Dependency caching), so the main cache never keeps anything derived from Minecraft, on
+      # any repository (a private one may be made public later); a private repository keeps those in the mc- cache.
+      # Before making a private repository public, delete its Actions caches (the mc- keys above all).
       - name: Gradle cache (restore)
         id: gradle-cache
         uses: actions/cache/restore@v4
@@ -980,8 +989,15 @@ def gradle_cache_steps(mod_dir=".", name=""):
           mkdir -p "$RUNNER_TEMP/port-ci"
           printf '{{"job": "%s", "outcome": "%s", "downloaded": %s, "key": "%s", "matched_key": "%s", "private": %s}}\\n' \\
             "$GITHUB_JOB" "$o" "$n" "$KEY" "$MATCHED" "${{PRIVATE:-false}}" > "$RUNNER_TEMP/port-ci/cache-record.json"
-      - name: Gradle cache, leave out what is derived from Minecraft (public repository)
-        if: ${{{{ always() && !github.event.repository.private }}}}
+      - name: Gradle cache, Minecraft-derived files (save; private repository only)
+        if: ${{{{ always() && github.event.repository.private && steps.gradle-cache-mc.outputs.cache-hit != 'true' }}}}
+        uses: actions/cache/save@v4
+        with:
+          key: mc-{key}
+          path: |
+{mc_caches}
+      - name: Gradle cache, leave out what is derived from Minecraft (every repository)
+        if: always()
         run: rm -rf {prune}
       - name: Gradle cache (save)
         if: ${{{{ always() && steps.gradle-cache.outputs.cache-hit != 'true' }}}}
@@ -990,14 +1006,7 @@ def gradle_cache_steps(mod_dir=".", name=""):
           key: {key}
           path: |
             ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-      - name: Gradle cache, Minecraft-derived files (save; private repository only)
-        if: ${{{{ always() && github.event.repository.private && steps.gradle-cache-mc.outputs.cache-hit != 'true' }}}}
-        uses: actions/cache/save@v4
-        with:
-          key: mc-{key}
-          path: |
-{mc_caches}"""
+            ~/.gradle/wrapper"""
     return pre, post
 
 
@@ -2665,9 +2674,9 @@ GATEC_FIX = {"schema": 1, "script": "tools/gate/rig.sh", "args": ["all"], "relea
 
 def gradle_cache_check():
     """The Gradle cache (gradle_cache_steps) in every job that runs Gradle -- gates, shipped, gate-c -- on a
-    single-version fixture, a version-branch fixture and one mod of several: (a) a public repository saves nothing
-    Minecraft-derived (each such module deleted before the save; the Minecraft-derived caches only in the private
-    cache); (b) the second cache is gated on github.event.repository.private, restore and save; (c) the key hashes
+    single-version fixture, a version-branch fixture and one mod of several: (a) the main cache saves nothing
+    Minecraft-derived on any repository (#353: each such module deleted before its save whatever the visibility; the
+    modules and the Minecraft-derived caches only in the private cache, saved before the prune); (b) the second cache is gated on github.event.repository.private, restore and save; (c) the key hashes
     settings.gradle, build.gradle, gradle.properties and the wrapper's properties (the mod folder's too, for one mod of
     several); (d) every Gradle job records its outcome (hit, partial, miss; artifacts downloaded), its JSON uploaded."""
     ok = True
@@ -2691,7 +2700,7 @@ def gradle_cache_check():
             say = lambda what, good, got=None: want(f"gradle cache [{case}, {j}]: {what}", good, "yes", got)
             rest_ = st.get("Gradle cache (restore)", "")
             save = st.get("Gradle cache (save)", "")
-            prune = st.get("Gradle cache, leave out what is derived from Minecraft (public repository)", "")
+            prune = st.get("Gradle cache, leave out what is derived from Minecraft (every repository)", "")
             mc_r = st.get("Gradle cache, Minecraft-derived files (restore; private repository only)", "")
             mc_s = st.get("Gradle cache, Minecraft-derived files (save; private repository only)", "")
             rec = st.get("Gradle cache record (hit, partial or miss; artifacts downloaded)", "")
@@ -2700,14 +2709,17 @@ def gradle_cache_check():
                 continue
             build = next((i for i, n in enumerate(names) if n.startswith(("Build and", "Author's build"))), -1)
             order = [names.index(n) for n in ("Gradle cache (restore)", "Gradle cache record (hit, partial or miss; artifacts downloaded)",
-                     "Gradle cache, leave out what is derived from Minecraft (public repository)", "Gradle cache (save)")]
-            ok &= say("restore before the build, record, prune and save after it, in that order",
-                      order[0] < build < order[1] < order[2] < order[3], (order, build))
-            # (a) public: what is saved holds nothing Minecraft-derived
-            ok &= say("public prune runs only on a public repository, whatever the outcome",
-                      "if: ${{ always() && !github.event.repository.private }}" in prune, prune)
+                     "Gradle cache, Minecraft-derived files (save; private repository only)",
+                     "Gradle cache, leave out what is derived from Minecraft (every repository)", "Gradle cache (save)")]
+            ok &= say("restore before the build; record, the private save, the prune and the main save after it, in that order",
+                      order[0] < build < order[1] < order[2] < order[3] < order[4], (order, build))
+            # (a) #353: the main cache holds nothing Minecraft-derived whatever the visibility
+            ok &= say("the prune runs on every repository, whatever the outcome", "        if: always()\n" in prune
+                      and "private" not in prune, prune)
             for m_ in MC_DERIVED_MODULES:
-                ok &= say(f"public prune deletes {m_}", f"~/.gradle/caches/modules-2/files-2.1/{m_}" in prune, prune)
+                ok &= say(f"the prune deletes {m_}", f"~/.gradle/caches/modules-2/files-2.1/{m_}" in prune, prune)
+                ok &= say(f"{m_} only in the private cache's paths", f"~/.gradle/caches/modules-2/files-2.1/{m_}" in mc_r
+                          and f"~/.gradle/caches/modules-2/files-2.1/{m_}" in mc_s and f"files-2.1/{m_}" not in rest_ + save)
             for c in MC_DERIVED_CACHES:
                 ok &= say(f"{c} never in the main cache", f"caches/{c}" not in rest_ + save, rest_ + save)
                 ok &= say(f"{c} in the private cache", f"~/.gradle/caches/{c}" in mc_r and f"~/.gradle/caches/{c}" in mc_s)
@@ -2762,6 +2774,34 @@ def gradle_cache_check():
                        and data.get("outcome") == want_o and data.get("downloaded") == 3 and data.get("private") is False,
                        f"cache: {want_o}, 3 artifacts downloaded", (r.returncode, got, data, r.stderr[-200:]))
     print(f"port-ci self-check: the Gradle cache: {'OK' if ok else 'FAIL'}")
+    return ok
+
+
+def diagnosis_check():
+    """#359: a failed Port CI gate's diagnosis in the job's console log, in a collapsed group (tools/ci-gates.py), so a
+    machine that cannot download an artifact reads it through the Actions API: the server log lines before a failed
+    GameTest's `<id> failed!` line with the progress bars left out; a group that cannot be closed early by its text."""
+    import importlib.util as ilu
+    sp = ilu.spec_from_file_location("ci_gates_diag", ROOT / "tools/ci-gates.py")
+    cg = ilu.module_from_spec(sp)
+    sp.loader.exec_module(cg)
+    ok = True
+    log = "\n".join(["[Server thread/INFO]: Starting minecraft server", "Preparing spawn area: 0%", "Preparing spawn area: 47%",
+                     "[Server thread/INFO]: Loaded 12 recipes", "<===========--> 85% EXECUTING [2m 3s]",
+                     "[Server thread/WARN]: examplemod: the altar found no fuel at 1,2,3",
+                     "[Server thread/ERROR]: examplemod:altar_lights failed! Expected lit block at 1,2,3",
+                     "[Server thread/INFO]: 1 required tests failed :("])
+    got = cg.gametest_diagnosis(log)
+    ok &= want("diagnosis: the failed test's server log lines, no progress bars", len(got) == 1
+               and got[0][0] == "examplemod:altar_lights" and got[0][1][-1].endswith("Expected lit block at 1,2,3")
+               and "[Server thread/WARN]: examplemod: the altar found no fuel at 1,2,3" in got[0][1]
+               and not any("%" in x for x in got[0][1]), "one test, its lines", got)
+    ok &= want("diagnosis: none failed by name, nothing", cg.gametest_diagnosis("all 4 tests passed\n") == [], [], "")
+    grp = cg.console_group("Gate B diagnosis: x failed", ["a", "::endgroup::", "b"])
+    ok &= want("diagnosis: a collapsed group the text cannot close early",
+               grp.startswith("::group::Gate B diagnosis: x failed\n") and grp.endswith("\n::endgroup::")
+               and grp.count("::endgroup::") == 1, "one group", grp)
+    print(f"port-ci self-check: the console diagnosis: {'OK' if ok else 'FAIL'}")
     return ok
 
 
@@ -3094,6 +3134,7 @@ def self_check():
     ok &= multimod_check()
     ok &= release_gate_check()
     ok &= gatec_check()
+    ok &= diagnosis_check()
     print("self-check:", "OK" if ok else "FAIL")
     return 0 if ok else 1
 

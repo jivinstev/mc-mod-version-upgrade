@@ -125,7 +125,9 @@ jobs:
           java-version: "21"
       # The Gradle cache (tools/port-ci.py, gradle_cache_steps): a public repository's cache is readable by any fork's
       # pull request ("forks of a repository can create pull requests on the base branch and access caches on the base
-      # branch", GitHub's docs, Dependency caching), so there nothing derived from Minecraft is kept; see the prune below.
+      # branch", GitHub's docs, Dependency caching), so the main cache never keeps anything derived from Minecraft, on
+      # any repository (a private one may be made public later); a private repository keeps those in the mc- cache.
+      # Before making a private repository public, delete its Actions caches (the mc- keys above all).
       - name: Gradle cache (restore)
         id: gradle-cache
         uses: actions/cache/restore@v4
@@ -148,6 +150,10 @@ jobs:
             ~/.gradle/caches/jars-*
             ~/.gradle/caches/transforms-*
             ~/.gradle/caches/*/transforms
+            ~/.gradle/caches/modules-2/files-2.1/com.mojang
+            ~/.gradle/caches/modules-2/files-2.1/net.minecraft
+            ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoform*
+            ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoforge*
       - name: Gradle cache (artifacts before the build)
         run: echo "PORT_CACHE_BEFORE=$(find ~/.gradle/caches/modules-2/files-2.1 -type f 2>/dev/null | wc -l)" >> "$GITHUB_ENV"
       - name: Software OpenGL for the client gate
@@ -235,17 +241,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/port-ci"
           printf '{"job": "%s", "outcome": "%s", "downloaded": %s, "key": "%s", "matched_key": "%s", "private": %s}\n' \
             "$GITHUB_JOB" "$o" "$n" "$KEY" "$MATCHED" "${PRIVATE:-false}" > "$RUNNER_TEMP/port-ci/cache-record.json"
-      - name: Gradle cache, leave out what is derived from Minecraft (public repository)
-        if: ${{ always() && !github.event.repository.private }}
-        run: rm -rf ~/.gradle/caches/modules-2/files-2.1/com.mojang ~/.gradle/caches/modules-2/files-2.1/net.minecraft ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoform* ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoforge*
-      - name: Gradle cache (save)
-        if: ${{ always() && steps.gradle-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          key: port-gradle-${{ runner.os }}-${{ hashFiles('settings.gradle', 'build.gradle', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
       - name: Gradle cache, Minecraft-derived files (save; private repository only)
         if: ${{ always() && github.event.repository.private && steps.gradle-cache-mc.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
@@ -257,6 +252,21 @@ jobs:
             ~/.gradle/caches/jars-*
             ~/.gradle/caches/transforms-*
             ~/.gradle/caches/*/transforms
+            ~/.gradle/caches/modules-2/files-2.1/com.mojang
+            ~/.gradle/caches/modules-2/files-2.1/net.minecraft
+            ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoform*
+            ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoforge*
+      - name: Gradle cache, leave out what is derived from Minecraft (every repository)
+        if: always()
+        run: rm -rf ~/.gradle/caches/modules-2/files-2.1/com.mojang ~/.gradle/caches/modules-2/files-2.1/net.minecraft ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoform* ~/.gradle/caches/modules-2/files-2.1/net.neoforged/neoforge*
+      - name: Gradle cache (save)
+        if: ${{ always() && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          key: port-gradle-${{ runner.os }}-${{ hashFiles('settings.gradle', 'build.gradle', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
       - name: Gate summary
         if: always()
         run: cat "$RUNNER_TEMP/gates.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

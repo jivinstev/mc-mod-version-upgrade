@@ -163,6 +163,34 @@ for m in miss:
 sys.exit(0 if not miss and "" not in t else 1)
 PY
 
+# 26.3 splits invulnerability (CATALOG V123, #359): the 1.21 flag and hurt cooldown keep their meaning under the new names
+mkdir -p "$T/inv/src/a"
+cat > "$T/inv/src/a/Boss.java" <<'JAVA'
+package a;
+class Boss extends Mob {
+    @Override public boolean isInvulnerable() { return phase == 0; }
+    void hit(LivingEntity t) {
+        if (!t.isInvulnerable() && !isInvulnerable()) { t.invulnerableTime = 0; }
+        this.setInvulnerable(true); setInvulnerable(false);
+        invulnerableTime = 10;
+        t.setInvulnerableTime(40);
+        boolean b = t.isInvulnerableTo(level, src);
+    }
+}
+JAVA
+python3 templates/fork-layer/tools/prepare-sources.py --src "$T/inv/src" --renames templates/fork-layer/shared/26.3/renames.tsv --out "$T/inv/out" >/dev/null 2>&1
+python3 - "$T/inv/out/a/Boss.java" <<'PY' && ok "26.3: isInvulnerable()/setInvulnerable(/invulnerableTime become the permanent flag and damageCooldownTime; a declaration, setInvulnerableTime and isInvulnerableTo are kept" || bad "the 26.3 invulnerability rows rewrote the wrong thing or missed one"
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+want = ["public boolean isInvulnerable() {", "if (!t.isPermanentlyInvulnerable() && !isPermanentlyInvulnerable()) { t.damageCooldownTime = 0; }",
+        "this.setPermanentlyInvulnerable(true); setPermanentlyInvulnerable(false);", "damageCooldownTime = 10;",
+        "t.setInvulnerableTime(40);", "t.isInvulnerableTo(level, src);"]
+miss = [w for w in want if w not in t]
+for m in miss:
+    print("  missing: " + m, file=sys.stderr)
+sys.exit(1 if miss else 0)
+PY
+
 # the guard's mark is its own: a mod's private-use glyph (U+E000) in a string, in a file with a mulPose call, is kept
 python3 - "$T" <<'PY' && ok "prepare-sources: a literal U+E000 glyph is kept byte for byte in a file the mulPose guard marks" || bad "the overload guard deleted a mod's own U+E000 character"
 import pathlib, subprocess, sys

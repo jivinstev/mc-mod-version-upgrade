@@ -169,7 +169,11 @@ workflow → branch `neoforge-<mc>`, release: true**, or `gh workflow run port-c
 only if every gate passes. To release the green push run's jars and gate logs instead of gating the same commit
 again, add `-f from_run=<that push run's id>` (Run workflow: `from_run`): the release job checks that run is a green
 push or pull_request run of this workflow in this repository -- every gates job and the shipped-jars job green -- that
-built exactly this commit's tree, and releases nothing otherwise (then release without `from_run`). The kit is published when the maintainer merges the change to main, so a change that needs a new kit waits for that merge (never merge it yourself). Give the user the release link; they smoke-test it on their machine.
+built exactly this commit's tree, and releases nothing otherwise (then release without `from_run`). Every Gradle job
+keeps a Gradle cache with nothing derived from Minecraft in it; a private repository keeps those files in a second,
+`mc-` cache. **Before the fork is made public, delete its Actions caches** (Actions -> Caches, or `gh api -X DELETE
+"repos/<user>/<repo>/actions/caches?key=<key>"` for each `mc-port-gradle-*` key): what was saved while it was private
+stays readable by any fork's pull request until GitHub evicts it. The kit is published when the maintainer merges the change to main, so a change that needs a new kit waits for that merge (never merge it yourself). Give the user the release link; they smoke-test it on their machine.
 
 **A GameTest suite longer than Gate B's limit** (1500 s): never add `env: PORT_GRADLE_ARGS` to the workflow by hand
 (the next regeneration drops it). Commit `.port/<mc>/gate-gradle-args.txt` instead, one Gradle argument a line (`#`

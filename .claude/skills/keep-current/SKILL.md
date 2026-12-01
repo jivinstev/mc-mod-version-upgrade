@@ -654,7 +654,12 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    the set; read-only). It prints one line per need and `MISSING` with what to do: **each fork's clone** (a scheduled
    session cannot attach a repository -- `add_repo` is refused there -- so a fork that is not in the task's repositories
    has no clone: stop now, before freezing, with one comment on the plan issue that names the repository and says to add
-   it to the scheduled task's repositories; the plan issue stays open for the next run), the GitHub way it will use
+   it to the scheduled task's repositories; the plan issue stays open for the next run), **every host the forks' gates
+   download from** (#358: the build's Maven repositories and plugin portal, a CurseForge/Modrinth pin's registry, any
+   URL in a download task or a pin file, and `gate_hosts` in `.github/weekly-plan.json` for what cannot be read; one
+   bounded HEAD each through the proxy: `MISSING host <h>: refused by the egress proxy (needed by <fork> <file>)` stops
+   the round the same way, before freezing, with one comment on the plan issue naming the hosts, so the environment's
+   network is changed first; a host that answers with an error of its own is reachable), the GitHub way it will use
    (GITHUB_TOKEN wins, then GH_TOKEN, both over REST; `gh` only when neither is set, so a broken `gh` login does not matter
    when a token is set), a JDK for each version (21 for 1.21.x, **25 for 26.x**: found at `JAVA_HOME_25`, `/usr/lib/jvm`,
    `/opt`, `~/.gradle/jdks`, ...), and for the client gates **`libEGL.so.1`** (the 26.3 client loads it: `libegl1`) and
