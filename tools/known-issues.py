@@ -370,8 +370,13 @@ def dump(data):
 
 
 def write_ledger(path, data):
-    """Atomic: a temporary file beside it, then a rename."""
+    """Atomic: a temporary file beside it, then a rename. Refused in a version branch's checkout: the ledger lives on
+    the head branch only (issue #135 section 3; #359: a per-branch copy numbers its rows by itself)."""
     validate(data)
+    vb = version_branch_of(path)
+    if vb:
+        raise Invalid(f"{path}: this checkout is the version branch {vb}; the known-issues ledger lives on the head branch "
+                      "only -- write it there (a finding in a round: its `finding:` line, filed by the driver)")
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".known-issues.", dir=str(p.parent))
@@ -1556,6 +1561,45 @@ def next_id(data):
     return f"{prefix}-{max(int(n) for n in nums) + 1:0{width}d}"
 
 
+def fold(head, stray, where):
+    """A stray ledger copy (a version branch's: the ledger lives on the head only, issue #135 section 3) folded into the
+    head's: a row the head already has -- the same id with the same title, or the same title under another id -- is
+    left as the head has it; any other row is added under the head's next id (never an existing head row's id: one id
+    must name one defect on every branch, #359), its notes naming the copy and its old id. -> (head, [(old id, new id
+    or None when already there)])."""
+    head = {**head, "issues": list(head["issues"])}
+    by_title = {e["title"].strip().lower(): e["id"] for e in head["issues"]}
+    out = []
+    for e in sorted(stray.get("issues", []), key=lambda x: natural(x["id"])):
+        t = e["title"].strip().lower()
+        if t in by_title:
+            out.append((e["id"], None))
+            continue
+        new = dict(e, id=next_id(head))
+        new["notes"] = (f"{e.get('notes', '')} " if e.get("notes") else "") + f"(folded from {where}'s ledger copy, as {e['id']})"
+        head["issues"].append(new)
+        by_title[t] = new["id"]
+        out.append((e["id"], new["id"]))
+    return validate(head), out
+
+
+def version_branch_of(path):
+    """The version branch a ledger path's checkout is (its tree holds .port/<minecraft_version>/branch.properties naming
+    a port_branch other than its own branch=), else None: the ledger is never written there (issue #135 section 3)."""
+    root = pathlib.Path(path).resolve().parent
+    while root.name != ".port" and root != root.parent:
+        root = root.parent
+    root = root.parent
+    gp = root / "gradle.properties"
+    m = re.search(r"(?m)^\s*minecraft_version\s*=\s*(\S+)", gp.read_text(encoding="utf-8")) if gp.is_file() else None
+    bp = root / ".port" / m.group(1) / "branch.properties" if m else None
+    if not (bp and bp.is_file()):
+        return None
+    props = dict(ln.split("=", 1) for ln in bp.read_text(encoding="utf-8").splitlines() if "=" in ln)
+    own, port = props.get("branch", f"neoforge-{m.group(1)}").strip(), (props.get("port_branch") or "").strip()
+    return own if port and own != port else None
+
+
 def similar_titles(a, b):
     """0..1: how alike two issue titles read (difflib's ratio over the lower-cased words)."""
     import difflib
@@ -2331,6 +2375,42 @@ def self_check():
         expect(derive(R(f, "invisible", "latent", True)) == "S2", f"a {f} on a path nothing calls yet (latent) is S2")
     expect(derive(R("functional", r="latent")) == "S4" and derive(R("cosmetic", r="latent")) == "S4",
            "latent is S4 for any other failure, as unusual is")
+
+    # #359: the ledger lives on the head only. A version branch's checkout refuses a write; the head and a
+    # single-version fork's checkout write as before. A stray copy folds into the head's, its rows renumbered by the
+    # head's numbering and an existing head row kept, id and all
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        add_ = lambda r, t: cli("add", "--repo", str(r), "--title", t, "--failure", "functional", "--visibility",
+                                "common", "--reach", "normal", "--workaround", "no", "--lowest", "1.21.8", "--status",
+                                "1.21.8=open")
+        single, head, vb = d / "single", d / "head", d / "vb"
+        for r, props in ((single, None), (head, None),
+                         (vb, "minecraft_version=26.1\nbranch=neoforge-26.1\nport_branch=neoforge-1.21.8\n")):
+            (r / ".port").mkdir(parents=True)
+            (r / "gradle.properties").write_text(f"minecraft_version={'26.1' if props else '1.21.8'}\n", encoding="utf-8")
+            if props:
+                (r / ".port/26.1").mkdir()
+                (r / ".port/26.1/branch.properties").write_text(props, encoding="utf-8")
+        rc_s, _ = add_(single, "docs typo")
+        rc_h, _ = add_(head, "docs typo")
+        rc_h2, _ = add_(head, "a second head row")
+        rc_v, o_v = add_(vb, "world upgrade loses data")
+        expect(rc_s == 0 and rc_h == 0 and rc_h2 == 0 and (single / ".port" / LEDGER_NAME).is_file(),
+               "#359: a single-version fork's and a head's checkout write the ledger as before")
+        expect(rc_v != 0 and "neoforge-26.1" in o_v and "head branch only" in o_v and not (vb / ".port" / LEDGER_NAME).exists(),
+               f"#359: a version branch's checkout refuses to write a ledger copy: {rc_v} {o_v}")
+        hd = read_ledger(head / ".port" / LEDGER_NAME)
+        stray = {"schema": SCHEMA, "issues": [dict(hd["issues"][0]),                       # KI-1, the same row: kept
+                                              dict(hd["issues"][0], id="KI-2", title="world upgrade loses data")]}
+        merged, mapping = fold(hd, stray, "neoforge-26.1")
+        ids = {e["id"]: e["title"] for e in merged["issues"]}
+        expect(mapping == [("KI-1", None), ("KI-2", "KI-3")] and ids["KI-1"] == "docs typo"
+               and ids["KI-2"] == "a second head row" and ids["KI-3"] == "world upgrade loses data"
+               and "folded from neoforge-26.1's ledger copy, as KI-2" in find(merged, "KI-3")["notes"],
+               f"#359: a stray copy's rows fold in under the head's next id, a head row's id unchanged: {mapping} {ids}")
+        expect(fold(merged, stray, "neoforge-26.1")[1] == [("KI-1", None), ("KI-2", None)],
+               "#359: folding the same copy again adds nothing")
 
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
