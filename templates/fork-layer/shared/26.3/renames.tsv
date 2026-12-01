@@ -21,6 +21,18 @@ re:\.mulPose\(\s*(?=new\s+(?:org\.joml\.)?Quaternionf\()	.rotate(
 re:\bnet\.minecraft\.util\.AbortableIterationConsumer\.Continuation\b	net.minecraft.util.Continuation
 re:\bAbortableIterationConsumer\.Continuation\b	net.minecraft.util.Continuation
 re:Lnet/minecraft/util/AbortableIterationConsumer\$Continuation;	Lnet/minecraft/util/Continuation;
+# ---- 26.3 splits permanent and temporary invulnerability (CATALOG §V123, #359). Entity.isInvulnerable() now includes the
+# temporary kind and Entity.setInvulnerableTime(n) makes the entity WHOLLY invulnerable for n ticks; the 1.21 meanings
+# live on as isPermanentlyInvulnerable() / setPermanentlyInvulnerable(b) (the flag) and LivingEntity.damageCooldownTime
+# (1.21's hurt cooldown, the public `invulnerableTime` field). A call, never a declaration: an override named
+# isInvulnerable() is the compile's to report. `invulnerableTime` on an entity that is not a LivingEntity is left to the
+# compile error too (26.3 keeps no hurt cooldown there).
+re:\.isInvulnerable\(\)	.isPermanentlyInvulnerable()
+re:(?<![\w.$])(?<!boolean )isInvulnerable\(\)	isPermanentlyInvulnerable()
+re:\.setInvulnerable\(	.setPermanentlyInvulnerable(
+re:(?<![\w.$])(?<!void )setInvulnerable\(	setPermanentlyInvulnerable(
+re:\.invulnerableTime\b	.damageCooldownTime
+re:(?<![\w.$])invulnerableTime\b	damageCooldownTime
 # ---- NeoForge 26.3 deleted the legacy net.neoforged.neoforge.energy package (IEnergyStorage, EnergyStorage, the
 # EnergyHandler adapter; deprecated for removal since 1.21.9) -- CATALOG §V105. The helpers are the same interface, the
 # same IEnergyStorage.of(EnergyHandler) adapter and the same reference EnergyStorage. ComponentEnergyStorage and

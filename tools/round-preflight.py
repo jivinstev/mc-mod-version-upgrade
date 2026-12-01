@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What a keep-current round needs before it starts, checked first, each missing thing said exactly.
 
-    python3 tools/round-preflight.py --fork owner/repo=DIR [--fork ...] [--versions 1.21.1,26.3] [--no-client]
+    python3 tools/round-preflight.py --fork owner/repo=DIR [--fork ...] [--versions 1.21.1,26.3] [--no-client] [--no-hosts]
     python3 tools/round-preflight.py --self-check
 
 The weekly round (keep-current, "The weekly round") runs this as its first step, before it freezes the plan. It
@@ -31,6 +31,15 @@ XDG_RUNTIME_DIR) for a round that runs no Gate C. A single-version fork is check
               head first), which port-sync.py merges from: missing, with the fetch-only add, when none does; no line
               when no clone given carries that config. Missing even when the plan takes no authors' code: the
               preflight runs before the plan is frozen, so it cannot know.
+  hosts       (#358, every kind of fork) every host the forks' gates download from, read statically at HEAD and each
+              neoforge-* branch: the Maven repositories of settings/build.gradle(.kts) and gradle/*.gradle (with the
+              shorthands mavenCentral(), gradlePluginPortal(), google()), the registry hosts of a CurseForge/Modrinth
+              pin (curse.maven, maven.modrinth), any quoted http(s) URL in those files (a download task's) and in a
+              pin file the fork declares (*pin*.json/txt/tsv), plus `gate_hosts` in .github/weekly-plan.json (top
+              level, or in the fork's entry) for what cannot be read. Each host gets ONE bounded HEAD through the
+              environment's proxy: one the egress proxy refuses (a CONNECT answered 403/407, a 407) is
+              `MISSING host <h>: refused by the egress proxy (needed by <fork> <ref>:<file>)`, one that answers with an
+              error of its own is ok, one that does not answer is MISSING as unreachable. --no-hosts skips them.
 
 A shallow or single-branch clone (a cloud session's: the fork's GitHub default branch, which may be the authors' own
 branch, not the port's head) holds none of origin's neoforge-<v> branches, so it would read as an unported tree: no
@@ -310,6 +319,128 @@ def remote_checks(repo, upstreams=None):
     return out
 
 
+# ---------------------------------------------------------------- the hosts the forks' gates download from (#358)
+
+BUILD_FILES = re.compile(r"(?:^|/)(?:settings|build)\.gradle(?:\.kts)?$|(?:^|/)gradle/[^/]+\.gradle(?:\.kts)?$|"
+                         r"(?:^|/)[^/]*pins?[^/]*\.(?:json|txt|tsv|properties)$")
+URL = re.compile(r"""["'](https?)://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?(/[^"'\s$]*)?["']""")
+# the shorthand repositories Gradle names without a URL, and the registry hosts a pinned dependency resolves through
+SHORTHAND = {"mavenCentral()": "https://repo.maven.apache.org/maven2/", "gradlePluginPortal()": "https://plugins.gradle.org/m2/",
+             "google()": "https://dl.google.com/dl/android/maven2/"}
+REGISTRY = {"curse.maven": "https://cursemaven.com/", "maven.modrinth": "https://api.modrinth.com/maven/"}
+NOT_A_DOWNLOAD = re.compile(r"^(?:www\.w3\.org|schemas\..*|json-schema\.org|xmlns\..*|example\.(?:com|org|net))$", re.I)
+
+
+def gate_hosts(repo, refs=None):
+    """{host: (url, [where])}: every host the fork's gates fetch from, read statically from its build files (Gradle's
+    repositories {} and settings, the init scripts under gradle/, any quoted http(s) URL in a download task) and the pin
+    files it declares (a file named *pin*), at HEAD and each of its neoforge-* branches; the shorthand repositories
+    (mavenCentral() ...) and the registry hosts a CurseForge/Modrinth pin resolves through are named too. `where` is
+    `<ref>:<file>`. A URL with a Gradle or shell expansion in its host is left out (nothing static to probe)."""
+    out = {}
+    if refs is None:
+        rc, r = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/neoforge-*", "refs/remotes/origin/neoforge-*")
+        refs = ["HEAD"] + sorted(set(r.split()) if rc == 0 else [])
+    for ref in refs:
+        rc, ls = git(repo, "ls-tree", "-r", "--name-only", ref)
+        if rc:
+            continue
+        for f in sorted(x for x in ls.splitlines() if BUILD_FILES.search(x) and not x.startswith(".port/")
+                        or (x.startswith(".port/") and re.search(r"pins?[^/]*\.(?:json|txt|tsv)$", x))):
+            rc, text = git(repo, "show", f"{ref}:{f}")
+            if rc:
+                continue
+            found = [(m.group(1), m.group(2).lower(), m.group(3) or "/") for m in URL.finditer(text)]
+            found += [tuple(re.match(r"(https)://([^/]+)(/.*)", u).groups()) for k, u in SHORTHAND.items() if k in text]
+            found += [tuple(re.match(r"(https)://([^/]+)(/.*)", u).groups()) for k, u in REGISTRY.items() if k in text]
+            for scheme, h, path in found:
+                if NOT_A_DOWNLOAD.match(h) or h in ("localhost",):
+                    continue
+                url, where = out.setdefault(h, (f"{scheme}://{h}{path if scheme == 'http' else '/'}", []))
+                if f"{ref}:{f}" not in where:
+                    where.append(f"{ref}:{f}")
+    return out
+
+
+def config_gate_hosts(dirs, slug):
+    """The hosts the set's .github/weekly-plan.json declares for the gates (`gate_hosts`: what cannot be read
+    statically), top-level or in this fork's entry. -> [host]."""
+    out = []
+    for d in dirs:
+        for ref in ("HEAD", "origin/HEAD"):
+            rc, cfg = git(d, "show", f"{ref}:.github/weekly-plan.json")
+            if rc:
+                continue
+            try:
+                c = json.loads(cfg)
+            except ValueError:
+                break
+            hs = list(c.get("gate_hosts") or [])
+            hs += [h for f in c.get("forks") or [] if isinstance(f, dict) and str(f.get("repo", "")).lower() == slug.lower()
+                   for h in f.get("gate_hosts") or []]
+            out += [re.sub(r"^https?://", "", str(h)).split("/", 1)[0].lower() for h in hs if str(h).strip()]
+            break
+    return sorted(set(out))
+
+
+PROBE_TIMEOUT = 15
+
+
+def probe(url, timeout=PROBE_TIMEOUT):
+    """One bounded HEAD of `url` through the environment's proxy (urllib reads HTTPS_PROXY / HTTP_PROXY). -> (state,
+    detail): "ok" (the host answered, whatever its status: an error of its own is still an answer), "refused" (the egress
+    proxy refused it: a CONNECT answered 403/407, or a 407, or a proxy-marked refusal of a plain request), "unreachable"
+    (no answer: DNS, timeout, reset)."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "mmvu-preflight"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return "ok", f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        if e.code == 407 or (e.code == 403 and (e.headers.get("Proxy-Status") or e.headers.get("X-Proxy-Error"))):
+            return "refused", f"HTTP {e.code} from the proxy"
+        return "ok", f"answers HTTP {e.code} (an error of its own)"
+    except urllib.error.URLError as e:
+        why = str(e.reason)
+        if re.search(r"Tunnel connection failed:\s*40[37]", why):
+            return "refused", why
+        return "unreachable", why
+    except OSError as e:            # a reset, a timeout below urllib
+        return "unreachable", str(e)
+
+
+def host_checks(forks, probe_=None):
+    """[(ok, what, detail)] for every host the forks' gates download from (gate_hosts, config_gate_hosts), each probed
+    once however many forks need it. A host the egress proxy refuses is MISSING, named with the fork and the file that
+    needs it; a host that answers -- even with an error of its own -- is ok; one that does not answer is MISSING as
+    unreachable."""
+    probe_ = probe_ or probe
+    need = {}
+    dirs = [pathlib.Path(d) for _s, d in forks if (pathlib.Path(d) / ".git").exists()]
+    for slug, d in forks:
+        p = pathlib.Path(d)
+        if not (p / ".git").exists():
+            continue
+        for h, (url, where) in gate_hosts(p).items():
+            need.setdefault(h, [url, []])[1].append(f"{slug} {', '.join(where[:2])}" + (" ..." if len(where) > 2 else ""))
+        for h in config_gate_hosts(dirs, slug):
+            need.setdefault(h, [f"https://{h}/", []])[1].append(f"{slug} gate_hosts in .github/weekly-plan.json")
+    out = []
+    for h in sorted(need):
+        url, by = need[h]
+        state, why = probe_(url)
+        by_ = "; ".join(sorted(set(by)))[:400]
+        if state == "ok":
+            out.append((True, f"host {h}", f"reachable ({why}); needed by {by_}"))
+        elif state == "refused":
+            out.append((False, f"host {h}", f"refused by the egress proxy ({why}) (needed by {by_}): allow {h} in the "
+                                             "environment's network settings before the round"))
+        else:
+            out.append((False, f"host {h}", f"unreachable ({why}) (needed by {by_})"))
+    return out
+
+
 def has_lib(name, env=None, dirs=None):
     """Is the shared library `name` loadable: ldconfig's cache, else a file in the usual library directories."""
     env = os.environ if env is None else env
@@ -327,7 +458,7 @@ def has_lib(name, env=None, dirs=None):
 
 
 def checks(forks, versions=None, client=True, env=None, find_java=None, lib=None, linux=None, gh=None, heads=None,
-           whole=None):
+           whole=None, probe_=None, hosts=True):
     """[(ok, what, detail)] for the round's needs. forks: [(owner/repo, dir)]. The keyword arguments stand in for the
     machine in the self-check (whole: make_whole)."""
     env = os.environ if env is None else env
@@ -384,6 +515,9 @@ def checks(forks, versions=None, client=True, env=None, find_java=None, lib=None
         good = bool(x) and os.path.isdir(x) and os.access(x, os.W_OK)
         out.append((good, "XDG_RUNTIME_DIR", x if good else ("unset" if not x else f"{x} is not a writable directory")
                     + ": export XDG_RUNTIME_DIR=$(mktemp -d) && chmod 700 \"$XDG_RUNTIME_DIR\" before the client gates"))
+    if hosts:
+        out += host_checks([(s_, d_) for s_, d_ in forks if (origin_slug(pathlib.Path(d_)) or "").lower() == s_.lower()
+                            if (pathlib.Path(d_) / ".git").exists()], probe_)
     return out
 
 
@@ -654,10 +788,105 @@ def self_check():
                f"the single-version verdict unchanged: {a_}")
         expect(has_lib("libX.so.1", {}, [str(d)]) is False and (d / "libX.so.1").write_bytes(b"") == 0
                and has_lib("libX.so.1", {}, [str(d)]), "has_lib looks in the directories given")
+        hosts_check(d, expect, nf, jdks, none)
     for m in bad:
         print("FAIL:", m)
     print("self-check:", "OK" if not bad else "FAILED")
     return 0 if not bad else 1
+
+
+def hosts_check(d, expect, nf, jdks, none):
+    """#358: a fixture fork whose build names a Maven repository and a download task of a stand-in host, probed through
+    a stub egress proxy (a real local proxy: CONNECT answered 403 for the refused host, a plain request answered 200);
+    with the host allowed it passes; a single-version fixture with no build file of its own has no host line."""
+    import http.server
+    import threading
+    hf = d / "hostfork"
+    run = lambda *a: subprocess.run(["git", "-C", str(hf), *a], capture_output=True, text=True, encoding="utf-8", check=True)
+    hf.mkdir()
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "t@example.com"); run("config", "user.name", "t")
+    (hf / "settings.gradle").write_text("pluginManagement { repositories { gradlePluginPortal() } }\n", encoding="utf-8")
+    (hf / "build.gradle").write_text(
+        'repositories { maven { url "http://maven.example.net/releases" } }\n'
+        'tasks.register("fetchPacks", Download) { src "https://datapacks.example.org/packs/pack.zip"; dest file("run") }\n'
+        '// a schema reference is no download: "https://json-schema.org/draft-07/schema"\n', encoding="utf-8")
+    (hf / "gradle.properties").write_text("minecraft_version=1.21.1\n", encoding="utf-8")
+    run("add", "-A"); run("commit", "-qm", "x")
+    run("remote", "add", "origin", "https://github.com/owner/examplemod.git")
+    hs = gate_hosts(hf)
+    expect(sorted(hs) == ["datapacks.example.org", "maven.example.net", "plugins.gradle.org"]
+           and hs["datapacks.example.org"][1] == ["HEAD:build.gradle"] and hs["maven.example.net"][0].startswith("http://"),
+           f"#358: the hosts read from the build: a Maven repository, a shorthand, a download task; no schema URL: {hs}")
+    seen = []
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_CONNECT(self):               # an https host: the egress proxy refuses every tunnel here
+            seen.append(("CONNECT", self.path))
+            self.send_response(403, "Forbidden by policy")
+            self.end_headers()
+
+        def do_HEAD(self):                  # a plain http host through the proxy: allowed
+            seen.append(("HEAD", self.path))
+            self.send_response(200)
+            self.end_headers()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    keep = {k: os.environ.get(k) for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy")}
+    try:
+        for k in keep:
+            os.environ.pop(k, None)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        os.environ.update(HTTPS_PROXY=url, HTTP_PROXY=url, https_proxy=url, http_proxy=url)
+        res = checks(whole=nf, forks=[("owner/examplemod", hf)], env={"GH_TOKEN": "y"}, find_java=jdks.get, linux=False,
+                     heads=none)
+    finally:
+        srv.shutdown()
+        for k, v in keep.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    by = {w: (ok, det) for ok, w, det in res}
+    dp = by.get("host datapacks.example.org", (None, ""))
+    expect(dp[0] is False and "refused by the egress proxy" in dp[1] and "owner/examplemod HEAD:build.gradle" in dp[1]
+           and by.get("host maven.example.net", (None,))[0] is True
+           and ("CONNECT", "datapacks.example.org:443") in seen and any(m == "HEAD" for m, _p in seen),
+           f"#358: through a stub proxy, the refused host is MISSING naming the fork and the file; the allowed one is ok: "
+           f"{by} {seen}")
+    ok_ = checks(whole=nf, forks=[("owner/examplemod", hf)], env={"GH_TOKEN": "y"}, find_java=jdks.get, linux=False,
+                 heads=none, probe_=lambda u: ("ok", "HTTP 200"))
+    expect([w for o, w, _d in ok_ if o is False] == [] and sum(w.startswith("host ") for _o, w, _d in ok_) == 3,
+           f"#358: with every host allowed, preflight passes: {ok_}")
+    err = checks(whole=nf, forks=[("owner/examplemod", hf)], env={"GH_TOKEN": "y"}, find_java=jdks.get, linux=False,
+                 heads=none, probe_=lambda u: ("ok", "answers HTTP 404 (an error of its own)"))
+    expect(not [w for o, w, _d in err if o is False], "#358: a host answering with an error of its own is reachable")
+    # an explicit gate_hosts list in the set's config, for what cannot be read statically
+    (hf / ".github").mkdir()
+    (hf / ".github/weekly-plan.json").write_text(json.dumps({"gate_hosts": ["https://cdn.example.io/x"], "forks": [
+        {"repo": "owner/examplemod", "gate_hosts": ["mirror.example.com"]}]}), encoding="utf-8")
+    run("add", "-A"); run("commit", "-qm", "gate_hosts")
+    probed = []
+    checks(whole=nf, forks=[("owner/examplemod", hf)], env={"GH_TOKEN": "y"}, find_java=jdks.get, linux=False, heads=none,
+           probe_=lambda u: (probed.append(u), ("ok", "x"))[1])
+    expect("https://cdn.example.io/" in probed and "https://mirror.example.com/" in probed,
+           f"#358: gate_hosts in .github/weekly-plan.json is probed too: {probed}")
+    # a single-version fixture with no extra hosts behaves as today: no host line, nothing probed
+    sv = d / "plainfork"
+    sv.mkdir()
+    subprocess.run(["git", "-C", str(sv), "init", "-q", "-b", "main"], check=True, capture_output=True)
+    (sv / "gradle.properties").write_text("minecraft_version=1.21.1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sv), "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(sv), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sv), "remote", "add", "origin", "https://github.com/owner/plainmod.git"], check=True)
+    probed.clear()
+    plain = checks(whole=nf, forks=[("owner/plainmod", sv)], env={"GH_TOKEN": "y"}, find_java=jdks.get, linux=False,
+                   heads=none, probe_=lambda u: (probed.append(u), ("refused", "x"))[1])
+    expect(not probed and not any(w.startswith("host ") for _o, w, _d in plain),
+           f"#358 (single-version): no extra host, no probe, as before: {plain}")
 
 
 def _refuse_layer(repo, tool):
@@ -674,6 +903,7 @@ def main(argv=None):
     ap.add_argument("--fork", action="append", default=[], metavar="OWNER/REPO=DIR", help="a fork of the set and its clone")
     ap.add_argument("--versions", help="comma-separated Minecraft versions (default: what each clone builds)")
     ap.add_argument("--no-client", action="store_true", help="no Gate C client this round: skip libEGL and XDG_RUNTIME_DIR")
+    ap.add_argument("--no-hosts", action="store_true", help="probe no download host (a machine with no egress proxy to ask)")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args(argv)
     if a.self_check:
@@ -690,7 +920,7 @@ def main(argv=None):
             return 2
     if not forks and not a.versions:
         ap.error("--fork OWNER/REPO=DIR (one per fork of the set) or --versions")
-    res = checks(forks, a.versions.split(",") if a.versions else None, client=not a.no_client)
+    res = checks(forks, a.versions.split(",") if a.versions else None, client=not a.no_client, hosts=not a.no_hosts)
     for ok, what, det in res:
         print(f"preflight: {'ok     ' if ok else 'WARNING' if ok is None else 'MISSING'} {what}: {det}")
     missing = [w for ok, w, _d in res if ok is False]
