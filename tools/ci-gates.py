@@ -200,6 +200,34 @@ def log_tails(paths, n=40, cap=12000):
     return text[-cap:] if len(text) > cap else text
 
 
+# #359: a failed gate's diagnosis printed into the job's console log in a collapsed group, so it can be read through the
+# Actions API (the job's log) by a machine that cannot download an artifact (its storage host refused by a proxy)
+FAILED_TEST = re.compile(r"(?:^|[\s\]:])([\w.:/-]+) failed!")
+PROGRESS = re.compile(r"Preparing spawn area|Preparing start region|Loading terrain|\b\d{1,3}%\s*$|\[[#=>.\- ]{8,}\]|"
+                      r"^\s*<[=-]{3,}|^\s*>\s*(?:Task|IDLE)|EXECUTING \[")
+DIAG_LINES = 40
+
+
+def gametest_diagnosis(text, n=DIAG_LINES):
+    """[(test id, [the server log lines before its `<id> failed!` line, progress bars left out, the line itself
+    last])] for each failed GameTest in a Gate B log; [] when none failed by name."""
+    lines = text.splitlines()
+    out = []
+    for i, ln in enumerate(lines):
+        m = FAILED_TEST.search(ln)
+        if not m:
+            continue
+        before = [x for x in lines[max(0, i - 4 * n):i] if x.strip() and not PROGRESS.search(x)][-n:]
+        out.append((m.group(1), before + [ln]))
+    return out
+
+
+def console_group(title, lines):
+    """A collapsed group of the job's console log (`::group::` ... `::endgroup::`): -> its text."""
+    body = [x.replace("::endgroup::", ":: endgroup ::") for x in lines]
+    return "\n".join([f"::group::{title}", *body, "::endgroup::"])
+
+
 GATE_OUTPUTS = ("GATES.md", "GATES-RED.md", "COST.md", "RESIDUE.md", "STUBS.json", "REVIEW.md", "TEST-ITEMS.md",   # what a gate run (and
                 "INVENTORY-CHECK.json",      # fork-port.py's done record, layer-inventory.py's account) writes into a target
                 "DEPS.md",                   # (and layer-deps.py resolve's table, rewritten by fork-port.py's every setup)
@@ -790,8 +818,9 @@ def fork_gatec_step(fork, a, ok, pu, repo, work, rows, record, timeout_s=None):
           f"(timeout {limit / 60:g} min)", flush=True)
     rc, secs = run_fork_gatec(argv, root, genv, log, limit)
     text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
-    if rc != 0:
-        print(text[-6000:], flush=True)
+    if rc != 0:                                    # #359: in a collapsed group of the job's log, not only an artifact
+        print(console_group(f"Gate C diagnosis: the fork's own script ({fork['script']}) exited "
+                            f"{'on its timeout' if rc is None else rc}: its output", text[-6000:].splitlines()), flush=True)
     row = fork_gatec_row(fork, set_, which, rc, secs, text, a.gatec, limit)
     if row[1] and rc != 0:                         # a flaky release pass: say so where the run's annotations show
         print(f"::warning::{row[0]}: {row[2][:300]}", flush=True)
@@ -974,7 +1003,15 @@ def fork_gatec_check():
                  and gatec_set("release", {}) == "release", "")
             # a failing script: FAIL, the last lines quoted, a red run
             put("1.21.4", {"schema": 1, "script": "tools/gate/rig.sh", "args": ["fail"]})
-            rows, rec = step(args())
+            import contextlib as _cl, io as _io
+            buf_ = _io.StringIO()
+            with _cl.redirect_stdout(buf_):
+                rows, rec = step(args())
+            con = buf_.getvalue()
+            want("fail (#359): the script's output in a collapsed group of the job's console log",
+                 "::group::Gate C diagnosis: the fork's own script (tools/gate/rig.sh) exited 1: its output\n" in con
+                 and "rig film two: failed twice" in con.split("::group::Gate C diagnosis", 1)[-1].split("::endgroup::")[0]
+                 and con.rstrip().endswith("::endgroup::"), con[-600:])
             want("fail: a FAIL row with the last lines", rec == [False] and "| FAIL | `tools/gate/rig.sh fail` (args) exited 1"
                  in rows[0] and "last output: rig film one: ok / rig film two: failed twice, FLAKY counts as a failure"
                  in rows[0], rows)
@@ -1640,6 +1677,11 @@ def main():
             detail = ("; ".join(items[:3]) + (f"; +{len(items) - 3} more" if len(items) > 3 else "") if items
                       else lines[0] if lines else "no output")[:300]
             print(r.stdout[-6000:], flush=True)
+            if a.port_ci and not extra:     # #359: each failed GameTest's server log lines, readable in the job's log
+                gl = pathlib.Path(env["PORT_LOG_DIR"]) / "gate-loop.log"
+                served = gl.read_text(encoding="utf-8", errors="replace") if gl.exists() else r.stdout
+                for tid, lns in gametest_diagnosis(served)[:5]:
+                    print(console_group(f"Gate B diagnosis: {tid} failed (the server log before it)", lns), flush=True)
         else:
             gl = pathlib.Path(env["PORT_LOG_DIR"]) / f"gate-loop{'-' + extra[1] if extra else ''}.log"
             text = gl.read_text(encoding="utf-8", errors="replace") if gl.exists() else ""
