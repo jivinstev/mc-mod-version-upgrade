@@ -646,6 +646,12 @@ uses, with the number read from the game or the build (CATALOG §W18).
 L60. **1.21.9: a new vanilla command, `fetchprofile` (CATALOG M110)** · it reaches Mojang's profile service. A mod's
 command-policy or allow-list table needs a row for it, decided on purpose rather than by the table's default.
 
+L61. **1.21.11: a `minecraft:kinetic_weapon` item (the spears) charges through the base `Item.use` (CATALOG M111)** · the
+base `use` starts using such an item (`startUsingItem`, returns `CONSUME`; duration 72000, animation `SPEAR`) and its hits
+land from `ItemStack.onUseTick` while in use. A mod that takes the right-click on it (a `RightClickItem` handler, a table of
+item actions with no spear row) stops the charge, compile-clean. · **Fix:** treat `stack.has(DataComponents.KINETIC_WEAPON)`
+as a charged-use item and run the mod's action at the end of the use (`LivingEntityUseItemEvent.Stop` / `.Finish`).
+
 ### Runtime deltas (Gate B over a clean compile, 1.21.1 → 1.21.4)
 **Measured:** the first 1.21.4 Gate B run was **27 red** with main + test compiling clean on both targets.
 Every one was one of the six below. After them: `ci,default` 613 passed, batch composition identical to the

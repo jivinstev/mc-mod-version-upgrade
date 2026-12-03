@@ -9,7 +9,7 @@
     python3 tools/round.py record ID [--status ok|blocked|failed] --summary FILE [--state ...]
     python3 tools/round.py status [--state ...] [--json | --markdown]
     python3 tools/round.py resume [--state ...]                  # after a restart: reap dead steps, re-list jobs
-    python3 tools/round.py retry  ID [--why TEXT] [--allow] [--state ...]   # a blocked item again, after the owner answered
+    python3 tools/round.py retry  ID [--why TEXT] [--allow] [--tag TAG] [--state ...]   # a blocked item again, after the owner answered
     python3 tools/round.py waive  ID --signature TEXT [--why TEXT] [--state ...]   # a gate's tooling gap, one route and signature
     python3 tools/round.py adopt  --plan OWNER/REPO#N --fork OWNER/REPO=DIR ... [--round-dir D]   # another session's round
     python3 tools/round.py close-anyway --from-record --plan OWNER/REPO#N --fork OWNER/REPO ... [--dry-run]
@@ -77,8 +77,8 @@ forks already on the current shared library, builds nothing but the close):
       -> ci -> depgate:<dependent> (a LIBRARY version: the dependent's Gate C against this candidate jar, before the
       merge; on a ci_record fork the dependent's CI dispatched with dep_override naming the PR run's jar by its annotated
       sha256) -> merge (its
-      PR's CI asked again) -> release (dispatched right after the merge, from_run reusing the PR run when the merge is its
-      tree; the push run and the release run awaited together, the push run only when .github/ changed on reuse) -> librecord:<library> (a dependent: fork-branches.py library-record once its Gate C passed
+      PR's CI asked again) -> release (an existing green release of the version adopted, else dispatched right after the merge
+      and found at the branch's tip, from_run reusing the PR run when that tip is its tree; the push run and the release run awaited together, the push run only when .github/ changed on reuse) -> librecord:<library> (a dependent: fork-branches.py library-record once its Gate C passed
       on the released jar)
   LOWEST FIRST (init, before any fix): each selected fix is checked against the version branches below the version
   the plan fixes it at (known-issues.py lowest, git only, on the head's ledger). Nothing moves on that alone: a
@@ -4096,17 +4096,28 @@ def t_pr(st, it, log):
     return f"#{n} ({work} -> {base})" + (f"; {lnote}" if lnote else ""), {"pr": n, "sha": sha, "work": work, **lres}
 
 
-def wait_runs(slug, sha, log, event=None, branch=None, since=None, appear=900, limit=6 * 3600, want=1, first=False,
+APPEAR = 2700
+
+
+def wait_runs(slug, sha, log, event=None, branch=None, since=None, appear=APPEAR, limit=6 * 3600, want=1, first=False,
               path=None):
     """ONE blocking wait for the Actions runs of a commit: until at least `want` (matching event/branch/created after
     `since`) have appeared and all are completed. first: only the earliest such run -- the one the round dispatched
     itself, `since` being stamped just before its POST; a later dispatch on the same commit (the owner promoting or
-    publishing it, weekly round 2026-10-28) is someone else's and never decides the step. -> (ok, text)."""
+    publishing it, weekly round 2026-10-28) is someone else's and never decides the step. -> (ok, text).
+    #369, Actions lag (weekly round 2026-12-02): GitHub's head_sha filter returned no run for 30+ minutes while the
+    run existed, and a push run started after the 15 minutes this waited then. A commit whose run is not listed by
+    head_sha is also looked up by branch and event and matched on head_sha here, and a run gets APPEAR (45 min) to
+    appear."""
     say = say_to(log)
     t0 = time.monotonic()
     while True:
         q_ = f"head_sha={sha}" if sha else f"branch={branch}&event={event}"   # no sha: the run the round dispatched
         runs = gh(f"repos/{slug}/actions/runs?{q_}&per_page=50").get("workflow_runs", [])
+        if sha and branch and not runs:         # the head_sha index lags: the branch's runs, matched on the sha here
+            q2 = f"branch={branch}" + (f"&event={event}" if event else "")
+            runs = [r for r in gh(f"repos/{slug}/actions/runs?{q2}&per_page=50").get("workflow_runs", [])
+                    if r.get("head_sha") == sha]
         runs = [r for r in runs if (not event or r.get("event") == event) and (not branch or r.get("head_branch") == branch)
                 and (not since or (r.get("created_at") or "") >= since)
                 and (not path or (r.get("path") or "").endswith(path))]
@@ -4129,7 +4140,7 @@ def t_ci(st, it, log):
     pr = seg_item(st, it, "pr")["result"]
     if pr.get("skipped"):
         return "no PR", {"skipped": True}
-    ok, text = wait_runs(it["fork"], pr["sha"], log, event="pull_request")
+    ok, text = wait_runs(it["fork"], pr["sha"], log, event="pull_request", branch=pr.get("work"))
     if not ok:
         raise StepError(f"PR #{pr['pr']} CI: {text}")
     rid, _r = pr_ci_run(it["fork"], pr["sha"])
@@ -4179,13 +4190,16 @@ def t_merge(st, it, log):
     return f"#{pr['pr']} merged ({sha[:12]})", res
 
 
-def reuse_run(st, it, merge_sha=None):
+def reuse_run(st, it, merge_sha=None, built=None):
     """The PR's Port CI run whose jars and gate summaries the release can publish as they are (port-ci.yml from_run):
-    a ci_record workflow, and the merge commit's tree the very tree that run tested (the PR head's; the round's PRs
+    a ci_record workflow, and the tree the release builds the very tree that run tested (the PR head's; the round's PRs
     are cut from their base, so the merge adds no change). merge_sha: the merge commit, before the merge step has
-    recorded it. -> its run id, or None (the release builds again)."""
+    recorded it. built: the commit the dispatch builds -- the branch's tip (#370: a retry after a fix PR merged on the
+    branch compared the merge commit's tree, reused the PR run, and Port CI refused it: "not the tree of <tip>"); its
+    tree must be the PR run's exactly, as Port CI's own check demands. -> its run id, or None (the release builds
+    again)."""
     slug = it["fork"]
-    mg = {"merge_sha": merge_sha} if merge_sha else seg_item(st, it, "merge")["result"]
+    mg = {"merge_sha": built or merge_sha} if (built or merge_sha) else seg_item(st, it, "merge")["result"]
     pr, ci = seg_item(st, it, "pr")["result"], (seg_item(st, it, "ci") or {}).get("result") or {}
     rid = ci.get("run_id")
     d = st.fork(slug)["dir"]
@@ -4272,12 +4286,28 @@ def t_release(st, it, log):
     else:
         tag = ", ".join(tags[n] for n, _p in wfs)
         res = {"tag": tags[wfs[0][0]], "tags": dict(tags)}
+    how = release_how(it["result"])
+    res.update({k: it["result"][k] for k in it["result"] if k.split(":")[0] in ("adopted", "released_sha", "after_merge")})
     P = st.data["plan"]
     pr = seg_item(st, it, "pr")["result"]
     with contextlib.suppress(Exception):
         gh(f"repos/{P['repo']}/issues/{P['issue']}/comments", "POST",
-           {"body": f"Round progress: {slug} {v} -- gates and review done, PR #{pr['pr']} merged, pre-release `{tag}`."})
-    return f"pre-release {tag}", res
+           {"body": f"Round progress: {slug} {v} -- gates and review done, PR #{pr['pr']} merged, pre-release `{tag}`"
+                    + (f" ({how})" if how else "") + "."})
+    return f"pre-release {tag}" + (f" ({how})" if how else ""), res
+
+
+def release_how(r):
+    """What a release result says beyond its tag: adopted rather than dispatched (#367), and the commits after the
+    merge it includes (#370) -- so a release over a hand fix is never silent."""
+    out = []
+    for k, a in sorted(r.items()):
+        if k.split(":")[0] == "adopted" and a:
+            out.append(f"adopted {a['tag']}: released at {a['commit'][:12]} by run {a['run']}, verified to contain the merge")
+    for k, a in sorted(r.items()):
+        if k.split(":")[0] == "after_merge" and a:
+            out.append(f"includes {len(a)} commit(s) after the merge: " + "; ".join(a[:5]) + ("; ..." if len(a) > 5 else ""))
+    return "; ".join(out)
 
 
 def release_one(st, it, log, slug, v, base, mg, name, path):
@@ -4287,21 +4317,42 @@ def release_one(st, it, log, slug, v, base, mg, name, path):
     start `<name>-`."""
     key = (lambda k: k) if not name else (lambda k: f"{k}:{name}")
     wf_file = path.rsplit("/", 1)[-1]
+    d0 = st.fork(slug)["dir"]
     since = it["result"].get(key("dispatched_at"))
+
+    def adopted(why_not):
+        """#367: a release of this version that already exists (dispatched by hand after a fix, or by an earlier
+        dispatch the wait lost) is recorded instead of dispatching again."""
+        got = adopt_release(st, it, slug, v, base, mg, name, path, it.get("adopt_tag"), why_not)
+        if got:
+            tag_, c_, rid_ = got
+            res_ = {key("adopted"): {"tag": tag_, "commit": c_, "run": rid_}, key("released_sha"): c_}
+            with State.tx(st.path) as s2:
+                s2.item(it["id"])["result"].update(res_)
+            it["result"].update(res_)
+            say_to(log)(f"round: release: adopted {tag_} (commit {c_[:12]}, release run {rid_})")
+        return got and got[0]
+
     if not since:
+        t_ = adopted([])
+        if t_:
+            return t_
+        if it.get("adopt_tag"):
+            raise StepError(f"--tag {it['adopt_tag']} is not a release this round can adopt for {v}")
         marker = it["result"].get(key("dispatching_at"))
-        found = marker and [r for r in gh(f"repos/{slug}/actions/runs?head_sha={mg['merge_sha']}&per_page=50")
-                            .get("workflow_runs", []) if r.get("event") == "workflow_dispatch"
-                            and r.get("head_branch") == base and (r.get("created_at") or "") >= marker
-                            and (not name or (r.get("path") or "").endswith(path))]
+        found = marker and dispatch_runs(slug, base, marker, path if name else None)
         if marker and found:
             since = marker                  # a dispatch an interrupted run sent: wait for it, never dispatch twice
         else:
             since = now()
+            tip, after = release_tip(d0, base, mg["merge_sha"])
             with State.tx(st.path) as s2:   # written before the POST: a restart looks the run up first
-                s2.item(it["id"])["result"][key("dispatching_at")] = since
+                s2.item(it["id"])["result"].update({key("dispatching_at"): since, key("released_sha"): tip,
+                                                    key("after_merge"): after})
+            it["result"].update({key("released_sha"): tip, key("after_merge"): after})
             inputs = {"release": "true"}
-            reuse = reuse_run(st, it) if not name else None     # a mod's own run: built again (no from_run yet)
+            # a mod's own run: built again (no from_run yet); the run reused only when it tested the tip's tree
+            reuse = reuse_run(st, it, built=tip) if not name else None
             if reuse:
                 inputs["from_run"] = str(reuse)
             gh(f"repos/{slug}/actions/workflows/{wf_file}/dispatches", "POST", {"ref": base, "inputs": inputs})
@@ -4310,8 +4361,15 @@ def release_one(st, it, log, slug, v, base, mg, name, path):
             it["result"][key("from_run")] = reuse
         with State.tx(st.path) as s2:
             s2.item(it["id"])["result"][key("dispatched_at")] = since
-    ok, text = wait_runs(slug, mg["merge_sha"], log, event="workflow_dispatch", branch=base, since=since, first=True,
+    # #369: Port CI is dispatched on the branch and runs at its TIP, which the round's own saved state
+    # (.port/ROUND-STATE.json commits on the head branch) can have moved past the merge: the run is the branch's
+    # first workflow_dispatch run since the dispatch, never looked up by the merge's sha
+    ok, text = wait_runs(slug, None, log, event="workflow_dispatch", branch=base, since=since, first=True,
                          **({"path": path} if name else {}))
+    if not ok:
+        t_ = adopted([])                    # a green release of the version made meanwhile (by hand) is the release
+        if t_:
+            return t_
     if not ok and not text.startswith(("no Actions run appeared", "still running")):
         # it finished red: a retry or fixer dispatches a new run (one still running is never dispatched twice)
         with State.tx(st.path) as s2:
@@ -4335,6 +4393,68 @@ def release_one(st, it, log, slug, v, base, mg, name, path):
     # published last, and of those the highest -rN, is the one this run made -- the tag every re-pin uses
     rn = lambda t: int((re.search(r"-r(\d+)$", t) or [0, 1])[1])
     return max(rel, key=lambda r: ((r.get("published_at") or r.get("created_at") or ""), rn(r["tag_name"])))["tag_name"]
+
+def dispatch_runs(slug, base, since, path=None):
+    """The workflow_dispatch runs on `base` created at or after `since` (of the workflow `path`, when named): by branch
+    and event, never by a commit -- a dispatch runs at the branch's tip, whatever the merge was (#369)."""
+    return [r for r in gh(f"repos/{slug}/actions/runs?branch={base}&event=workflow_dispatch&per_page=50")
+            .get("workflow_runs", []) if r.get("event") == "workflow_dispatch" and r.get("head_branch") == base
+            and (r.get("created_at") or "") >= since and (not path or (r.get("path") or "").endswith(path))]
+
+
+def release_tip(d, base, merge_sha):
+    """The commit a release dispatched now builds: origin's `base` tip, which must contain the round's merge. -> (tip,
+    the commits after the merge that change more than the round's saved state, as `<short sha> <subject>` lines). A
+    fix merged on the branch by hand after the merge (#370) is released with it and named, never silently."""
+    git(d, "fetch", "-q", "origin", base, check=True)
+    tip = git(d, "rev-parse", f"origin/{base}").stdout.strip()
+    if git(d, "merge-base", "--is-ancestor", merge_sha, tip).returncode:
+        raise StepError(f"origin's {base} ({tip[:12]}) no longer contains the round's merge {merge_sha[:12]}: not released")
+    after = git(d, "log", "--no-merges", "--format=%h %s", f"{merge_sha}..{tip}", "--", ".",
+                f":(exclude){ROUND_STATE_PATH}").stdout.splitlines()
+    return tip, after
+
+
+def adopt_release(st, it, slug, v, base, mg, name, path, tag=None, why_not=None):
+    """#367: an existing release of version `v` the round can record as its own: its tag is the version's (and the
+    mod's, `name-`), its commit is on origin's `base` and contains the round's merge, and a green workflow_dispatch run
+    of the workflow `path` at that commit, created before the release was published, cut it (Port CI makes a release
+    only after its release gates passed). tag: only that tag. -> (tag, commit, run id) of the newest such, or None;
+    why_not collects why each candidate was not taken."""
+    why_not = [] if why_not is None else why_not
+    d = st.fork(slug)["dir"]
+    rx = re.compile(TAG_RE.format(v=re.escape(v)))
+    rels = [r for r in gh(f"repos/{slug}/releases?per_page=30") if rx.search(r.get("tag_name", ""))
+            and (not name or re.match(re.escape(name) + r"-[0-9]", r.get("tag_name", "")))
+            and (not tag or r.get("tag_name") == tag) and not r.get("draft")]
+    rels.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+    if not rels:
+        return None
+    git(d, "fetch", "-q", "origin", base)
+    for r in rels:
+        t = r["tag_name"]
+        if git(d, "fetch", "-q", "origin", f"refs/tags/{t}:refs/tags/{t}").returncode:
+            why_not.append(f"{t}: its tag could not be fetched")
+            continue
+        c = git(d, "rev-parse", f"refs/tags/{t}^{{commit}}").stdout.strip()
+        if not c or git(d, "merge-base", "--is-ancestor", mg["merge_sha"], c).returncode:
+            why_not.append(f"{t}: its commit {c[:12]} does not contain the round's merge {mg['merge_sha'][:12]}")
+            continue
+        if git(d, "merge-base", "--is-ancestor", c, f"origin/{base}").returncode:
+            why_not.append(f"{t}: its commit {c[:12]} is not on origin's {base}")
+            continue
+        pub = r.get("published_at") or r.get("created_at") or ""
+        runs = [x for x in gh(f"repos/{slug}/actions/runs?head_sha={c}&event=workflow_dispatch&per_page=50")
+                .get("workflow_runs", []) or dispatch_runs(slug, base, "")
+                if x.get("head_sha") == c and x.get("event") == "workflow_dispatch"
+                and (x.get("path") or "").endswith(path) and (x.get("created_at") or "") <= pub]
+        green = [x for x in runs if x.get("status") == "completed" and x.get("conclusion") == "success"]
+        if not green:
+            why_not.append(f"{t}: no green release run of {path.rsplit('/', 1)[-1]} at {c[:12]} before it was published")
+            continue
+        return t, c, max(green, key=lambda x: x.get("created_at") or "").get("id")
+    return None
+
 
 def t_librecord(st, it, log):
     dep, lib = st.fork(it["fork"]), st.fork(it["extra"]["library"])
@@ -6163,6 +6283,9 @@ def cmd_retry(a, out=print):
         if it["status"] not in ("blocked", "failed"):
             out(f"round: {it['id']} is {it['status']}: nothing to retry")
             return 2
+        if getattr(a, "tag", None) and it["step"] != "release":
+            out(f"round: --tag adopts an existing release: {it['id']} is a {it['step']} step")
+            return 2
         # the answer is kept on the item, never in the note: a fixer job prints the note as untrusted data
         it.update(status="pending", fixes=0, attempts=0,
                   note=f"retried at {now()}: " + ("see the owner's decision in the job" if a.why else "by the session"))
@@ -6193,6 +6316,9 @@ def cmd_retry(a, out=print):
         it.pop("fixing", None)
         if a.allow:
             it["allow_once"] = True
+        it.pop("adopt_tag", None)
+        if getattr(a, "tag", None):
+            it["adopt_tag"] = a.tag         # #367: that existing release, verified, recorded instead of a dispatch
         if getattr(a, "kit", None):
             # #337: the owner moves the round's kit pin (a fix the round needs shipped in a newer kit): every check and
             # regeneration from here on is against it
@@ -7250,11 +7376,13 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
              f"a single-version merge does not wait for its push run: {note} {api}")
         with State.tx(sa2) as st_:
             st_.item("examplesvlib@1.21.1:merge")["result"] = r_
+        git(sl, "push", "-q", "-f", "origin", f"{prs['sha']}:refs/heads/neoforge-1.21.1", check=True)  # the merge, on origin
         api.clear()
         note, r_ = step(sa2, "examplesvlib@1.21.1:release")
         k_d = next((k for k, (m, p_, _q) in enumerate(api) if p_.endswith("/dispatches")), None)
         want(r_.get("tag") == "examplesvlib-1.0-mc1.21.1" and k_d is not None and k_d == min(
                  k for k, (m, p_, _q) in enumerate(api) if "/actions/" in p_)
+             and any("/actions/runs" in p_ and "event=workflow_dispatch" in q_ for _m, p_, q_ in api[k_d:])
              and any("/actions/runs" in p_ and "head_sha" in q_ for _m, p_, q_ in api[k_d:])
              and sum(1 for _m, p_, _q in api[k_d:] if p_.endswith("/actions/runs")) >= 2,
              f"the release dispatched right after the merge, its run and the push run awaited after it: {note} {api}")
@@ -7371,6 +7499,185 @@ def self_check_mod_records(expect):
                "one mod: build/libs and .port/<v>/ as before")
 
 
+def self_check_release_path(expect):
+    """The release path after the 2026-12-02 round, on a version branch and on a single-version fork's head:
+    #369 the release run is the branch's dispatch run at its TIP (the round's state commits moved it past the merge),
+    never looked up by the merge's sha, and a run the head_sha index does not list yet is found by its branch; #370 the
+    PR run is reused only when it tested the tip's tree, and the commits after the merge a release includes are named;
+    #367 a green release of the version made by hand is adopted (its tag's commit contains the merge and is on the
+    branch, a green release run at it before it was published), never dispatched again; one that fails a check is not."""
+    G = globals()
+    wf = "on:\n  workflow_dispatch:\n    inputs:\n      release:\n      from_run:\n      dep_override:\n"
+    for kind in ("branches", "single"):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            bare, d, br = tmp / "o.git", tmp / "lib", "neoforge-1.21.10"
+            git(tmp, "init", "-q", "--bare", str(bare), check=True)
+            git(tmp, "init", "-q", "-b", br, str(d), check=True)
+            for k_, v_ in (("user.email", "r@example.com"), ("user.name", "r"), ("core.autocrlf", "false")):
+                git(d, "config", k_, v_)
+            git(d, "remote", "add", "origin", bare.as_posix())
+
+            def commit(path_, text_, msg_):
+                (d / path_).parent.mkdir(parents=True, exist_ok=True)
+                (d / path_).write_text(text_, encoding="utf-8")
+                git(d, "add", "-A"); git(d, "commit", "-qm", msg_, check=True)
+                return git(d, "rev-parse", "HEAD").stdout.strip()
+            commit(PORT_CI_WF, wf, "workflow")
+            pr_sha = commit("src/A.java", "class A {}\n", "the round's change")
+            merge = git(d, "commit-tree", f"{pr_sha}^{{tree}}", "-p", pr_sha, "-m", "merge").stdout.strip()
+            git(d, "reset", "-q", "--hard", merge)
+            git(d, "push", "-q", "origin", br, check=True)
+            v = "1.21.10"
+            fork = {"dir": str(d), "name": "lib", "kind": kind, "base": "1.21.8" if kind == "branches" else v,
+                    "head": "main" if kind == "branches" else br, "versions": [v]}
+            sp = tmp / "STATE.json"
+            calls, runs, rels = [], {}, []
+
+            def fresh():
+                sp.write_text(json.dumps({"round_dir": str(tmp), "plan": {"repo": "o/lib", "issue": 3},
+                                          "forks": {"o/lib": fork},
+                                          "items": [{"id": "lib@1.21.10:merge", "fork": "o/lib", "version": v, "step": "merge",
+                                                     "result": {"merge_sha": merge}},
+                                                    {"id": "lib@1.21.10:pr", "fork": "o/lib", "version": v, "step": "pr",
+                                                     "result": {"pr": 7, "sha": pr_sha, "work": "keep-current/x"}},
+                                                    {"id": "lib@1.21.10:ci", "fork": "o/lib", "version": v, "step": "ci",
+                                                     "result": {"run_id": 4242}},
+                                                    {"id": "lib@1.21.10:release", "fork": "o/lib", "version": v,
+                                                     "step": "release", "result": {}}]}), encoding="utf-8")
+                calls.clear(); runs.clear(); rels.clear()
+                st_ = State(sp, json.loads(sp.read_text(encoding="utf-8")))
+                return st_, st_.item("lib@1.21.10:release")
+
+            def fake_gh(path_, method="GET", data=None):
+                calls.append((method, path_, data))
+                if method == "POST" and path_.endswith("/dispatches"):
+                    tip_ = git(d, "rev-parse", f"origin/{br}").stdout.strip()
+                    runs.setdefault("dispatch", []).append(
+                        {"id": 900 + len(runs.get("dispatch", [])), "event": "workflow_dispatch", "head_branch": br,
+                         "head_sha": tip_, "created_at": "2999-01-01T00:00:00Z", "status": "completed",
+                         "conclusion": "success", "path": PORT_CI_WF, "name": "Port CI", "html_url": "u"})
+                    rels.append({"tag_name": "lib-1.0-mc1.21.10", "published_at": "2999-01-01T00:10:00Z"})
+                    return {}
+                if "/releases" in path_:
+                    return list(rels)
+                if "/actions/runs?" in path_:
+                    q_ = path_.split("?", 1)[1]
+                    pool = runs.get("dispatch", []) + runs.get("hand", []) + [
+                        {"id": 5, "event": "push", "head_branch": br, "head_sha": merge, "status": "completed",
+                         "conclusion": "success", "path": PORT_CI_WF, "name": "Port CI", "html_url": "p",
+                         "created_at": "2998-01-01T00:00:00Z"}]
+                    if "head_sha=" in q_:
+                        sha_ = q_.split("head_sha=", 1)[1].split("&", 1)[0]
+                        # THE MEASURED LAG: the dispatch at the tip is never listed under the merge's sha
+                        return {"workflow_runs": [r for r in pool if r["head_sha"] == sha_]}
+                    return {"workflow_runs": [r for r in pool if r["head_branch"] == br]}
+                return {}
+            keep = {k: G[k] for k in ("gh", "SLEEP")}
+            try:
+                def no_wait(_s):            # every run here is already listed and done: a wait is the bug
+                    raise StepError("waited for a run that was there")
+                G["gh"], G["SLEEP"] = fake_gh, no_wait
+
+                def rel(st_, it_):
+                    try:
+                        return t_release(st_, it_, str(tmp / "log"))
+                    except StepError as e_:
+                        return f"StepError: {e_}", {}
+                # #369: the round's state commit moved the tip: the run at the tip is the release's, no from_run (the
+                # tip's tree is not the PR run's: Port CI would refuse it)
+                commit(ROUND_STATE_PATH, "{}\n", "round state [skip ci]")
+                state_tip = git(d, "rev-parse", "HEAD").stdout.strip()
+                git(d, "push", "-q", "origin", br, check=True)
+                st, it = fresh()
+                note, res = rel(st, it)
+                posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/dispatches")]
+                expect(res.get("tag") == "lib-1.0-mc1.21.10" and len(posts) == 1
+                       and "from_run" not in posts[0][2]["inputs"] and res.get("released_sha") == state_tip
+                       and not res.get("after_merge"),
+                       f"{kind}: THE MEASURED CASE (#369): state commits moved the tip; the dispatch at the tip is the "
+                       f"release, found by branch, no from_run: {note} {res} {posts}")
+                # #370: a fix merged by hand after the merge: released at the tip, named, the PR run not reused
+                fix = commit("src/B.java", "class B {}\n", "Regenerate the generated set")
+                git(d, "push", "-q", "origin", br, check=True)
+                st, it = fresh()
+                note, res = rel(st, it)
+                posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/dispatches")]
+                expect(len(posts) == 1 and "from_run" not in posts[0][2]["inputs"] and res.get("released_sha") == fix
+                       and "includes 1 commit(s) after the merge" in note and "Regenerate the generated set" in note,
+                       f"{kind}: THE MEASURED CASE (#370): a retry after a hand fix releases the tip without from_run "
+                       f"and names the fix: {note} {res} {posts}")
+                # #367: that release, dispatched by hand at the fix and green: adopted, nothing dispatched
+                git(d, "tag", "lib-1.0-mc1.21.10", fix); git(d, "push", "-q", "origin", "lib-1.0-mc1.21.10", check=True)
+                st, it = fresh()
+                rels.append({"tag_name": "lib-1.0-mc1.21.10", "published_at": "2999-01-01T00:10:00Z"})
+                runs["hand"] = [{"id": 77, "event": "workflow_dispatch", "head_branch": br, "head_sha": fix,
+                                 "created_at": "2999-01-01T00:00:00Z", "status": "completed", "conclusion": "success",
+                                 "path": PORT_CI_WF, "name": "Port CI", "html_url": "h"}]
+                note, res = rel(st, it)
+                posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/dispatches")]
+                expect(not posts and res.get("tag") == "lib-1.0-mc1.21.10"
+                       and res.get("adopted") == {"tag": "lib-1.0-mc1.21.10", "commit": fix, "run": 77}
+                       and "adopted" in note,
+                       f"{kind}: THE MEASURED CASE (#367): a green hand release containing the merge is adopted: {note} "
+                       f"{res} {posts}")
+                # ... but not one whose run was red, nor one cut before the merge, nor an unverifiable --tag
+                for why_, patch_ in (("a red release run", {"conclusion": "failure"}),
+                                     ("a run after the release was published (a promotion)",
+                                      {"created_at": "2999-02-01T00:00:00Z"})):
+                    st, it = fresh()
+                    rels.append({"tag_name": "lib-1.0-mc1.21.10", "published_at": "2999-01-01T00:10:00Z"})
+                    runs["hand"] = [dict({"id": 77, "event": "workflow_dispatch", "head_branch": br, "head_sha": fix,
+                                          "created_at": "2999-01-01T00:00:00Z", "status": "completed",
+                                          "conclusion": "success", "path": PORT_CI_WF, "name": "Port CI",
+                                          "html_url": "h"}, **patch_)]
+                    expect(adopt_release(st, it, "o/lib", v, br, {"merge_sha": merge}, "", PORT_CI_WF) is None,
+                           f"{kind}: {why_}: not adopted")
+                git(d, "tag", "lib-0.9-mc1.21.10", pr_sha); git(d, "push", "-q", "origin", "lib-0.9-mc1.21.10", check=True)
+                st, it = fresh()
+                rels.append({"tag_name": "lib-0.9-mc1.21.10", "published_at": "2999-01-01T00:10:00Z"})
+                runs["hand"] = [{"id": 78, "event": "workflow_dispatch", "head_branch": br, "head_sha": pr_sha,
+                                 "created_at": "2999-01-01T00:00:00Z", "status": "completed", "conclusion": "success",
+                                 "path": PORT_CI_WF, "name": "Port CI", "html_url": "h"}]
+                why_not = []
+                expect(adopt_release(st, it, "o/lib", v, br, {"merge_sha": merge}, "", PORT_CI_WF, None, why_not) is None
+                       and "does not contain the round's merge" in " ".join(why_not),
+                       f"{kind}: a release cut before the merge is not adopted: {why_not}")
+                it["adopt_tag"] = "lib-0.9-mc1.21.10"
+                try:
+                    t_release(st, it, str(tmp / "log"))
+                    expect(False, f"{kind}: retry --tag with a release that fails its checks must not pass")
+                except StepError as e:
+                    expect("not a release this round can adopt" in str(e) and not [
+                        c for c in calls if c[0] == "POST" and c[1].endswith("/dispatches")],
+                           f"{kind}: retry --tag of an unverifiable release: refused, nothing dispatched: {e}")
+                # the tip unchanged since the merge: the PR run is reused as before
+                expect(reuse_run(st, it, built=merge) == 4242 and reuse_run(st, it, built=state_tip) is None,
+                       f"{kind}: from_run only for the tree the PR run tested")
+                # #369: a PR run the head_sha index does not list yet is found by its branch
+                runs["hand"] = [{"id": 31, "event": "pull_request", "head_branch": "keep-current/x", "head_sha": "c" * 40,
+                                 "created_at": "2999-01-01T00:00:00Z", "status": "completed", "conclusion": "success",
+                                 "path": PORT_CI_WF, "name": "Port CI", "html_url": "pr"}]
+                keep_q = fake_gh
+
+                def lag_gh(path_, method="GET", data=None):
+                    if "head_sha=" in path_:
+                        return {"workflow_runs": []}
+                    if "branch=keep-current/x" in path_:
+                        return {"workflow_runs": runs["hand"]}
+                    return keep_q(path_, method, data)
+                G["gh"] = lag_gh
+                try:
+                    ok_, text_ = wait_runs("o/lib", "c" * 40, str(tmp / "log"), event="pull_request",
+                                           branch="keep-current/x", appear=0)
+                except StepError as e_:
+                    ok_, text_ = False, str(e_)
+                expect(ok_ and "pr" in text_, f"{kind}: a run the head_sha filter lags on is found by its branch: {text_}")
+            finally:
+                G.update(keep)
+    expect(APPEAR >= 2700, "a run gets 45 minutes to appear")
+
+
 def self_check_multimod(expect):
     """A repository of SEVERAL MODS (#274): its Port CI workflows are one per mod (port_ci_wfs), the gate of record
     only when every one carries the ci_record inputs, and its version's release dispatches each mod's workflow and
@@ -7393,6 +7700,9 @@ def self_check_multimod(expect):
         (wfd / "port-ci-check.yml").write_text("name: the repository's own check\n" + full, encoding="utf-8")
         git(d, "add", "-A"); git(d, "commit", "-qm", "two mods", check=True)
         sha = git(d, "rev-parse", "HEAD").stdout.strip()
+        git(tmp, "init", "-q", "--bare", str(tmp / "multi.git"), check=True)    # the release reads origin's tip
+        git(d, "remote", "add", "origin", (tmp / "multi.git").as_posix())
+        git(d, "push", "-q", "origin", "neoforge-1.21.10", check=True)
         want_wfs = [("alpha", ".github/workflows/port-ci-alpha.yml"), ("zeta", ".github/workflows/port-ci-zeta.yml")]
         expect(port_ci_wfs(d) == want_wfs and port_ci_wfs(d, "HEAD") == want_wfs and ci_record(d),
                f"several mods: one workflow per mod, sorted, the repository's own port-ci-check.yml not one; the gate "
@@ -7456,8 +7766,9 @@ def self_check_multimod(expect):
             note, res = t_release(st, st.item("multi@1.21.10:release"), str(tmp / "log"))
             posts = [c[1] for c in calls if c[0] == "POST" and "dispatches" in c[1]]
             saved = json.loads(sp.read_text(encoding="utf-8"))["items"][2]["result"]
-            expect(res == {"tag": "alpha-0.2.0-mc1.21.10", "tags": {"alpha": "alpha-0.2.0-mc1.21.10",
-                                                                    "zeta": "zeta-0.1.0-mc1.21.10"}}
+            expect({k_: res.get(k_) for k_ in ("tag", "tags")} == {
+                       "tag": "alpha-0.2.0-mc1.21.10", "tags": {"alpha": "alpha-0.2.0-mc1.21.10", "zeta": "zeta-0.1.0-mc1.21.10"}}
+                   and res.get("released_sha:alpha") == sha and res.get("released_sha:zeta") == sha
                    and posts == ["repos/o/multi/actions/workflows/port-ci-alpha.yml/dispatches",
                                  "repos/o/multi/actions/workflows/port-ci-zeta.yml/dispatches"]
                    and ("workflow_dispatch", ".github/workflows/port-ci-alpha.yml") in waited
@@ -9052,6 +9363,7 @@ def self_check():
     self_check_gate_b_and_findings(expect)
     self_check_kit_pin(expect)
     self_check_multimod(expect)
+    self_check_release_path(expect)
     self_check_repin_several(expect)
     self_check_mod_records(expect)
     self_check_rung_on(expect)
@@ -10295,6 +10607,7 @@ def self_check():
         # S4: a release already dispatched by an interrupted run is waited for, never dispatched again
         setres("examplelib@1.21.4:merge", merge_sha=lsha["pr"])
         setres("examplelib@1.21.4:pr", pr=5, sha=lsha["pr"])
+        git(tmp / "examplelib.git", "update-ref", "refs/heads/neoforge-1.21.4", lsha["pr"], check=True)   # merged on origin
         runs.update({"workflow_dispatch": "success", "push": "success"})
         api.clear()
         note, r_ = step("examplelib@1.21.4:release", dispatching_at="2026-10-21T16:00:00Z")
@@ -11554,6 +11867,9 @@ def main(argv=None):
             s.add_argument("--why", help="what changed (recorded)")
             s.add_argument("--allow", action="store_true", help="the owner allowed this one step on the plan issue")
             s.add_argument("--kit", type=int, help="move the round's Port CI kit pin to this kit (#337)")
+            s.add_argument("--tag", help="a release step: record this existing release of the version (dispatched by "
+                           "hand), after checking its tag, that its commit contains the merge, and its green release run "
+                           "(#367); without it a retried release adopts the newest such release by itself")
         if name == "record":
             s.add_argument("--status", choices=["ok", "blocked", "failed"]); s.add_argument("--summary")
         if name == "status":
