@@ -255,9 +255,16 @@ def fork_port_deps(repo, moving=(), follow=False):
 
 def build_files(repo):
     """[(path, text)] of the checkout's Gradle builds: the root build.gradle when there is one, then for a repository of
-    several mods each mod folder's build.gradle (tools/fork-kind.py mod_dirs, read from the working tree)."""
+    several mods each mod folder's build.gradle (tools/fork-kind.py mod_dirs, read from the working tree) -- less a mod
+    the version branch leaves off (.port/<its minecraft_version>/mods-off.txt, fork-kind mods_off): its dependencies
+    are not resolved there, and one with no build for the version (often the very reason it is off) stops nothing."""
     repo = pathlib.Path(repo)
-    rels = ["build.gradle"] + [f"{m}/build.gradle" for m in _fork_kind().mod_dirs(repo, None)]
+    fk = _fork_kind()
+    def on(m):
+        gp = repo / m / "gradle.properties"
+        v = re.search(r"(?m)^\s*minecraft_version\s*=\s*(\S+)", gp.read_text(encoding="utf-8")) if gp.is_file() else None
+        return not (v and m in fk.mods_off(repo, v.group(1), None))
+    rels = ["build.gradle"] + [f"{m}/build.gradle" for m in fk.mod_dirs(repo, None) if on(m)]
     return [(r, (repo / r).read_text(encoding="utf-8")) for r in rels if (repo / r).is_file()]
 
 
@@ -2601,6 +2608,16 @@ def _check_several_mods(expect):
                and [f"{d['group']}:{d['module']}" for d in fork_gradle_deps(m)] == ["com.example:examplelib",
                                                                                      "curse.maven:somelib-111"],
                f"the builds: each mod folder's (no root build.gradle): {build_files(m)}")
+        (m / ".port/1.21.4").mkdir(parents=True, exist_ok=True)
+        (m / ".port/1.21.4/mods-off.txt").write_text("zeta until modrinth:some-pack  # no build yet\n", encoding="utf-8")
+        expect([p_ for p_, _t in build_files(m)] == ["alpha/build.gradle", "zeta/build.gradle"],
+               "mods-off.txt with no branch.properties (not a version branch): every mod's build, as before")
+        (m / ".port/1.21.4/branch.properties").write_text("minecraft_version=1.21.4\n", encoding="utf-8")
+        expect([p_ for p_, _t in build_files(m)] == ["alpha/build.gradle"],
+               f"a version branch: the mod it leaves off is not resolved: {build_files(m)}")
+        for f_ in ("mods-off.txt", "branch.properties"):
+            (m / ".port/1.21.4" / f_).unlink()
+        shutil.rmtree(m / ".port")
         expect([r["module"] for r in workflow_only(fork_port_deps(m), fork_gradle_deps(m))] == ["examplelib-core"],
                "zeta's --dep-jar no build names: a workflow-only row")
         (m / ".port/1.21.4").mkdir(parents=True)

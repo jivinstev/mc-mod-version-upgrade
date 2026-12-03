@@ -372,7 +372,11 @@ and version-branch forks alike:
   meets it), its other required mods listed; a dependent's NeoForge move at a version is its libraries' too, at
   that version, transitively (`round.py` implied_neo_bumps: the library is fixed, gated and released on it first); on a version-branch fork also each dependency a version dropped that has a build for it
   now, an unticked **restore** box -- ticked, the round pins it again with the same `--bump`, and that version's
-  integration code then needs compiling, porting and review; a failed lookup is listed "could not check"), and grade overrides (`/grade <ID> <S1-S4>
+  integration code then needs compiling, porting and review; a failed lookup is listed "could not check"; and each mod a
+  version branch leaves off until upstream builds exist (`.port/<v>/mods-off.txt` with `until`, tools/rung-off.py): a
+  **turn back on** box, ticked by default, once every artefact it waits on has a release build -- ticked, the round's
+  re-pin step at that version runs `rung-off.py on` and the version is gated and released like any rung -- and a plain
+  line naming what it still waits on otherwise), and grade overrides (`/grade <ID> <S1-S4>
   [reason]`); its title starts `[decision needed]` when the plan escalates something or lists a suspected known issue
   still unresolved two weeks or more after its mark ("(suspected, unresolved for N weeks -- needs a decision)"). It costs no model quota, so it opens whether or not the owner has any left.
 - **Wednesday morning America/Los_Angeles: the round** ("The weekly round" below), a Claude scheduled task with a fresh

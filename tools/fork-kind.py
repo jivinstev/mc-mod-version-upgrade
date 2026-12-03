@@ -165,6 +165,62 @@ def port_ci_workflows(d, ref=None):
                   if m and MOD_WF_GEN.search(workflow_text(d, f, ref)))
 
 
+MODS_OFF = "mods-off.txt"          # .port/<v>/mods-off.txt: the mods a version branch of several mods leaves off
+OFF_LINE = re.compile(r"^([\w.-]+)(?:\s+until\s+(.+?))?\s*$")
+BLOCKER = re.compile(r"^(modrinth):([a-z0-9][a-z0-9_-]{0,63})(?:@([a-z0-9_-]{1,32}))?$")
+
+
+def parse_mods_off(text):
+    """The entries of a .port/<v>/mods-off.txt, in file order: [{"mod", "until": [{"kind", "project", "loader"}], "why",
+    "line"}], and the lines it cannot read as [{"line", "error"}] (second value). One mod folder per line; `#` starts the
+    reason. `<mod>  # why` is off by a person's decision, back on only when a person deletes the line; `<mod> until
+    modrinth:<project>[@<loader>] ...  # why` is off while a named upstream artefact has no build for the version: the
+    weekly plan re-checks each one (tools/rung-off.py check) and the round turns the mod back on once every one has
+    a build (tools/rung-off.py on), then gates it like any rung. Loader defaults to the version's: neoforge for a mod,
+    `datapack` for a data pack."""
+    out, bad = [], []
+    for n, raw in enumerate((text or "").splitlines(), 1):
+        body, _sep, why = raw.partition("#")
+        body = body.strip()
+        if not body:
+            continue
+        m = OFF_LINE.match(body)
+        if not m:
+            bad.append({"line": n, "error": f"not `<mod folder> [until modrinth:<project>[@<loader>] ...]`: {body[:80]!r}"})
+            continue
+        until, err = [], None
+        for tok in (m.group(2) or "").split():
+            b = BLOCKER.match(tok)
+            if not b:
+                err = f"not a blocking artefact (modrinth:<project>[@<loader>], lower case): {tok[:80]!r}"
+                break
+            until.append({"kind": b.group(1), "project": b.group(2), "loader": b.group(3)})
+        if err or (m.group(2) is not None and not until):
+            bad.append({"line": n, "error": err or "`until` names no artefact"})
+            continue
+        out.append({"mod": m.group(1), "until": until, "why": why.strip(), "line": n})
+    return out, bad
+
+
+def mods_off(repo, t, ref=None):
+    """{mod folder: entry} that version branch t leaves off (.port/<t>/mods-off.txt, parse_mods_off), read at git ref
+    (else the working tree). Only a VERSION BRANCH's own record counts: {} when .port/<t>/branch.properties is not there
+    (a single-version fork, its port branch: P1/P2 -- nothing is ever off on them) and for every other version's file
+    (a branch made from t carries .port/<t>/ but reads its own). A line naming no mod folder of the tree is ignored here
+    (tools/rung-off.py check reports it). Unreadable lines are ignored here too and reported by check."""
+    if not workflow_text(repo, f".port/{t}/branch.properties", ref):
+        return {}
+    mods = set(mod_dirs(repo, ref))
+    entries, _bad = parse_mods_off(workflow_text(repo, f".port/{t}/{MODS_OFF}", ref))
+    return {e["mod"]: e for e in entries if e["mod"] in mods}
+
+
+def mods_on(repo, t, ref=None):
+    """mod_dirs at ref, less the mods version branch t leaves off (mods_off): the mods it builds, gates and releases."""
+    off = mods_off(repo, t, ref)
+    return [m for m in mod_dirs(repo, ref) if m not in off]
+
+
 def head_of(repo, vb):
     """The head (port) branch of a version-branch fork: `port_branch=` in its oldest version's branch.properties
     (tools/fork-branches.py head_branch), else neoforge-1.21.1."""
@@ -380,6 +436,25 @@ def self_check():
         expect(buf.getvalue() == "kind=single-version owned=yes mods=alpha,zeta\n", f"every mod owned: {buf.getvalue()!r}")
         w("gradle.properties", "mod_id=examplemod\n"); g("add", "-A"); g("commit", "-qm", "one mod at the root")
         expect(mod_dirs(r) == [], "a root mod_id: the one-mod layout, whatever the folders hold")
+    # MODS OFF (.port/<v>/mods-off.txt): a version branch's own record only; a single-version tree reads nothing (P2)
+    good, bad = parse_mods_off("# header\nalpha  # by hand\nzeta until modrinth:some-pack@datapack modrinth:other "
+                               " # upstream has no build\nBad Name\nbeta until\ngamma until curseforge:123\n")
+    expect([(e["mod"], [(u["project"], u["loader"]) for u in e["until"]], e["why"]) for e in good]
+           == [("alpha", [], "by hand"), ("zeta", [("some-pack", "datapack"), ("other", None)], "upstream has no build")]
+           and [b["line"] for b in bad] == [4, 5, 6], f"mods-off lines: {good} {bad}")
+    with tempfile.TemporaryDirectory() as d:
+        r = pathlib.Path(d)
+        def w(p_, t_):
+            f = r / p_; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(t_, encoding="utf-8")
+        w("gradle.properties", "org.gradle.jvmargs=-Xmx2G\n")
+        w("alpha/gradle.properties", "mod_id=examplealpha\n"); w("zeta/gradle.properties", "mod_id=examplezeta\n")
+        w(".port/26.3/mods-off.txt", "zeta until modrinth:some-pack  # no 26.3 build yet\nghost  # no such folder\n")
+        expect(mods_off(r, "26.3", None) == {} and mods_on(r, "26.3", None) == ["alpha", "zeta"],
+               "single-version (no .port/<v>/branch.properties): nothing is off, whatever the file says")
+        w(".port/26.3/branch.properties", "minecraft_version=26.3\n")
+        expect(list(mods_off(r, "26.3", None)) == ["zeta"] and mods_on(r, "26.3", None) == ["alpha"]
+               and mods_off(r, "26.2", None) == {}, f"a version branch: its own record, no other version's: "
+                                                    f"{mods_off(r, '26.3', None)}")
     expect(mc_key("1.21.11") > mc_key("1.21.8") and mc_key("26.1.2") > mc_key("1.21.11"), "versions sort as numbers")
     with tempfile.TemporaryDirectory() as d:     # one mod of several (issue #274): own_mod is each mod's config's
         r = pathlib.Path(d)
