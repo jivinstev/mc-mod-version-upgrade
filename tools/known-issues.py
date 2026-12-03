@@ -179,6 +179,7 @@ BLOCKING = ("crash", "kick", "data", "hang", "security", "build")
 PLATFORMS = ("mr", "cf")                     # the Modrinth and CurseForge jars (port-ci.py --variant-jar)
 VISIBILITY = ("always", "common", "rare", "invisible")
 REACH = ("normal", "feature", "unusual", "latent")
+WORKAROUND = ("yes", "no")                   # `add --workaround`, and a round worker's `finding:` line
 SOURCES = ("authors", "review", "gate", "player")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MOD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -322,6 +323,26 @@ def validate(data):
             if s.startswith("duplicate:") and (s[10:] == e["id"] or s[10:] not in seen):
                 raise Invalid(f"issue {e['id']}: status {v}={s!r}: duplicate:<ID> must name another issue of this ledger")
     return data
+
+
+def finding_problems(fd):
+    """What keeps a keep-current round worker's `finding:` line (tools/round.py, one JSON object) from becoming this
+    tool's `add` arguments -- the same vocabulary `add` takes -- one problem per field, naming the values allowed. []
+    when it would be added. round.py record refuses a summary with a problem here, while its worker can still fix the
+    line (#371: one refused at the ledger step, after the worker was gone, was lost)."""
+    if not isinstance(fd, dict):
+        return ["the line is not one JSON object"]
+    out = []
+    if not isinstance(fd.get("title"), str) or not fd["title"].strip():
+        out.append("title: empty -- one line naming the defect")
+    for k, allowed in (("failure", FAILURES), ("visibility", VISIBILITY), ("reach", REACH), ("workaround", WORKAROUND)):
+        v = fd.get(k)
+        if not isinstance(v, str) or v not in allowed:
+            out.append(f"{k}: {json.dumps(v)[:80] if v is not None else 'missing'} is not one of {', '.join(allowed)}")
+    lo = fd.get("lowest")
+    if lo is not None and not (isinstance(lo, str) and MC_RE.match(lo)):
+        out.append(f"lowest: {json.dumps(lo)[:80]} is not a Minecraft version (e.g. 1.21.4)")
+    return out
 
 
 def empty():
@@ -1828,7 +1849,7 @@ def build_parser():
         p.add_argument("--failure", choices=FAILURES, required=required)
         p.add_argument("--visibility", choices=VISIBILITY, required=required)
         p.add_argument("--reach", choices=REACH, required=required)
-        p.add_argument("--workaround", choices=("yes", "no"), required=required)
+        p.add_argument("--workaround", choices=WORKAROUND, required=required)
     p = common(sub.add_parser("add", help="record a new issue (graded from the rubric)"))
     p.add_argument("--id"); p.add_argument("--title", required=True)
     rubric_args(p, True)
@@ -2347,6 +2368,16 @@ def self_check():
            "no workaround) grades S2")
     expect(derive(R("cosmetic", "common", "normal", False)) == "S3", "a wrong colour tint (cosmetic, common) grades S3")
     expect(derive(R("security", "invisible", "unusual", True)) == "S1", "security (a leaked token) grades S1")
+    # #371: a round worker's `finding:` line, checked against `add`'s own vocabulary when its summary is recorded
+    good = {"title": "t", "failure": "functional", "visibility": "common", "reach": "feature", "workaround": "no",
+            "lowest": "1.21.4"}
+    expect(finding_problems(good) == [] and finding_problems(dict(good, lowest=None)) == [], "a good finding passes")
+    pr_ = finding_problems(dict(good, visibility="only when the player opens the screen", workaround=True))
+    expect(len(pr_) == 2 and pr_[0].startswith("visibility: ") and "always, common, rare, invisible" in pr_[0]
+           and pr_[1].startswith("workaround: true is not one of yes, no"), f"prose in a rubric field is named: {pr_}")
+    expect(finding_problems({"invalid": "finding: {x"})[:1] == ["title: empty -- one line naming the defect"]
+           and finding_problems(["x"]) == ["the line is not one JSON object"]
+           and finding_problems(dict(good, lowest="26.x"))[0].startswith("lowest: "), "finding_problems: other shapes")
     expect(derive(R("build", "rare", "feature", True)) == "S1", "build (the version does not compile) grades S1")
     expect(reopens("S1") and not any(reopens(s) for s in ("S2", "S3", "S4")), "only S1 reopens a done version")
     # the project page's Known issues: open S2s (and S1s) in players' words with their versions; S3/S4 behind the link
