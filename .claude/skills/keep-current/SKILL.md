@@ -572,7 +572,16 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   that holds other work: then `drive` exits 3 and the session asks the owner on the plan issue, retry or close. Once the
   owner answered (a re-grade below S2 recorded, that one step allowed, or `retry` in a plan-issue reply),
   `round.py retry <id> --why "<the answer>"` (`--allow` for the allowed step) puts it back, and a close handed out
-  before goes back to the queue; an owner's waiver of a gate for a tooling gap is `round.py waive <id> --signature
+  before goes back to the queue. **A release made by hand while the round was stopped** (a fix PR merged on the version
+  branch, then Port CI dispatched with `release=true`) is the round's release: `round.py retry <fork>@<v>:release`
+  adopts it instead of dispatching again -- its tag is the version's, its commit is on the branch and contains the
+  round's merge, and a green release run at that commit cut it before it was published; `--tag TAG` names one when
+  there are several, and a named tag that fails a check is refused, nothing dispatched (#367). The dependents' re-pins
+  then go on. Never edit `round/STATE.json` by hand for this. A retried release with no such release releases the
+  branch's tip: it reuses the PR run (`from_run`) only when that run tested the tip's tree, and its result names every
+  commit after the merge it includes (#370). The release run is found by the branch's dispatch runs since the dispatch,
+  not by the merge's sha (the round's own `.port/ROUND-STATE.json` commits move the tip), and every wait gives a run 45
+  minutes to appear and looks a run the `head_sha` filter does not list yet up by its branch (#369). An owner's waiver of a gate for a tooling gap is `round.py waive <id> --signature
   "<text of the failure>" --why "<the answer>"`: it covers that route (local or CI) and that failure signature only, a
   reset or retry of the gate withdraws it until the new result is known, a later failure on another route or with
   another signature is a real result, and the close lists every gate waived (#356); an answer `close` is
