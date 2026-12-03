@@ -93,6 +93,8 @@ run is green, and it is then gated against the dependency's NEW build.
    authors' merge"; a file a converter refuses is listed in `.port/<mc>/DATA-FORMS.md` -- convert it by hand. After
    resolving a conflict and committing the merge, run port-sync again (or `port-sync.py --repo DIR --data-forms`):
    it converts that merge's files. The version-branch cascade does the same after each merge-up.
+   **Generated files** (#368): a fork's generated files -- what its build makes from its own code, such as a precompiled store and its manifest -- declared in a committed `.port/GENERATED.json` (`{"generated": [{"paths": ["src/main/resources/<dir>/"], "gradle": ["<task>"]}]}`, Gradle task names of the fork's own build only, never a shell line; a version's own `.port/<v>/GENERATED.json` wins) are remade by those tasks and committed on their own, "regenerate <paths> for <v>" (#368): by the version-branch cascade after each merge-up, before the hop's gates (the version's own copy kept for the merge, so two versions' stores never conflict), and by the keep-current round's gates step on every kind of fork before it gates (on a single-version fork after the authors' code is ported, so the build compiles); a task that fails stops that hop or step red; a fork that declares nothing is unchanged. A version's release
+   refused on a stale generated store is fixed by declaring it there, not by a hand PR per version.
    **A conflict in a file one of our fix commits touched** cannot wait for step 3 -- the merge cannot be committed,
    and the A/B needs a tree that compiles. Resolve it to the AUTHORS' side, say in the merge message that the
    resolution is provisional ("decision and A/B: <issue> ledger"), and if step 3's A/B then fails, commit our fix
