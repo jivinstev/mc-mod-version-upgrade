@@ -191,6 +191,27 @@ for m in miss:
 sys.exit(1 if miss else 0)
 PY
 
+# 1.21.11's LivingEntity.INVULNERABLE_DURATION is DAMAGE_COOLDOWN_DURATION in 26.3 (CATALOG V123, #373); a longer name is kept
+mkdir -p "$T/invd/src/a"
+cat > "$T/invd/src/a/Golem.java" <<'JAVA'
+package a;
+class Golem extends Mob {
+    static final int MY_INVULNERABLE_DURATION_TICKS = 5;
+    void hit(LivingEntity t) { t.damageCooldownTime = INVULNERABLE_DURATION / 2; int d = LivingEntity.INVULNERABLE_DURATION; }
+}
+JAVA
+python3 templates/fork-layer/tools/prepare-sources.py --src "$T/invd/src" --renames templates/fork-layer/shared/26.3/renames.tsv --out "$T/invd/out" >/dev/null 2>&1
+python3 - "$T/invd/out/a/Golem.java" <<'PY' && ok "26.3: INVULNERABLE_DURATION becomes DAMAGE_COOLDOWN_DURATION, bare and qualified; a longer name containing it is kept" || bad "the 26.3 INVULNERABLE_DURATION row rewrote the wrong thing or missed one"
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+want = ["MY_INVULNERABLE_DURATION_TICKS = 5;", "t.damageCooldownTime = DAMAGE_COOLDOWN_DURATION / 2;",
+        "int d = LivingEntity.DAMAGE_COOLDOWN_DURATION;"]
+miss = [w for w in want if w not in t]
+for m in miss:
+    print("  missing: " + m, file=sys.stderr)
+sys.exit(1 if miss or "INVULNERABLE_DURATION;" in t or "INVULNERABLE_DURATION /" in t else 0)
+PY
+
 # the guard's mark is its own: a mod's private-use glyph (U+E000) in a string, in a file with a mulPose call, is kept
 python3 - "$T" <<'PY' && ok "prepare-sources: a literal U+E000 glyph is kept byte for byte in a file the mulPose guard marks" || bad "the overload guard deleted a mod's own U+E000 character"
 import pathlib, subprocess, sys

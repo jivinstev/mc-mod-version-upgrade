@@ -33,6 +33,10 @@ re:\.setInvulnerable\(	.setPermanentlyInvulnerable(
 re:(?<![\w.$])(?<!void )setInvulnerable\(	setPermanentlyInvulnerable(
 re:\.invulnerableTime\b	.damageCooldownTime
 re:(?<![\w.$])invulnerableTime\b	damageCooldownTime
+# LivingEntity.INVULNERABLE_DURATION (protected static final int 20, new in 1.21.11; 1.21.1 wrote the literal 20) is
+# DAMAGE_COOLDOWN_DURATION in 26.3, same value and access (#373). Every use, a mod's own constant of that name included:
+# renaming a declaration and its uses together keeps it compiling and keeps its value.
+re:\bINVULNERABLE_DURATION\b	DAMAGE_COOLDOWN_DURATION
 # ---- NeoForge 26.3 deleted the legacy net.neoforged.neoforge.energy package (IEnergyStorage, EnergyStorage, the
 # EnergyHandler adapter; deprecated for removal since 1.21.9) -- CATALOG §V105. The helpers are the same interface, the
 # same IEnergyStorage.of(EnergyHandler) adapter and the same reference EnergyStorage. ComponentEnergyStorage and
