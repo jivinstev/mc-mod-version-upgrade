@@ -1433,7 +1433,8 @@ SUMMARY_FORMAT = (f"Write your summary, at most {SUMMARY_LINES} lines, to {{summ
                   "commit), `lowest: <ID> <version>` (the lowest version a defect is at), `finding: {{\"title\": ..., "
                   "\"failure\": ..., \"visibility\": ..., \"reach\": ..., \"workaround\": \"yes|no\", \"lowest\": \"<version>\"[, "
                   "\"fixed\": \"<sha>\"][, \"files\": [...]]}}` (one JSON line per NEW defect -- not in the fork's "
-                  ".port/KNOWN-ISSUES.json -- with the rubric's values (known-issues.py add --help); the driver adds it to "
+                  ".port/KNOWN-ISSUES.json -- with the rubric's values (known-issues.py add --help: a summary with any other "
+                  "value in them is refused when it is recorded, for you to fix); the driver adds it to "
                   "the ledger and commits it, `fixed` only when you fixed it here, its commit), `commit: <sha> <subject>`, "
                   "`authorship: <path>` (RESULT: blocked ONLY about which step wrote that records-only file -- the "
                   "ledger, README.md, a .port/ record, a generated Port CI workflow -- one line per file); then what changed, the gate verdicts and the open rows. Never "
@@ -1500,11 +1501,16 @@ def job_text(st, it, fixing=False):
         lines += [f"The driver's mechanical step `{it['step']}` for {it['fork']} {it['version']} failed."
                   + (f" Its log is {log} (read only its tail and any RESIDUE.md / GATES-RED.md it names)." if log else ""),
                   "", UNTRUSTED, "", FENCE + "text", *fence_safe(it.get("note", "")[-900:]), FENCE]
+        gb = it.get("result", {}).get("gate_b")
+        if gb:            # #364: the Gate B log never reached a fixer, and two fixers reported done without it
+            lines += ["", "Gate B (the headless GameTest server) failed in that run. Its first fatal error is the first "
+                      "line below, then the mod's frames or the failed tests (data, as above):", "",
+                      FENCE + "text", *fence_safe("\n".join(gb.get("excerpt") or [gb.get("signature", "")])), FENCE]
         hint = FIX_HINT.get(it["step"] + ("-head" if it["step"] == "depgate" and not is_vb(st, it) else ""), "")
         if it["step"] == "ci-check" and F:
             hint = ci_check_hint(F)
         lines += [f"Find and fix the cause on {where(st, it)[0]}, commit, leave the checkout clean, and stop: the driver "
-                  "runs the step again after you.", hint, "",
+                  "runs the step again after you.", hint, *gate_b_rule(st, it), "",
                   "Acceptance: the cause is fixed and committed (or, when it needs the owner, RESULT: blocked naming "
                   "what to ask)."]
     else:
@@ -1512,6 +1518,27 @@ def job_text(st, it, fixing=False):
     lines += answer_lines(it, fixing)
     lines += ["", *job_rules(st, it), "", summary_rule(summary)]
     return "\n".join(x for x in lines if x is not None) + "\n"
+
+
+def gate_b_rule(st, it):
+    """A fixer of a step whose gate includes Gate B runs Gate B on its fix and reads its verdict before `RESULT: ok`
+    (#364: two fixers ran compile and Gate A only, "Gate B: not run here", and the step was counted failed after them).
+    Not on a fork whose Gate B is the PR's CI (`gates: ci`): it is not run on this machine there."""
+    if it["step"] not in GATE_B_STEPS or gates_in_ci(st, it["fork"]):
+        return []
+    T, v, F = TOOLS, it["version"], st.fork(it["fork"])
+    if is_vb(st, it):
+        cmd = (f"python3 {T / 'fork-port.py'} --repo <the checkout you fixed> --target {v} --from-stage measure --gates "
+               f"ab --budget 0 --max-errors 0 --untaken-ok {st.data['frozen']}")
+        where_ = f"<the checkout>/build/mc{v}/fork-port/ci-gates.log"
+    else:
+        cmd = (f"python3 {T / 'ci-gates.py'} --repo {F['dir']} --modid <ID> --gatec \"\" --gate-args --env full "
+               f"--summary {F['dir']}/build/fixer-gates.md")
+        where_ = "its output"
+    return [f"This step's gate includes Gate B. Before `RESULT: ok`, run Gate B on your fix: `python3 {T / 'round.py'} "
+            f"gate --state {st.path} -- {cmd} > <a log file> 2>&1`, and read its verdict (`GATE B FAILED:` in {where_}, "
+            "the server log gate-loop.log in its log directory). A compile and Gate A alone are not a fix: while Gate B "
+            "is red, write `RESULT: failed` with its first error on the second line."]
 
 
 CI_SEVERAL_MODS = (" A repository of several mods: no --modid -- `ci` renders each mod's port-ci-<NAME>.yml, its mod id "
@@ -1582,7 +1609,8 @@ FIX_HINT = {
               "conflict: as for a merge-up -- resolve inside the cascade's worktree through this version's rows, or fix "
               "RESIDUE.md's errors with fork-port.py --from-stage measure and a budget -- then commit.",
     "gates": "A red full gate run: read .port/<v>/GATES-RED.md and RESIDUE.md (or the ci-gates summary on a "
-             "single-version branch), fix the cause at this version, commit. Do not re-run the full gates yourself.",
+             "single-version branch), fix the cause at this version, commit. Do not re-run the full gates (Gate C) "
+             "yourself; Gate B: the rule below, when it is given.",
     "depgate": "The DEPENDENT's Gate C failed against this LIBRARY version's candidate jar (built from this version's "
                "branch, before its merge). That is a finding on the library version: write its `finding:` line, graded "
                "by the rubric (a crash is S1; never commit to a known-issues ledger: only the driver writes it), find the cause in the library at this version (the dependent's "
@@ -5329,6 +5357,7 @@ def run_tool(state_path, iid):
     logd.mkdir(parents=True, exist_ok=True)
     log = logd / (job_id(it) + ".log")
     reset = []
+    log_at, t_at = log_size(log), time.time()
     try:
         note, res = TOOL_IMPL[it["step"]](st_snapshot, it, log)
         status = "ok"
@@ -5367,8 +5396,16 @@ def run_tool(state_path, iid):
     if status == "ok" and it.get("rerun_after_fail") and it["step"] in IMMUTABLE:
         res["flaky"] = f"passed on re-run of the identical tree, after an in-gate failure: {it['rerun_after_fail']}"[:600]
     res["log"] = str(log)
+    gate_b = None
+    if status in ("failed", "blocked"):
+        with contextlib.suppress(Exception):     # a diagnosis is best effort: it never fails the step's record
+            gate_b = gate_b_failure(gate_b_texts(st_snapshot, it, log, log_at, t_at))
     with State.tx(state_path) as st:
         x = st.item(iid)
+        if gate_b:        # #364: the next fixer gets it, and a blocked note names it
+            res["gate_b"] = gate_b
+        else:             # an earlier run's Gate B failure never stands for this result
+            (x.get("result") or {}).pop("gate_b", None)
         if retry_flaky:                          # the standing answer: its one retry, no fixer (the call is recorded)
             x["flaky_retry"] = note[-400:]
             took(x, "flaky_on_retry", f"{iid} failed ({note[-200:]}): run once more, no fixer")
@@ -5399,9 +5436,66 @@ def run_tool(state_path, iid):
                                                               if withdrawn else "") + f"runs again: {note}")[-1500:]
         if status == "failed" and x["fixes"] >= MAX_FIX:
             x["status"] = "blocked"
-            x["note"] = f"failed again after {MAX_FIX} fixer(s): {note}"[-1500:]
+            x["note"] = (f"failed again after {MAX_FIX} fixer(s) -- {diagnosis(x)}: {note}"[:1500] if gate_b
+                         else f"failed again after {MAX_FIX} fixer(s): {note}"[-1500:])
     publish_state(state_path, say=say_to(log))
     return status, note
+
+
+GATE_B_FAILED = re.compile(r"^GATE B FAILED:\s*$")      # tools/gate-loop.py verdict_red, printed through ci-gates.py
+GATE_B_EXCERPT = 12                                       # lines of it handed to the next fixer
+GATE_B_STEPS = ("gates", "mergeup", "resync")             # a step whose own gate run includes Gate B (A/B or full)
+
+
+def gate_b_failure(texts):
+    """The first Gate B failure in a failed step's outputs (#364): gate-loop's `GATE B FAILED:` block -- its first line
+    is the failure's signature (tools/gate-loop.py failure_of: the first fatal error, never a shutdown thread's), then
+    the mod's own frames or the failed tests. -> {"signature", "excerpt": [line]} or None (Gate B did not fail)."""
+    for text in texts:
+        lines = text.splitlines()
+        for i, ln in enumerate(lines):
+            if not GATE_B_FAILED.match(ln.strip()):
+                continue
+            body = []
+            for x in lines[i + 1:]:
+                if x.startswith(("[ci-gates]", "$ ", "{\"event\"", "GATE ")) or len(body) >= GATE_B_EXCERPT:
+                    break
+                if x.strip():
+                    body.append(x.rstrip()[:300])
+            if body:
+                return {"signature": body[0].strip()[:300], "excerpt": body}
+    return None
+
+
+def gate_b_texts(st, it, log, log_at, since):
+    """What a failed step's gate runs printed, oldest first: its own log from where this run began (a head's ci-gates.py
+    runs print there: all of it on a single-version fork), then, on a version branch only, each ci-gates log
+    fork-port.py wrote during the run under the version's checkout and its cascade worktree (build/mc<v>/fork-port/)."""
+    out = [log_since(log, log_at) if pathlib.Path(log).is_file() else ""]
+    if not it.get("fork") or not it.get("version") or not is_vb(st, it):
+        return out
+    F, v = st.fork(it["fork"]), it["version"]
+    dirs = [pathlib.Path(F["dir"]), pathlib.Path(F["dir"]) / "build/fork-branches" / v]
+    with contextlib.suppress(Exception):
+        dirs.insert(0, pathlib.Path(vco(st, it["fork"], v)))
+    seen, found = set(), []
+    for d in dirs:
+        w = d / "build" / f"mc{v}" / "fork-port"
+        for f in sorted(w.rglob("ci-gates*.log")) if w.is_dir() else []:
+            with contextlib.suppress(OSError):
+                if f.resolve() not in seen and f.stat().st_mtime >= since - 1:
+                    seen.add(f.resolve())
+                    found.append((f.stat().st_mtime, f))
+    for _m, f in sorted(found):
+        with contextlib.suppress(OSError):
+            out.append(f.read_text(encoding="utf-8", errors="replace"))
+    return out
+
+
+def diagnosis(it):
+    """A blocked step's diagnosis (#363 item 4): the failing step and its first error, when a Gate B failure gave one."""
+    gb = (it.get("result") or {}).get("gate_b")
+    return f"step `{it['step']}`" + (f", first error (Gate B): {gb['signature'][:240]}" if gb else "")
 
 
 # ---------------------------------------------------------------- the commands
@@ -5605,6 +5699,7 @@ FOLLOW_HEARTBEAT = 1800   # `drive --follow` names the jobs still out this often
 
 
 _SEEN_SUMMARY = {}
+_REFUSED_SUMMARY = {}       # summary path -> (size, mtime) that `record` refused: waits for its worker's rewrite
 
 
 def auto_record(state, out=print):
@@ -5631,10 +5726,17 @@ def auto_record(state, out=print):
                     continue        # a worker that appends its blocking:/fixed: lines a little later is not cut short
                 if parse_summary(text)["status"]:
                     due.append((jid, sp))
+    n = 0
     for jid, sp in due:
-        cmd_record(argparse.Namespace(id=jid, status=None, summary=str(sp), state=state), out)
+        stamp = (sp.stat().st_size, sp.stat().st_mtime)
+        if _REFUSED_SUMMARY.get(str(sp)) == stamp:
+            continue        # refused (a `finding:` line #371) and not rewritten since: said once, not every pass
+        if cmd_record(argparse.Namespace(id=jid, status=None, summary=str(sp), state=state), out) == 1:
+            _REFUSED_SUMMARY[str(sp)] = stamp
+        else:
+            n += 1
         sys.stdout.flush()
-    return len(due)
+    return n
 
 
 def end_children(rdir):
@@ -5820,6 +5922,15 @@ def parse_summary(text):
     return res
 
 
+def finding_problems(findings):
+    """[(n, problem)] for a summary's `finding:` lines (parse_summary's findings, n from 1) that known-issues.py add
+    would refuse -- its own vocabulary (known-issues.py finding_problems), one entry per field that is wrong."""
+    ki = mod("ki")
+    return [(n, why) for n, fd in enumerate(findings, 1)
+            for why in (["the line is not one JSON object"] if isinstance(fd, dict) and "invalid" in fd
+                        else ki.finding_problems(fd))]
+
+
 POST_GATE = ("depgate", "freeze", "pr", "ci")
 
 
@@ -5954,6 +6065,14 @@ def cmd_record(a, out=print):
             out(f"round: {a.id}: {it['id']} is a {it['kind']} item, {it['status']}: only a job that is out is recorded "
                 "(a tool step runs again with `retry`)")
             return 2
+        bad = finding_problems(parsed.get("findings") or [])
+        if bad:       # #371: refused now, while its worker can fix the line -- never at the ledger step, and lost
+            out(f"round: {a.id}: NOT recorded -- {len(bad)} `finding:` line(s) known-issues.py add would refuse:")
+            for n_, why in bad:
+                out(f"  finding {n_}: {why}")
+            out(f"round: fix those lines in {a.summary} (the rubric's values: known-issues.py add --help) and record it "
+                "again; the job stays out")
+            return 1
         # the outcome replaces the last one wholesale: a retried job's old blocking / fixed lines never survive it
         res = {"blocking": parsed["blocking"], "fixed": parsed["fixed"], "commits": parsed["commits"],
                "summary": str(a.summary or "")}
@@ -5994,8 +6113,9 @@ def cmd_record(a, out=print):
                                           if (x.get("result") or {}).pop("waived", None) else "")
                                          + f"runs again: {a.id} may have changed the code it gated")
             else:
-                finish(st, it, "blocked" if status == "blocked" or it["fixes"] >= MAX_FIX else "failed",
-                       f"{a.id}: {status}" + (f": {parsed['why']}" if parsed.get("why") else ""))
+                done_ = "blocked" if status == "blocked" or it["fixes"] >= MAX_FIX else "failed"
+                finish(st, it, done_, f"{a.id}: {status}" + (f" -- {diagnosis(it)}" if done_ == "blocked" and (
+                    it.get("result") or {}).get("gate_b") else "") + (f": {parsed['why']}" if parsed.get("why") else ""))
         elif it["step"] == "lowest":
             # fail soft: a check that could not finish leaves the fixes where the plan put them; nothing waits on it
             moved = record_lowest(st, it, parsed["lowest"]) if status == "ok" else []
@@ -6125,6 +6245,8 @@ def cmd_status(a, out=print):
                     res.append(r["tag"])
                 if x["status"] == "blocked":
                     res.append(f"BLOCKED {x['step']}: {(x.get('note') or '')[:120]}")
+                    if r.get("gate_b") and r["gate_b"]["signature"][:60] not in (x.get("note") or "")[:120]:
+                        res.append(f"first error (Gate B): {r['gate_b']['signature'][:160]}")
                 if x["step"] == "ledger":        # what the ledger step closed, never a job's claim
                     res += [f"disproved {d_['id']} at {d_['version']} ({d_['kind']})" for d_ in r.get("disproved", [])]
             line = f"| {f or '(round)'} | {v} | {steps} | {'; '.join(res)} |" if a.markdown else \
@@ -8153,6 +8275,123 @@ def self_check_kit_pin(expect):
             G.update(keep)
 
 
+def self_check_gate_b_and_findings(expect):
+    """#364 and #371, on a single-version fork and on a version branch alike: a failed step's first Gate B failure (from
+    its own log, or a version branch's fork-port ci-gates log) is kept on the item, handed to the next fixer as fenced
+    data with the rule to run Gate B before `RESULT: ok`, and named in the blocked note and the status line; and
+    `record` refuses a summary whose `finding:` line has prose in a rubric field (non-zero, the job stays out), naming
+    the field and the values allowed, and records it once fixed."""
+    global PUBLISH
+    saved, keep_pub = TOOL_IMPL.get("gates"), PUBLISH
+    PUBLISH = False
+    sig = "java.lang.NullPointerException: Components not bound yet"
+    gate_out = ("[ci-gates] Gate A -- the jar builds: PASS\nGATE B FAILED:\n" + sig + "\n"
+                "at TRANSFORMER/examplemod@1.0/com.example.mod.ExampleMod.commonSetup(ExampleMod.java:42)\n"
+                "[ci-gates] Gate B -- headless server loads the mod, GameTests: FAIL " + sig + "\n")
+    try:
+        for kind_ in ("single", "branches"):
+            with tempfile.TemporaryDirectory() as fd:
+                fd = pathlib.Path(fd)
+                sp = fd / "round" / "STATE.json"
+                sp.parent.mkdir(parents=True)
+                ver_ = "1.21.4" if kind_ == "branches" else "1.21.1"
+                fk_ = {"o/ex": {"name": "ex", "kind": kind_, "base": "1.21.1", "head": "neoforge-1.21.1", "dir": str(fd),
+                                "versions": ["1.21.4"] if kind_ == "branches" else []}}
+                mk_ = lambda step_, kind, status: {
+                    "id": f"ex@{ver_}:{step_}", "fork": "o/ex", "version": ver_, "step": step_, "arg": None, "kind": kind,
+                    "deps": [], "dirs": [f"o/ex#{ver_}"], "status": status, "fixes": 0, "extra": {}, "result": {},
+                    "phase": "overhead", "lock": False}
+                sp.write_text(json.dumps({"round_dir": str(fd), "forks": fk_, "data": {"allow": []}, "frozen": "f.json",
+                                          "date": "2026-12-02", "items": [mk_("gates", "tool", "running"),
+                                                                         mk_("review", "agent", "running")]}),
+                              encoding="utf-8")
+
+                def gates_(st_, it_, log_):
+                    if kind_ == "branches":       # fork-port.py's ci-gates log under the version's checkout
+                        w_ = fd / "build" / f"mc{ver_}" / "fork-port"
+                        w_.mkdir(parents=True, exist_ok=True)
+                        (w_ / "ci-gates.log").write_text(gate_out, encoding="utf-8")
+                        pathlib.Path(log_).write_text("fork-port.py exit 1: gates red\n", encoding="utf-8")
+                    else:                         # a single-version fork's ci-gates.py prints into the step's log
+                        with open(log_, "a", encoding="utf-8") as fh_:
+                            fh_.write(gate_out)
+                    raise StepError("ci-gates.py exit 1: Gate B red")
+                TOOL_IMPL["gates"] = gates_
+                gid = f"ex@{ver_}:gates"
+                run_tool(str(sp), gid)
+                with State.tx(sp, write=False) as st:
+                    it = st.item(gid)
+                    gb = (it.get("result") or {}).get("gate_b") or {}
+                    ftext = job_text(st, it, fixing=True)
+                fence_ = ftext.split(UNTRUSTED, 1)[-1]
+                expect(gb.get("signature") == sig and "ExampleMod.commonSetup" in "\n".join(gb.get("excerpt") or [])
+                       and not any("[ci-gates]" in x_ for x_ in gb.get("excerpt") or []),
+                       f"{kind_}: a failed step's first Gate B failure is kept on the item: {gb}")
+                expect(re.search(FENCE + r"text\n" + re.escape(sig) + r"\nat [^`]*commonSetup[^`]*\n" + FENCE, fence_)
+                       and "Before `RESULT: ok`, run Gate B on your fix" in ftext and "round.py'} gate" not in ftext
+                       and f"gate --state {sp}" in ftext
+                       and (("fork-port.py --repo" in ftext) if kind_ == "branches" else ("ci-gates.py --repo" in ftext)),
+                       f"{kind_}: the next fixer gets the Gate B failure as fenced data and the rule to run Gate B: {ftext}")
+                with State.tx(sp) as st:
+                    st.item(gid).update(status="running", fixes=MAX_FIX)
+                run_tool(str(sp), gid)
+                with State.tx(sp, write=False) as st:
+                    it = st.item(gid)
+                rc_, so_ = _q(cmd_status, argparse.Namespace(state=str(sp), json=False, markdown=True))
+                expect(it["status"] == "blocked" and f"step `gates`, first error (Gate B): {sig}" in it["note"]
+                       and f"BLOCKED gates: failed again after {MAX_FIX} fixer(s) -- step `gates`" in so_,
+                       f"{kind_}: a blocked step names the failing step and its first error: {it['note']} / {so_}")
+                with State.tx(sp) as st:          # a later failure with no Gate B in it drops the old one
+                    st.item(gid).update(status="running", fixes=0)
+                TOOL_IMPL["gates"] = lambda st_, it_, log_: (_ for _ in ()).throw(StepError("compile red"))
+                if kind_ == "branches":
+                    (fd / "build" / f"mc{ver_}" / "fork-port" / "ci-gates.log").unlink()
+                run_tool(str(sp), gid)
+                with State.tx(sp, write=False) as st:
+                    it = st.item(gid)
+                    expect("gate_b" not in it["result"] and "Gate B (the headless" not in job_text(st, it, fixing=True),
+                           f"{kind_}: an earlier run's Gate B failure never stands for a later result: {it['result']}")
+                # #371: a `finding:` line with prose in a rubric field is refused when the summary is recorded
+                rid, summ = f"ex@{ver_}:review", fd / "round" / "summaries" / f"ex@{ver_}_review.md"
+                summ.parent.mkdir(parents=True, exist_ok=True)
+                good = {"title": "the config screen crashes", "failure": "crash", "visibility": "common",
+                        "reach": "feature", "workaround": "no", "lowest": ver_}
+                bad = dict(good, visibility="whenever the player opens the config screen")
+                summ.write_text("RESULT: ok\nnot_ok: 0\nfinding: " + json.dumps(bad) + "\n", encoding="utf-8")
+                rc1, o1 = _q(cmd_record, argparse.Namespace(id=job_id({"id": rid}), status=None, summary=str(summ),
+                                                           state=str(sp)))
+                with State.tx(sp, write=False) as st:
+                    st1 = st.item(rid)["status"]
+                expect(rc1 == 1 and st1 == "running" and "NOT recorded" in o1 and "finding 1: visibility: " in o1
+                       and "always, common, rare, invisible" in o1 and "recorded ok" not in o1,
+                       f"{kind_}: record refuses prose in a finding's rubric field, the job stays out: {rc1} {st1} {o1}")
+                if mod("fb").reuse_on():          # drive --follow: said once, not again until the summary changes
+                    summ.write_text("RESULT: ok\nfinding: " + json.dumps(bad) + f"\n{SUMMARY_END}\n", encoding="utf-8")
+                    said = []
+                    n1, n2 = auto_record(str(sp), said.append), auto_record(str(sp), said.append)
+                    with State.tx(sp, write=False) as st:
+                        st1 = st.item(rid)["status"]
+                    expect(n1 == n2 == 0 and st1 == "running" and sum("NOT recorded" in x_ for x_ in said) == 1,
+                           f"{kind_}: drive --follow refuses the summary once and waits for its rewrite: {said}")
+                summ.write_text("RESULT: ok\nnot_ok: 0\nfinding: " + json.dumps(good) + "\n", encoding="utf-8")
+                rc2, o2 = _q(cmd_record, argparse.Namespace(id=job_id({"id": rid}), status=None, summary=str(summ),
+                                                           state=str(sp)))
+                with State.tx(sp, write=False) as st:
+                    it = st.item(rid)
+                expect(rc2 == 0 and it["status"] == "ok" and it["result"].get("findings") == [good],
+                       f"{kind_}: the fixed finding is recorded: {rc2} {o2} {it}")
+    finally:
+        PUBLISH = keep_pub
+        TOOL_IMPL.pop("gates", None) if saved is None else TOOL_IMPL.__setitem__("gates", saved)
+
+
+def _q(fn, a):
+    """Run a command quietly -> (exit code, what it said)."""
+    buf = []
+    rc = fn(a, out=lambda *x: buf.append(" ".join(str(y) for y in x)))
+    return rc, "\n".join(buf)
+
+
 def self_check_narrowed_guard(expect):
     """#339, both kinds of fork: a round whose gates narrow Gate B (a -Pshard= or -Pgametests= in gate-gradle-args.txt)
     blocks unless the version's Port CI workflow backs its release with the release gate; with the gate it goes on; with
@@ -9185,6 +9424,7 @@ def self_check():
     self_check_narrowed_guard(expect)
     self_check_post_merge(expect)
     self_check_owned_round(expect)
+    self_check_gate_b_and_findings(expect)
     self_check_kit_pin(expect)
     self_check_multimod(expect)
     self_check_release_path(expect)

@@ -507,6 +507,13 @@ in ladder order, the library before its dependents) and runs every mechanical st
 full gate run per version (one at a time on the machine), PRs, CI waits, merges, release dispatch, records, cost marks
 -- while the session only starts a fresh subagent for each job it prints (the authors' code, the selected fixes, the
 fresh review, the fixer, the re-check, a fixer for a step that failed, the close) and records its short summary.
+`record` refuses a summary whose `finding:` line has a value outside the known-issues rubric -- it names the field
+and the values `known-issues.py add` takes, exits 1 and leaves the job out, so its worker fixes the line (a finding
+refused only at the ledger step was lost). A fixer for a failed step is handed that run's first Gate B failure when
+there is one (the signature `tools/gate-loop.py` gives it: the first fatal error, never a shutdown thread's side
+effect, then the mod's frames, as fenced data); a fixer of a step whose gate includes Gate B (the gates, a merge-up, a
+resync; not on a `gates: ci` fork) runs Gate B through `round.py gate` before it reports done; and a step blocked
+after its two fixers names the step and that first error in its note and in `round.py status`. Both kinds of fork alike.
 On a version branch whose merge-up changed nothing it ships (only records, the workflow, docs, or Java comments), the
 driver pushes the merge and skips that version's review, gates, PR and release, still waiting for CI when the workflow
 changed; a version whose only changes are ones a fresh review already passed lower down, file for file
