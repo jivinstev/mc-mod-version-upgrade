@@ -1749,8 +1749,11 @@ class Run:
                             f"(recorded in DEPS.md; {self.t} is then not done until it is re-resolved with --port-release)"]}
 
     def mods(self):
-        """The mod folders of a repository of several mods (fork-branches.py mod_dirs), [] for one mod at the root."""
-        return self.fb.mod_dirs(self.repo)
+        """The mod folders of a repository of several mods (fork-branches.py mod_dirs), [] for one mod at the root -- less
+        a mod this version leaves off (.port/<t>/mods-off.txt, tools/fork-kind.py mods_off): never measured, compiled,
+        audited or gated at t."""
+        off = self.fb.fork_kind().mods_off(self.repo, self.t, None)
+        return [m for m in self.fb.mod_dirs(self.repo) if m not in off]
 
     def measure_one(self, tasks, log, full, cwd=None):
         """Compile `tasks` (in mod folder cwd, else the root) into log; -> count(log)."""

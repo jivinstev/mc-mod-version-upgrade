@@ -3604,7 +3604,9 @@ def depgate_ci(st, it, dep, v, log):
     git(dep["dir"], "fetch", "-q", "origin", br, check=True)
     # each of the dependent's Port CI workflows (one per mod in a repository of several) that pins this library is
     # dispatched against the candidate, one after another; every one must carry dep_override
-    wfs = [(n_, p_, wf_text(dep["dir"], p_, f"origin/{br}")) for n_, p_ in port_ci_wfs(dep["dir"], f"origin/{br}")]
+    off = mod("fk").mods_off(dep["dir"], v, f"origin/{br}") if br == f"neoforge-{v}" else {}
+    wfs = [(n_, p_, wf_text(dep["dir"], p_, f"origin/{br}")) for n_, p_ in port_ci_wfs(dep["dir"], f"origin/{br}")
+           if n_ not in off]                # a mod the version leaves off (mods-off.txt) is no dependent there
     if not wfs or not all(ci_record(text=t_) for _n, _p, t_ in wfs):
         return None                         # the dependent's workflow predates dep_override: the local dependent gate
     per = [(n_, p_, {ga: p for ga, p in mod("ld").port_deps(t_).items() if p["repo"].lower() == lib_slug.lower()})
@@ -3737,7 +3739,8 @@ def depgate_head(st, it, lib, dep, v, lco, jars, log, br=None):
         shutil.rmtree(work, ignore_errors=True)
     git(dep["dir"], "worktree", "add", "-q", "--detach", str(work), f"origin/{br}", check=True)
     try:
-        wfs = [wf_text(work, p_) for _n, p_ in port_ci_wfs(work)]
+        off = mod("fk").mods_off(work, v, None) if br == f"neoforge-{v}" else {}
+        wfs = [wf_text(work, p_) for n_, p_ in port_ci_wfs(work) if n_ not in off]
         wf = "\n".join(wfs)
         pins = {ga: p for t_ in wfs for ga, p in mod("ld").port_deps(t_).items() if p["repo"].lower() == it["fork"].lower()}
         if not pins:
@@ -3789,6 +3792,9 @@ def local_layout(d, ref):
     folders with no root build that the local route cannot gate one by one: it does not support the layout)."""
     top = set(git(d, "ls-tree", "--name-only", ref).stdout.split())
     mods = [] if top & set(ROOT_BUILD_FILES) else mod("fb").mod_dirs(d, ref)
+    v_ = re.sub(r"^(?:origin/)?neoforge-", "", ref) if re.match(r"^(?:origin/)?neoforge-", ref) else None
+    off = mod("fk").mods_off(d, v_, ref) if v_ else {}
+    mods = [m_ for m_ in mods if m_ not in off]     # a mod the version leaves off (mods-off.txt) is never gated there
     if not mods:                            # a root build, or no mod folder: fork-port's run, as it always was
         return "root"
     built = set()                           # the folders the mods' Port CI workflows build (their --mod-dir)
@@ -7861,6 +7867,28 @@ def self_check_narrowed_guard(expect):
             G.update(keep)
 
 
+def self_check_rung_on(expect):
+    """#365: a ticked "turn back on" box (weekly-plan.py rung_rows, read-plan's dep_bumps with rung-off.py on as its
+    command) gives that version a segment like any bump: its re-pin step runs the command, and the version's review,
+    gates, PR, CI, merge and release follow -- nothing ships ungated. No other version gets work from it."""
+    cmd = "python3 mmvu/tools/rung-off.py on --repo '<checkout of neoforge-26.3>' --target 26.3 --mod examplezeta"
+    fz = {"schema": 1, "issue": 1, "repo": "o/mods", "grades": [], "decisions": [],
+          "forks": [{"repo": "o/mods", "head": "neoforge-1.21.8", "take_authors": False, "head_cascade": False,
+                     "selected": [], "fixes": [], "cascade": {"range": "neoforge-1.21.8..26.3", "decisions": []},
+                     "dep_bumps": [{"id": "R1", "mc": "26.3", "ga": "mods-off:examplezeta", "from": "off", "to": "on",
+                                    "command": cmd}]}]}
+    F = {"o/mods": {"dir": ".", "name": "mods", "kind": "branches", "head": "neoforge-1.21.8", "base": "1.21.8",
+                    "versions": ["26.2", "26.3"]}}
+    q = build_queue(fz, {"forks": [{"repo": "o/mods"}]}, F, "2026-12-09")
+    at = lambda v: [x["step"] for x in q if x["version"] == v]
+    rp = next((x for x in q if x["step"] == "repin"), {})
+    s3 = at("26.3")
+    expect(rp.get("version") == "26.3" and rp["extra"]["bumps"][0]["command"] == cmd
+           and all(s_ in s3 for s_ in ("mergeup", "repin", "review", "gates", "pr", "ci", "merge", "release"))
+           and s3.index("repin") < s3.index("gates") < s3.index("release") and not at("26.2"),
+           f"#365: the rung's version re-pins (rung-off.py on), then is reviewed, gated and released; 26.2 untouched: {q}")
+
+
 def self_check_bump(expect):
     """An OWNED fork's release bump (weekly-plan.py install --release-bump): the queue puts `bump` between setup and the
     authors' take only when the fork has one; the step needs merge-fork-prs and the fork's automerge; on a local origin
@@ -8048,6 +8076,18 @@ def self_check_depgate_waiver_fence(expect):
                and local_layout(bare, "HEAD") is None,
                f"#356: the local route's layouts: a root build, mod folders each with a build and a workflow, neither: "
                f"{local_layout(root, 'HEAD')} {local_layout(mods, 'HEAD')} {local_layout(bare, 'HEAD')}")
+        # #365: a mod the version leaves off (.port/<v>/mods-off.txt) has no workflow there and is no reason to block
+        offm = repo("offm", {"gradle.properties": "minecraft_version=1.21.11\n",
+                             "alpha/gradle.properties": "mod_id=examplealpha\n", "alpha/settings.gradle": "",
+                             "beta/gradle.properties": "mod_id=examplebeta\n", "beta/build.gradle": "",
+                             ".github/workflows/port-ci-alpha.yml": mod_wf("alpha"),
+                             ".port/1.21.11/branch.properties": "minecraft_version=1.21.11\n"}, "neoforge-1.21.11")
+        before = local_layout(offm, "neoforge-1.21.11")
+        (offm / ".port/1.21.11/mods-off.txt").write_text("beta until modrinth:some-pack  # no build\n", encoding="utf-8")
+        git(offm, "add", "-A"); git(offm, "commit", "-qm", "beta off", check=True)
+        expect(before is None and local_layout(offm, "neoforge-1.21.11") == "mods",
+               f"#365: a mod off at the version is left out of the local dependent gate's layout (it was Blocked): "
+               f"{before} {local_layout(offm, 'neoforge-1.21.11')}")
 
         # t_depgate on a version-branch dependent: "mods" goes to the per-mod route on that version branch, an
         # unsupported layout is a plain Blocked on the local route (no fixer); a root build keeps fork-port's run
@@ -8774,6 +8814,7 @@ def self_check():
     self_check_multimod(expect)
     self_check_repin_several(expect)
     self_check_mod_records(expect)
+    self_check_rung_on(expect)
     # a version branch's gate run fixes nothing (weekly round 2026-10-21: a gate re-run with the default budget started
     # the file loop and rewrote unrelated files); the single-version route's commands (sv_gate_cmds) are not this one
     gc_ = [str(x) for x in gate_run_cmd("co", "1.21.4", "measure", "frozen.json", "--allow-undone-library")]

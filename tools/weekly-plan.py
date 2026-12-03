@@ -1308,6 +1308,41 @@ def fork_dropped(f, fb, ld):
     return out
 
 
+def ro_mod():
+    import importlib.util
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("rung_off_wp", TOOLS / "rung-off.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+SAFE_ID = re.compile(r"^[A-Za-z0-9.+:-]+$")
+
+
+def rung_rows(clone, lk=None, first=1):
+    """(rows, off): the mods a version branch leaves off until upstream builds exist (.port/<v>/mods-off.txt,
+    tools/rung-off.py status). Each one whose every artefact now has a build for the version is a "turn back on" row
+    (rung: True; ticked by default unless a build is an alpha/beta), its command tools/rung-off.py on; every other off
+    mod is listed in `off` with what it waits on. A single-version fork has none (rung-off reads version branches only)."""
+    rows_, bad = ro_mod().status(clone, get=(lk or {}).get("get"))
+    rows, off = [], []
+    for r in rows_:
+        if r["status"] == "ready" and SAFE_ID.match(r["mod"]) and SAFE_ID.match(r["mc"]):
+            pre = sorted({b["channel"] for b in r["builds"].values() if b.get("channel") != "release"})
+            rows.append({"id": f"R{first + len(rows)}", "mc": r["mc"], "ga": f"mods-off:{r['mod']}", "from": "off",
+                         "to": "on", "rung": True, "mod": r["mod"], "from_name": "off",
+                         "to_name": "; ".join(f"{k} {b['version']}" for k, b in sorted(r["builds"].items())),
+                         "channel": pre[-1] if pre else "release", "default": not pre,
+                         "why": f"a build is {' and '.join(pre)}: the gates then test a pre-release" if pre else ""})
+        else:
+            off.append({"mc": r["mc"], "mod": r["mod"], "status": r["status"], "missing": r["missing"],
+                        "error": r["error"], "reason": r["why"]})
+    off += [{"mc": b["mc"], "mod": "?", "status": "unreadable", "missing": [], "error": b["error"], "reason": ""}
+            for b in bad]
+    return rows, off
+
+
 def step_deps(work, lk=None):
     """Each fork: every pinned CurseForge/Modrinth dependency with a newer compatible build, per Minecraft version it
     builds, and every dependency a version branch dropped that has a build for it now (an unticked "restore" box)
@@ -1329,6 +1364,14 @@ def step_deps(work, lk=None):
                 rl = {}
             for r in f["dep_updates"]["rows"]:
                 r["role"] = (rl.get(r["mc"]) or {}).get(r["ga"])
+            try:                        # the mods a version branch leaves off until upstream builds exist (#365)
+                rr, off = rung_rows(f["clone"], lk, 1)
+            except Exception as e:      # noqa: BLE001 -- fail soft: said, the plan goes on
+                rr, off = [], [{"mc": "?", "mod": "?", "status": "unknown", "missing": [], "error": str(e)[:200],
+                                "reason": ""}]
+            f["dep_updates"]["rows"] += rr
+            if off:
+                f["dep_updates"]["off"] = off
         except Exception as e:          # noqa: BLE001 -- fail soft: the plan goes on, the section says so
             f["dep_updates"] = {"rows": [], "checked": 0,
                                 "unchecked": [{"mc": "?", "ga": "*", "coord": "", "why": f"the pins could not be read ({e})"}]}
@@ -2380,6 +2423,45 @@ def self_check():
         except Fail:
             pass
         expect(len(issues) == n_before, "no half-finished issue is opened")
+    # MODS OFF UNTIL UPSTREAM BUILDS (#365): a version branch's .port/<v>/mods-off.txt re-checked every week -- a mod whose
+    # artefacts all have a build is a ticked "turn back on" row (a beta: unticked), one still waiting is listed; a
+    # single-version fork (no .port/<v>/branch.properties) reads none and makes no lookup (P2)
+    with tempfile.TemporaryDirectory() as d:
+        for kind in ("branches", "single"):
+            r = pathlib.Path(d) / kind
+            r.mkdir()
+            g = lambda *a_: subprocess.run(["git", "-C", str(r), *a_], capture_output=True, text=True, encoding="utf-8",
+                                           check=True)
+            g("init", "-q", "-b", "neoforge-26.3"); g("config", "user.email", "t@example.invalid"); g("config", "user.name", "t")
+            (r / "gradle.properties").write_text("org.gradle.jvmargs=-Xmx2G\n", encoding="utf-8")
+            for n in ("alpha", "zeta", "beta"):
+                (r / n).mkdir()
+                (r / n / "gradle.properties").write_text(f"mod_id=example{n}\nminecraft_version=26.3\n", encoding="utf-8")
+            (r / ".port/26.3").mkdir(parents=True)
+            if kind == "branches":
+                (r / ".port/26.3/branch.properties").write_text("minecraft_version=26.3\n", encoding="utf-8")
+            (r / ".port/26.3/mods-off.txt").write_text(
+                "zeta until modrinth:ready-pack@datapack  # upstream\nalpha until modrinth:no-build\n"
+                "beta until modrinth:beta-pack\n", encoding="utf-8")
+            g("add", "-A"); g("commit", "-qm", "three mods off at 26.3")
+        calls = []
+
+        def fake(url):
+            calls.append(url)
+            def v(typ):
+                return [{"id": "x", "version_number": "2.0", "version_type": typ, "game_versions": ["26.3"],
+                         "loaders": ["datapack", "neoforge"], "date_published": "2026-12-01",
+                         "files": [{"primary": True, "url": "https://cdn.modrinth.com/data/A/versions/x/p.zip",
+                                    "filename": "p.zip", "size": 1, "hashes": {"sha1": "a" * 40}}]}]
+            return json.dumps(v("release") if "/ready-pack/" in url else v("beta") if "/beta-pack/" in url else [])
+        rows, off = rung_rows(pathlib.Path(d) / "branches", {"get": fake})
+        expect([(x["id"], x["ga"], x["default"], x["mc"]) for x in rows]
+               == [("R1", "mods-off:zeta", True, "26.3"), ("R2", "mods-off:beta", False, "26.3")]
+               and [(o["mod"], o["status"], o["missing"]) for o in off] == [("alpha", "waiting", ["modrinth:no-build"])],
+               f"rung rows: a ready mod ticked, a beta one not, the waiting one listed: {rows} {off}")
+        calls.clear()
+        expect(rung_rows(pathlib.Path(d) / "single", {"get": fake}) == ([], []) and not calls,
+               "single-version: no rung row, no lookup")
     took = time.monotonic() - t0
     for b in bad:
         print("FAIL:", b)

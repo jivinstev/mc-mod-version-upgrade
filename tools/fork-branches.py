@@ -282,7 +282,8 @@ def mod_records(root, t):
     version's."""
     if not (rec_dir(root, t) / BRANCH_PROPS).is_file():
         return []
-    return [(m, rec_dir(root, t) / m) for m in mod_dirs(root)]
+    off = fork_kind().mods_off(root, t, None)        # a mod t leaves off (mods-off.txt) has no record to judge at t
+    return [(m, rec_dir(root, t) / m) for m in mod_dirs(root) if m not in off]
 
 
 def info(root, t):
@@ -5088,7 +5089,9 @@ def ci_mods_args(repo, t, kit_version=None):
     port_ci_workflows) read back (its --mod-dir, --tag-name, --also-path and pins), remapped by remap_ci_args with the
     mod_id of its folder's gradle.properties at the version branch, `--branch neoforge-<t>`. [] for a one-mod branch
     (ci_args is its command, as it always was). ValueError when the port branch has no workflow per mod, or a mod's
-    workflow names no --mod-dir or its folder no mod_id."""
+    workflow names no --mod-dir or its folder no mod_id. A mod version t leaves off (.port/<t>/mods-off.txt,
+    tools/fork-kind.py mods_off) gets no command: its workflow is never rendered at t (`ci --run` removes one that is
+    there) until the line goes (tools/rung-off.py on)."""
     t_ref = fresh_branch(repo, branch_name(t))
     if not t_ref or not mod_dirs(repo, t_ref):
         return []
@@ -5102,7 +5105,10 @@ def ci_mods_args(repo, t, kit_version=None):
         raise ValueError(f"{branch_name(t)} holds several mods ({', '.join(mod_dirs(repo, t_ref))}), but the port branch "
                          f"{port} has no Port CI workflow per mod (port-ci.py --mod-dir DIR, once per mod, installs them)")
     out = []
+    off = fk.mods_off(repo, t, t_ref)
     for name, path in wfs:
+        if name in off:
+            continue
         try:
             rec = pc.recover_args(fk.workflow_text(repo, path, port_ref))
         except SystemExit as e:
@@ -5228,8 +5234,11 @@ def workflows_not_own(repo, t, ref=None):
     if mod_dirs(repo, ref):
         port = parse_props(reader_of_ref(repo, ref)(f"{REC}/{t}/{BRANCH_PROPS}")).get("port_branch")
         port_ref = fresh_branch(repo, port) if port else None
-        want = {p for n, p in (fk.port_ci_workflows(repo, port_ref) if port_ref else []) if n}
+        off = fk.mods_off(repo, t, ref)         # a mod t leaves off (mods-off.txt): no workflow at t is its own state
+        want = {p for n, p in (fk.port_ci_workflows(repo, port_ref) if port_ref else []) if n and n not in off}
         out += [f"{p}: missing (the port branch {port} has it)" for p in sorted(want - {p for _n, p in have})]
+        out += [f"{p}: {n} is off at {t} (.port/{t}/{fk.MODS_OFF}), but its workflow is still here (ci --run removes it)"
+                for n, p in have if n in off]
     return out
 
 
@@ -5547,11 +5556,18 @@ def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_ta
     work, why = worktree_for(repo, t)
     if work is None:
         say(f"fork-branches: {why}"); return 2
+    rc = 0
     for _name, margs in mods or [("", args)]:
         rc = (runner or (lambda c: subprocess.run(c).returncode))(
             [sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(work), *margs])
         if rc:
             break
+    fk = fork_kind()
+    gone = [p_ for n_, p_ in fk.port_ci_workflows(work) if n_ and n_ in fk.mods_off(work, t, None)] if rc == 0 else []
+    if gone:                            # a mod t leaves off: its workflow is not t's (mods-off.txt), removed and committed
+        git(work, "rm", "-q", "--", *gone)
+        git(work, "commit", "-q", "-m", f"Port CI: no workflow for {', '.join(gone)} at {t} (off: .port/{t}/{fk.MODS_OFF})")
+        say(f"fork-branches: {branch_name(t)}: removed {', '.join(gone)} (off at {t}: .port/{t}/{fk.MODS_OFF})")
     if rc == 0:
         say(f"fork-branches: committed on {branch_name(t)} in {work}; nothing pushed: git push origin {branch_name(t)}")
     return rc
@@ -6117,6 +6133,56 @@ def _check_push_advice(expect):
     expect("git push origin neoforge-1.21.3:keep-current/<date>-1.21.3" in rnd and "open its PR into neoforge-1.21.3" in rnd
            and "then neoforge-1.21.4 the same way" in rnd and "nothing was pushed: git push" not in rnd,
            f"in a round the advice is the keep-current PR, never a direct push: {rnd}")
+
+
+def _check_mods_off(expect):
+    """A mod a version branch leaves off (.port/<t>/mods-off.txt, #365): `ci` renders no workflow for it at t and --run
+    removes the one there; ci-check neither calls it missing nor stays quiet about a leftover; its gate record is not
+    asked for at t (mod_records); the line deleted, the next `ci --run` renders it again (tools/rung-off.py on)."""
+    ld = load("layer_deps_fb", "layer-deps.py")
+    with tempfile.TemporaryDirectory() as d:
+        r = pathlib.Path(d) / "multi"
+        r.mkdir()
+        g = lambda *a: git(r, *a, check=True)
+        g("init", "-q", "-b", "neoforge-1.21.1"); g("config", "user.email", "t@example.invalid"); g("config", "user.name", "t")
+        ld.several_mods_fixture(r, "1.21.1")
+        g("add", "-A"); g("commit", "-qm", "two mods at 1.21.1")
+        g("checkout", "-q", "-b", "neoforge-1.21.4")
+        for n in ("alpha", "zeta"):
+            f = r / n / "gradle.properties"
+            f.write_text(f.read_text(encoding="utf-8").replace("minecraft_version=1.21.1", "minecraft_version=1.21.4"),
+                         encoding="utf-8")
+        (r / ".port/1.21.4").mkdir(parents=True)
+        (r / f".port/1.21.4/{BRANCH_PROPS}").write_text("parent=neoforge-1.21.1\nport_branch=neoforge-1.21.1\n",
+                                                         encoding="utf-8")
+        (r / ".port/1.21.4/mods-off.txt").write_text("zeta until modrinth:some-pack@datapack  # no 1.21.4 build yet\n",
+                                                     encoding="utf-8")
+        g("add", "-A"); g("commit", "-qm", "1.21.4, zeta off")
+        g("checkout", "-q", "neoforge-1.21.1")
+        names = lambda: [n for n, _a in ci_mods_args(r, "1.21.4")]
+        expect(names() == ["alpha"], f"ci: no command for the mod 1.21.4 leaves off: {names()}")
+        nl = [l for l in ci_check(r, ["1.21.4"], kit_version=False) if "WARNING" in l]
+        expect(len(nl) == 1 and "port-ci-zeta.yml: zeta is off at 1.21.4" in nl[0] and "missing" not in nl[0],
+               f"ci-check: the off mod's leftover workflow named, never called missing: {nl}")
+        said, ran = [], []
+        rc = ci(r, "1.21.4", None, run=True, say=said.append, kit_version=7, tags_of=lambda s_: [],
+                runner=lambda c: (ran.append(c), 0)[1])
+        have = git(r, "ls-tree", "--name-only", "neoforge-1.21.4", ".github/workflows/").stdout.split()
+        expect(rc == 0 and len(ran) == 1 and ".github/workflows/port-ci-zeta.yml" not in have
+               and ".github/workflows/port-ci-alpha.yml" in have and any("removed" in l for l in said),
+               f"ci --run: alpha rendered, zeta's workflow removed and committed at 1.21.4: {said} {have}")
+        left = [l for l in ci_check(r, ["1.21.4"], kit_version=False) if "WARNING" in l and "zeta" in l]
+        expect(not left, f"ci-check: nothing said of the off mod once it has no workflow at 1.21.4: {left}")
+        expect(git(r, "ls-tree", "--name-only", "neoforge-1.21.1", ".github/workflows/").stdout.count("port-ci-") == 2,
+               "the port branch keeps both workflows: off is 1.21.4's alone")
+        work = r / "build/fork-branches/1.21.4"
+        expect([m for m, _d in mod_records(work, "1.21.4")] == ["alpha"],
+               f"the done check asks no gate record of the off mod at 1.21.4: {mod_records(work, '1.21.4')}")
+        (work / ".port/1.21.4/mods-off.txt").write_text("# none\n", encoding="utf-8")
+        git(work, "commit", "-qam", "zeta back on", check=True)
+        nl = [l for l in ci_check(r, ["1.21.4"], kit_version=False) if "WARNING" in l]
+        expect(len(nl) == 1 and "port-ci-zeta.yml: missing (the port branch" in nl[0] and names() == ["alpha", "zeta"],
+               f"the line gone: zeta's workflow is missing again and ci renders it: {nl} {names()}")
 
 
 def _check_ci_several_mods(expect):
@@ -8679,6 +8745,7 @@ def self_check():
         _check_ci_check(expect)
         _check_ci_own_gatec(expect)
         _check_ci_several_mods(expect)
+        _check_mods_off(expect)
         _check_cascade_mod_workflows(expect)
         _check_change_reviews(expect)
         _check_release_gate_record(expect)

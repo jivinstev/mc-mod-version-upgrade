@@ -557,6 +557,9 @@ grep -q 'self-check: OK' <<<"$out" && ok "layer-deps: pinned mods resolved per t
 out="$(python3 tools/fork-kind.py --self-check 2>&1)"
 grep -q 'self-check: OK' <<<"$out" && ok "fork-kind: one port branch (and a single-branch clone of the head) is single-version; a neoforge-<v> branch with .port/<v>/branch.properties (local or origin's) makes version branches; a legacy layer branch is listed and ignored; a .multiversion/ holding only shipped-jar.txt is no layer but refused, told to move it to .port/<mc>/; the layer at HEAD is refused naming the last supporting commit" \
   || bad "fork-kind self-check: $out"
+out="$(python3 tools/rung-off.py --self-check 2>&1)"
+grep -q 'rung-off self-check: OK' <<<"$out" && ok "rung-off: a mod off at a version until upstream builds exist -- waiting, manual, unknown and ready told apart (a build for another Minecraft is none); on refuses while one waits, re-pins the mod's JSON lock with sha1 and licence checked (a changed licence stops it, nothing written), takes only its line out; a single-version fork reads no mods-off.txt and makes no lookup" \
+  || bad "rung-off self-check: $out"
 out="$(python3 tools/checkout-lock.py --self-check 2>&1)"
 grep -q 'self-check: OK' <<<"$out" && ok "checkout-lock: one run per checkout (a second refused naming the holder), the holder's child let through, a dead or unreadable lock taken over" \
   || bad "checkout-lock self-check: $out"
@@ -600,11 +603,12 @@ weekly-plan.py install --repo $LR --fork owner/examplemod@neoforge-1.21.1=https:
 round-preflight.py --fork owner/examplemod=$LR
 round.py init --frozen $T/lr-frozen.json --fork owner/examplemod=$LR --config $T/lr-config.json --round-dir $T/lr-round
 port-cost.py round-table --since 2026-01-01 --fork a=$LR
+rung-off.py check --repo $LR
 LAYERTOOLS
 after="$(cd "$LR" && find . -path ./.git -prune -o -type f -print | sort)"
 [ -z "$refused" ] && [ "$before" = "$after" ] \
-  && [ "$n" = 24 ] \
-  && ok "a .multiversion/ layer at HEAD is refused (exit 2) by all $n fork-taking tools (fork-kind, fork-port, fork-branches, ci-gates, layer-deps, layer-inventory, port-ci, port-publish, port-sync, port-upstream, port-offer, port-derive, port-provenance, port-manifest, review-metrics, manual-tests, port-ci-kit trace, audit-wiring, shipped-gate, known-issues, weekly-plan install, round-preflight, round init, port-cost round-table), naming commit $LAST and the migration; nothing written" \
+  && [ "$n" = 25 ] \
+  && ok "a .multiversion/ layer at HEAD is refused (exit 2) by all $n fork-taking tools (fork-kind, fork-port, fork-branches, ci-gates, layer-deps, layer-inventory, port-ci, port-publish, port-sync, port-upstream, port-offer, port-derive, port-provenance, port-manifest, review-metrics, manual-tests, port-ci-kit trace, audit-wiring, shipped-gate, known-issues, weekly-plan install, round-preflight, round init, port-cost round-table, rung-off check), naming commit $LAST and the migration; nothing written" \
   || bad "layer refusal:$refused $( [ "$before" = "$after" ] || echo 'files written')"
 # a migrated fork (version branches exist) checked out on its legacy layer branch: refused (exit 2), told to check out
 # its head branch -- no migration, no commit named

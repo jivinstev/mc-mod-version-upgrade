@@ -830,12 +830,23 @@ def dep_lines(repo, du, carried):
                                            "why": "a coordinate holds characters a command must not carry"}
                                           for r in du.get("rows", []) if not ok(r)]
     code = lambda x: f"`{x}`" if SAFE_COORD.match(str(x or "")) else esc(x)
+    off = du.get("off") or []
+    if not rows and not un and off:
+        return off_lines(off, code)
     if not rows and not un:
         return [f"Every pinned CurseForge/Modrinth dependency is on its newest compatible build ({du.get('checked', 0)} "
                 "checked)." if du.get("checked") else "No CurseForge/Modrinth dependency pinned."]
 
     def box(r):
         on = carried.get(dep_key(r), r["default"])
+        if r.get("rung"):            # a mod off at a version until upstream builds exist (tools/rung-off.py, #365)
+            return (f"- [{'x' if on else ' '}] **turn back on** `{r['ga'][len('mods-off:'):]}` at {r['mc']}: every "
+                    f"artefact it waited on has a {r['mc']} build now ("
+                    + "; ".join(f"`{x}`" if ARTEFACT.match(x) else esc(x) for x in str(r.get("to_name") or "").split("; "))
+                    + "); ticked, the round runs "
+                    "`rung-off.py on` there (the line out, its lock re-pinned, its workflow rendered) and gates and "
+                    "releases it like any rung" + ("" if r["default"] else f" -- not ticked by default: {esc(r['why'])}")
+                    + f" <!-- dep:{repo}:{r['id']} {'default' if r['default'] else 'candidate'} -->")
         names = f" ({esc(r.get('from_name'))} -> {esc(r.get('to_name'))}, {esc(r.get('channel') or '?')})"
         return (f"- [{'x' if on else ' '}] " + ("**restore** " if r.get("restore") else "")
                 + f"`{r['ga']}` at {r['mc']}: `{r['from']}` -> `{r['to']}`{names}"
@@ -864,6 +875,24 @@ def dep_lines(repo, du, carried):
         out += [f"- {code(u['ga'])} at {esc(u['mc'])}" + (f" (`{u['coord']}`)" if SAFE_COORD.match(str(u.get("coord") or "")) else "")
                 + f": {esc(u['why'])}" for u in un]
         out += ["", "</details>"]
+    return out + (([""] + off_lines(off, code)) if off else [])
+
+
+ARTEFACT = re.compile(r"^modrinth:[a-z0-9_-]+(?:@[a-z0-9_-]+)?(?: [A-Za-z0-9._+-]+)?$")   # rung-off.py's, in a code span
+
+
+def off_lines(off, code):
+    """The mods version branches leave off and are still waiting (tools/rung-off.py check): one line each, no box."""
+    code_ = code
+    code = lambda x: f"`{x}`" if ARTEFACT.match(str(x or "")) else code_(x)
+    out = ["**Off until upstream builds** (`.port/<v>/mods-off.txt`; re-checked every week, turned back on by the round "
+           "once every artefact has a build):", ""]
+    for o in off:
+        what = {"waiting": "waiting for a build of " + ", ".join(code(x) for x in o.get("missing") or []),
+                "manual": "off by a person's decision (deleting its line turns it back on)",
+                "unknown": f"could not check: {esc(o.get('error'))}",
+                "unreadable": f"a line of its mods-off.txt cannot be read: {esc(o.get('error'))}"}.get(o.get("status"), "?")
+        out.append(f"- {code(o.get('mod'))} at {esc(o.get('mc'))}: {what}" + (f" ({esc(o['reason'])})" if o.get("reason") else ""))
     return out
 
 
@@ -1187,7 +1216,8 @@ def render_plan(inp):
         if c is None and n:          # a single-version fork: its trial merge's conflicts, like a head's cascade.head_merge_conflicts
             data_forks[-1]["head_merge_conflicts"] = len(f.get("merge_conflicts") or [])
         if du is not None:           # every kind of fork: the dependency updates the step found
-            data_forks[-1]["dep_updates"] = [{k: r.get(k) for k in ("id", "mc", "ga", "from", "to", "default", "why", "neo")}
+            data_forks[-1]["dep_updates"] = [{k: r.get(k) for k in ("id", "mc", "ga", "from", "to", "default", "why", "neo", "rung")
+                                              if k != "rung" or r.get("rung")}
                                              for r in du.get("rows", [])]
         if sh is not None:
             data_forks[-1]["adopt"] = [{k: a.get(k) for k in ("id", "version", "kind", "path")} for a in sh.get("adopt") or []]
@@ -1344,7 +1374,11 @@ def read_plan(issue, comments, allowed, now=None):
             # the NeoForge the bump's build needs (weekly-plan's requirement check): moved by the same command
             neo_to = lambda d: (lambda v: v if v and SAFE_COORD.match(str(v)) else None)((d.get("neo") or {}).get("to"))
             o["dep_bumps"] = [{"id": d["id"], "mc": d["mc"], "ga": d["ga"], "from": d["from"], "to": d["to"],
-                               "command": f"python3 mmvu/tools/layer-deps.py resolve --repo "
+                               "command": f"python3 mmvu/tools/rung-off.py on --repo "
+                                          f"{shlex.quote('<checkout of neoforge-' + d['mc'] + '>')} --target "
+                                          f"{shlex.quote(d['mc'])} --mod {shlex.quote(d['ga'][len('mods-off:'):])}"
+                               if d.get("rung") and d["ga"].startswith("mods-off:") else
+                                          f"python3 mmvu/tools/layer-deps.py resolve --repo "
                                           f"{shlex.quote('<checkout of neoforge-' + d['mc'] + '>')} --target "
                                           f"{shlex.quote(d['mc'])} --bump {shlex.quote(d['ga'] + '=' + d['to'])}"
                                           + (f" --neoforge {shlex.quote(neo_to(d))}" if neo_to(d) else "")}
@@ -3295,6 +3329,26 @@ def plan_check(expect, cli):
                    and all(f"--bump {x['ga']}={x['to']}" in x["command"] and f"--target {x['mc']}" in x["command"]
                            for x in l2["dep_bumps"]) and len(l2.get("dep_ticks", {})) == 2,
                    f"read-plan: the ticked dependency bumps, each with its command: {l2.get('dep_bumps')} {l2.get('dep_kept')}")
+        # a mod off at a version until upstream builds exist (tools/rung-off.py, #365): a ready one is a "turn back on"
+        # box, ticked by default, whose command is rung-off.py on; a waiting one is a plain line naming what it waits on
+        rung_inp = json.loads(json.dumps(inp2))
+        rung_inp["forks"][1]["dep_updates"] = {"checked": 0, "unchecked": [], "rows": [
+            {"id": "R1", "mc": "26.3", "ga": "mods-off:examplezeta", "from": "off", "to": "on", "rung": True,
+             "from_name": "off", "to_name": "modrinth:some-pack@datapack 2.0", "channel": "release", "default": True,
+             "why": ""}], "off": [{"mc": "26.3", "mod": "examplealpha", "status": "waiting",
+                                   "missing": ["modrinth:other-pack@datapack"], "error": None, "reason": "no build yet"}]}
+        br_ = render_plan(rung_inp)["body"]
+        expect("- [x] **turn back on** `examplezeta` at 26.3: every artefact it waited on has a 26.3 build now (`modrinth:some-pack@datapack 2.0`)" in br_
+               and "<!-- dep:o/dep:R1 default -->" in br_ and "**Off until upstream builds**" in br_
+               and "- `examplealpha` at 26.3: waiting for a build of `modrinth:other-pack@datapack` (no build yet)" in br_,
+               f"render-plan: the rung box and the still-off line: {br_}")
+        rb_ = read_plan({"number": 9, "body": br_}, [], lambda u: True, "t")["forks"][1].get("dep_bumps") or []
+        expect([x["id"] for x in rb_] == ["R1"] and rb_[0]["command"].startswith("python3 mmvu/tools/rung-off.py on --repo ")
+               and rb_[0]["command"].endswith("--target 26.3 --mod examplezeta") and "layer-deps" not in rb_[0]["command"],
+               f"read-plan: the ticked rung, with rung-off.py on as its command: {rb_}")
+        rb2 = read_plan({"number": 9, "body": br_.replace("- [x] **turn back on**", "- [ ] **turn back on**")}, [],
+                        lambda u: True, "t")["forks"][1].get("dep_bumps")
+        expect(rb2 == [], f"read-plan: unticked, the mod stays off: {rb2}")
         # a bump whose build needs a newer NeoForge (layer-deps.py bump_requirements): the box says so and the one
         # command moves both; a NeoForge value with shell syntax is never carried into the command
         neo_inp = json.loads(json.dumps(inp2))

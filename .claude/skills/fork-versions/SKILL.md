@@ -198,6 +198,22 @@ read its list before `--fix`. Decide each listed call: one with no parent line w
 when the model's back faces must show, else `entityCutoutCull`); a held one is kept when the version changed it on
 purpose. A single-version fork, or 26.2 over 26.1.2, never takes it.
 
+**One mod of several off at one version** (#365). A version branch of a repository of several mods can leave one mod
+out at its version: a line in `.port/<v>/mods-off.txt` -- `<mod>  # why` (a person's decision, on again when the line
+is deleted) or `<mod> until modrinth:<project>[@<loader>] ...  # why` (off while each named upstream artefact has no
+build for `<v>`: a dependency the authors pin, or a data pack the mod's own JSON lock pins; `@datapack` for a pack). It
+is the version's own file: a branch made from it reads its own, and only a version branch reads one (a single-version
+fork and a one-mod fork never do). Every tool leaves the mod out at `<v>`: `fork-branches.py ci` renders no workflow for
+it and `ci --run` removes one that is there, ci-check does not call it missing, the done check asks no gate record of it,
+`fork-port.py` neither compiles, audits nor gates it, `layer-deps.py` does not resolve its dependencies, and the round's
+pre-merge dependent gate (both routes) leaves it out; the cascade keeps the version's deleted workflow. A `until` line is
+the missing-dependency machinery for a whole mod: the weekly plan re-checks it (`python3 tools/rung-off.py check --repo
+DIR`), lists it while it waits, and offers a ticked **turn back on** box once every artefact has a release build; the
+round's re-pin step then runs `python3 tools/rung-off.py on --repo <checkout> --target <v> --mod <mod>` (the line out;
+each lock row naming an artefact re-pinned -- url, sha1, bytes, file, version, mc -- with the download's sha1 checked and
+its LICENSE checked against the licence the row records, a mismatch stopping it for a person; any other field named for
+review), renders the mod's workflow again, and the version is reviewed, gated, PR'd and released like any rung.
+
 **Direct jumps.** A version whose middle versions will never ship can stand on a lower branch directly (`add-target
 --parent <lower>`, or on the port branch): it applies the shared library of every targeted version in between, newest
 first. It skips the middle versions' own gates, not their API changes; its cost has not been measured yet -- try it on a
