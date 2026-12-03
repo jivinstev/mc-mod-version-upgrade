@@ -20,8 +20,9 @@ Standard library only; needs the `claude` CLI.
 A run the kernel killed (Gradle's "finished with non-zero exit value 137/143", no verdict) is kind `killed`, never a
 crash: no worker is called, and the verdict says "re-run when memory is free" with the evidence (the cgroup's oom_kill
 count and dmesg, read before and after the run where readable, and the free memory at its start). An exception logged
-at WARN/INFO was caught and is never chosen as a stop reason. Before each Gate C client, on Linux, the run stops with
-"not enough free memory" below GATEC_MIN_FREE_MB (3584; MMVU_GATEC_MIN_FREE_MB overrides, 0 = off). These hold for
+at WARN/INFO was caught and is never chosen as a stop reason, and neither is an error a shutdown thread logs (a
+side effect of the crash, e.g. `Module <mod> has been closed`) while anything fatal was logged before it (#364).
+Before each Gate C client, on Linux, the run stops with "not enough free memory" below GATEC_MIN_FREE_MB (3584; MMVU_GATEC_MIN_FREE_MB overrides, 0 = off). These hold for
 single-version and layer forks alike (issue #113).
 
 ONE GATE C CLIENT PER MACHINE (issue #133, gap 11). Two Gate C clients on one machine share the CPU, the memory guard's
@@ -142,6 +143,25 @@ def caught(lines, i):
     while j > 0 and TRACE_LINE.match(lines[j]) and not LOGGER_CAUGHT.match(lines[j - 1]):
         j -= 1            # walk up the trace (Caused by / at / ... more) to its head
     return j > 0 and bool(LOGGER_CAUGHT.match(lines[j - 1]))
+
+
+# A shutdown thread's error is a side effect of the crash, never its cause (issue #364). Measured: a mod's common setup
+# threw `NullPointerException: Components not bound yet`, FML closed the mod's module, and the server's shutdown hook
+# then failed to load a class from it -- `Caused by: java.io.IOException: Module <mod> has been closed`, the LAST
+# `Caused by:` in the log, which became the failure's signature and sent two fixers after the wrong error.
+LOGGER_THREAD = re.compile(r"^\s*\[[^\]]*\]\s*\[([^\]]*)/(?:FATAL|ERROR|WARN|INFO|DEBUG|TRACE)\]")
+THREAD_EXC = re.compile(r'Exception in thread "([^"]*)"')
+SHUTDOWN_THREAD = re.compile(r"(?i)shutdown")
+
+
+def before_shutdown(lines):
+    """The log up to the first line a shutdown thread wrote: what comes after it is the crash's aftermath, not its
+    cause. The whole log when no shutdown thread wrote anything."""
+    for i, l in enumerate(lines):
+        m = LOGGER_THREAD.match(l) or THREAD_EXC.search(l)
+        if m and SHUTDOWN_THREAD.search(m.group(1)):
+            return lines[:i]
+    return lines
 
 
 def _read(path):
@@ -807,6 +827,30 @@ def failure_of(text, client=False, ns=None, work=None):
     t = stopped_of(text)
     if t:
         return t
+    pre = before_shutdown(lines)     # a shutdown thread's error is the crash's aftermath: judged only when nothing else is
+    crash = crash_of(pre)
+    if crash:
+        return crash
+    # the NAMED lines first: "<test> failed at <pos>! <why>", the per-test summary "   - <id>: <why>" and a
+    # harness's own "_BASELINE ... FAILED" lines. Measured: matching only "N required tests failed" handed a
+    # worker that one line and nothing about which test or why.
+    fails = [l.strip() for l in lines if re.search(r'( failed at |_BASELINE: .*FAILED|^\S*\s*\[.*GameTestServer\]:\s+- )', l)]
+    fails += [l.strip() for l in lines if re.search(r'(failed!|::.*fail|GameTestAssert|required tests? failed)', l)
+              and l.strip() not in fails]
+    if fails:
+        return "tests", "\n".join(fails[:30]), "|".join(fails[:3])[:200]
+    m = [l for l in lines if re.search(r"\.(?:java|kt|groovy|gradle):\d+: error:|^\s*error: |^e: ", l)][:10]
+    if m:
+        return "compile", "\n".join(m), m[0][:200]
+    crash = bare_crash_of(pre) or crash_of(lines) or bare_crash_of(lines)
+    if crash:
+        return crash
+    return "unknown", "\n".join(lines[-40:]), lines[-1][:200] if lines else ""
+
+
+def crash_of(lines):
+    """A load crash named by a `Caused by:` or FML's "Failure message:", or None. `lines` is the log before any shutdown
+    thread wrote (before_shutdown): a shutdown thread's error is the crash's aftermath, never its cause (#364)."""
     for i, l in enumerate(lines):
         # the deepest cause is the last top-level one; a trace logged at WARN/INFO was caught, it stopped nothing
         if l.startswith("Caused by:") and not is_noise(l) and not caught(lines, i):
@@ -823,17 +867,11 @@ def failure_of(text, client=False, ns=None, work=None):
                 and not is_noise(lines[i + 1]):
             cause = lines[i + 1].strip()
             return "crash", "\n".join([cause[:400]]), cause[:200]
-    # the NAMED lines first: "<test> failed at <pos>! <why>", the per-test summary "   - <id>: <why>" and a
-    # harness's own "_BASELINE ... FAILED" lines. Measured: matching only "N required tests failed" handed a
-    # worker that one line and nothing about which test or why.
-    fails = [l.strip() for l in lines if re.search(r'( failed at |_BASELINE: .*FAILED|^\S*\s*\[.*GameTestServer\]:\s+- )', l)]
-    fails += [l.strip() for l in lines if re.search(r'(failed!|::.*fail|GameTestAssert|required tests? failed)', l)
-              and l.strip() not in fails]
-    if fails:
-        return "tests", "\n".join(fails[:30]), "|".join(fails[:3])[:200]
-    m = [l for l in lines if re.search(r"\.(?:java|kt|groovy|gradle):\d+: error:|^\s*error: |^e: ", l)][:10]
-    if m:
-        return "compile", "\n".join(m), m[0][:200]
+    return None
+
+
+def bare_crash_of(lines):
+    """A crash thrown with no `Caused by:`, or None; `lines` as for crash_of."""
     # a crash thrown with no `Caused by:` -- e.g. "IllegalStateException: Registry is already frozen" at mod
     # setup (§R13). Measured: filed as "unknown", its worker changed item code instead of the registration.
     # the LAST one: a game log carries many harmless logged exceptions before the one that stopped it
@@ -842,7 +880,7 @@ def failure_of(text, client=False, ns=None, work=None):
         if TOP_EXC.search(l) and not l.lstrip().startswith("at ") and not is_noise(l) and not caught(lines, i):
             frames = [x.strip() for x in lines[i + 1:i + 80] if MOD_FRAME.match(x)][:8]
             return "crash", "\n".join([l.strip()[:400]] + frames), TOP_EXC.search(l).group(0)[:200]
-    return "unknown", "\n".join(lines[-40:]), lines[-1][:200] if lines else ""
+    return None
 
 
 def call_worker(a, work, srcs, text, phase, note, run):
@@ -1196,6 +1234,33 @@ def self_check():
     kc = failure_of("[x] [main/ERROR] [m/]: boom\njava.lang.IllegalStateException: Registry is already frozen\n"
                     "\tat a.b.Stats.init(Stats.java:9)\n" + warn_trace)
     ok &= kc[0] == "crash" and "already frozen" in kc[1] and "inner" not in kc[1]
+    # #364: a shutdown thread's error after the crash is its aftermath, never its signature -- the first fatal error is
+    setup_npe = ("[10:00:00] [main/INFO] [net.neoforged.fml.loading.FMLLoader/]: Loading mods\n"
+                 "[10:00:01] [modloading-worker-0/ERROR] [net.neoforged.fml.ModContainer/LOADING]: Exception caught during "
+                 "firing event: Components not bound yet\n"
+                 "java.lang.NullPointerException: Components not bound yet\n"
+                 "\tat TRANSFORMER/minecraft@26.1.2/net.minecraft.core.component.Holder.components(Holder.java:1)\n"
+                 "\tat TRANSFORMER/examplemod@1.0/com.example.mod.ExampleMod.commonSetup(ExampleMod.java:42)\n"
+                 "[10:00:01] [main/FATAL] [net.neoforged.neoforge.server.loading.ServerModLoader/]: Crash report saved\n"
+                 "[10:00:02] [Server Shutdown Thread/ERROR] [minecraft/MinecraftServer]: Exception stopping the server\n"
+                 "java.lang.RuntimeException: java.lang.NoClassDefFoundError: com/example/mod/ExampleSaved\n"
+                 "\tat TRANSFORMER/minecraft@26.1.2/net.minecraft.server.MinecraftServer.stopServer(MinecraftServer.java:1)\n"
+                 "Caused by: java.io.IOException: Module examplemod has been closed\n"
+                 "\tat TRANSFORMER/examplemod@1.0/com.example.mod.ExampleSaved.save(ExampleSaved.java:7)\n"
+                 "> Task :runGameTestServer FAILED\n")
+    ks, ts, ss = failure_of(setup_npe)
+    ok &= ks == "crash" and "Components not bound yet" in ss and "has been closed" not in ts \
+        and "com.example.mod.ExampleMod.commonSetup" in ts
+    ks, ts, ss = failure_of(setup_npe.replace("java.lang.NullPointerException", "java.lang.RuntimeException: setup failed\n"
+                                              "\tat TRANSFORMER/fml@1/net.neoforged.fml.ModContainer.post(ModContainer.java:1)\n"
+                                              "Caused by: java.lang.NullPointerException"))
+    ok &= ks == "crash" and "Components not bound yet" in ss and "has been closed" not in ts
+    only_after = setup_npe.split("[10:00:02]")[0].replace("java.lang.NullPointerException: Components not bound yet\n", "") \
+        .replace("Exception caught during firing event: Components not bound yet", "setup done") + "[10:00:02]" + setup_npe.split("[10:00:02]")[1]
+    ks, ts, ss = failure_of(only_after)      # nothing fatal before the shutdown: its error is still reported, not lost
+    ok &= ks == "crash" and "has been closed" in ss
+    if not ok:
+        print("gate-loop self-check FAIL [shutdown-thread aftermath, #364]")
     ok &= caught(warn_trace.splitlines(), 3) and caught(warn_trace.splitlines(), 1) \
         and not caught(["Caused by: java.lang.X: y", "\tat a.b(C.java:1)"], 0)
     # the pre-Gate-C free-memory guard, on a faked /proc/meminfo and memory cgroup
