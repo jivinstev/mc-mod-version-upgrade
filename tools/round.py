@@ -3161,6 +3161,16 @@ def narrowed_guard(st, it, d, v, ref=None):
 CI_RECORD_AB_OK = (0, 17, 18)       # fork-port --gates ab exits a ci_record version's t_gates takes as green
 
 
+def regenerate_before_gates(d, v, log):
+    """#368: the fork's generated files (.port/GENERATED.json) remade from the tree about to be gated, committed on their
+    own (fork-port.py regenerate_generated) -- after the version's own fixes, so what is gated and shipped is never a
+    store made from older code. Nothing declared: nothing runs. A failure is the step's (its fixer's)."""
+    _c, c, why = mod("fp").regenerate_generated(d, v, say=say_to(log), log=pathlib.Path(log).with_suffix(".regen.log"))
+    if why:
+        raise StepError(f"the generated files (.port/GENERATED.json) could not be remade before the gates: {why}")
+    return c
+
+
 def t_gates(st, it, log):
     """ONE full gate run on the version's checkout. Records what it gated (gated_head, before the records commit) and
     when, after removing the checkout's old jars: the library's pre-merge dependent gate takes only a jar this run
@@ -3174,6 +3184,7 @@ def t_gates(st, it, log):
         clean(d)
         for j in built_jars(d):
             j.unlink()
+        regenerate_before_gates(d, v, log)
         gated, at = head(d), time.time()
         if ci_record(d):            # the PR's CI is the gate of record: the build and Gate A/B here, no client
             # by default (not with MMVU_ROUND_REUSE=0), no library dependent gate (it takes the jar this run builds): an
@@ -3232,6 +3243,7 @@ def t_gates(st, it, log):
                         "depends_on), or take the mark off")
     au = seg_item(st, it, "authors")
     up = take_commit(st, au) if au else None
+    regenerate_before_gates(d, v, log)      # single-version: after the authors' code is ported, so the build compiles
     gated, at = head(d), time.time()
     def pins():
         # the jars the head's Port CI installs before it builds (its workflow's --dep-jar steps) into ~/.m2,
@@ -7499,6 +7511,58 @@ def self_check_mod_records(expect):
                "one mod: build/libs and .port/<v>/ as before")
 
 
+def self_check_regenerate(expect):
+    """#368: the round's gates step remakes the fork's generated files (.port/GENERATED.json) before it gates, on a
+    single-version head (after the authors' code is ported) and on a version branch, committed on their own; a failure
+    is the step's (StepError, its fixer's); nothing declared changes nothing (a single-version fork's gates as before)."""
+    import inspect as _insp
+    src = _insp.getsource(t_gates)
+    expect(src.count("regenerate_before_gates(d, v, log)") == 2,
+           "t_gates remakes the generated files before gating on both routes (version branch and single-version head)")
+    fpm = mod("fp")
+    real = fpm.regenerate_generated
+    for kind, br, v in (("single", "neoforge-1.21.1", "1.21.1"), ("branches", "neoforge-1.21.10", "1.21.10")):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td) / "fork"
+            git(td, "init", "-q", "-b", br, str(d), check=True)
+            for k_, v_ in (("user.email", "r@example.com"), ("user.name", "r"), ("core.autocrlf", "false")):
+                git(d, "config", k_, v_)
+            if kind == "branches":
+                (d / f".port/{v}").mkdir(parents=True)
+                (d / f".port/{v}/branch.properties").write_text("port_taken=x\n", encoding="utf-8")
+            (d / "gen").mkdir()
+            (d / "gen/store.txt").write_text("old\n", encoding="utf-8")
+            git(d, "add", "-A"); git(d, "commit", "-qm", "base", check=True)
+            log = str(pathlib.Path(td) / "gates.log")
+            fails = []
+            fpm.regenerate_generated = lambda *a_, **k_: real(*a_, **dict(
+                k_, pins=False, runner=lambda r_, t_, l_: (fails and 1) or ((pathlib.Path(r_) / "gen/store.txt").write_text(
+                    "new\n", encoding="utf-8"), 0)[1]))
+            try:
+                before = head(d)
+                expect(regenerate_before_gates(str(d), v, log) is None and head(d) == before,
+                       f"{kind}: nothing declared: no commit, the gates as before")
+                (d / ".port").mkdir(exist_ok=True)
+                (d / ".port/GENERATED.json").write_text(json.dumps(
+                    {"generated": [{"paths": ["gen/"], "gradle": ["remakeStore"]}]}), encoding="utf-8")
+                git(d, "add", "-A"); git(d, "commit", "-qm", "declare", check=True)
+                c = regenerate_before_gates(str(d), v, log)
+                expect(c and head(d) == c and (d / "gen/store.txt").read_text(encoding="utf-8") == "new\n"
+                       and git(d, "log", "-1", "--format=%s").stdout.startswith(f"regenerate gen/ for {v}"),
+                       f"{kind}: THE MEASURED CASE: the stale store remade and committed before the gates: {c}")
+                (d / "gen/store.txt").write_text("stale again\n", encoding="utf-8")
+                git(d, "commit", "-qam", "stale", check=True)
+                fails.append(1)
+                try:
+                    regenerate_before_gates(str(d), v, log)
+                    expect(False, f"{kind}: a failing regeneration must fail the step")
+                except StepError as e:
+                    expect("could not be remade before the gates" in str(e) and "exited 1" in str(e),
+                           f"{kind}: a failing regeneration is the step's failure (its fixer's): {e}")
+            finally:
+                fpm.regenerate_generated = real
+
+
 def self_check_release_path(expect):
     """The release path after the 2026-12-02 round, on a version branch and on a single-version fork's head:
     #369 the release run is the branch's dispatch run at its TIP (the round's state commits moved it past the merge),
@@ -9364,6 +9428,7 @@ def self_check():
     self_check_kit_pin(expect)
     self_check_multimod(expect)
     self_check_release_path(expect)
+    self_check_regenerate(expect)
     self_check_repin_several(expect)
     self_check_mod_records(expect)
     self_check_rung_on(expect)

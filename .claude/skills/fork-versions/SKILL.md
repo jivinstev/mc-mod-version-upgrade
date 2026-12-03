@@ -42,7 +42,10 @@ helpers, catalogue entries and a cost figure; the next fork, and the next versio
   jump): it then applies the shared library of every targeted version in between.
 - **Merges only.** A fix made at a lower version reaches the higher ones by `git merge <lower>` into each higher branch
   in turn (`fork-branches.py cascade`); the authors' new code arrives on the port branch (keep-current) and cascades
-  up the same way. Never a rebase, a force-push, or a deleted or moved branch.
+  up the same way. Never a rebase, a force-push, or a deleted or moved branch. A version's **generated files**
+  (`.port/GENERATED.json`: the paths and the Gradle tasks of the fork's own build that remake them; #368) are kept as
+  the version's own for the merge, then remade from the merged code and committed on their own before the hop's gates;
+  a task that fails stops the cascade red there.
 - **Rename rows are a tool.** The rows (the shared library's tables, the version's own `renames.tsv`, the generated
   class moves) are kept per version so that a merge can apply them: each file the merge changed that both sides had
   from the rows alone ("mechanical": the version's file equals its rows over the port branch's file) is re-made from the

@@ -294,6 +294,104 @@ def data_form_of(mc, rel, data):
 DATA_FORMS_REPORT = "DATA-FORMS.md"
 
 
+GENERATED_FILE = "GENERATED.json"
+GRADLE_TASK_RE = re.compile(r"^:?[A-Za-z][A-Za-z0-9_.:-]*$")
+
+
+def generated_spec(repo, mc):
+    """#368: the files a fork's build GENERATES from its own code (a precompiled store and its manifest) and the Gradle
+    tasks that remake them: .port/<mc>/GENERATED.json when the version has its own, else .port/GENERATED.json
+    (committed on the head, carried up by every merge). {"generated": [{"paths": ["src/main/resources/x/"], "gradle":
+    ["remakeX"]}, ...]}. Only Gradle task names of the fork's own build -- never a shell line, never an option: the
+    round already runs that build, so this asks no new trust. -> (entries, None), ([], None) with no file, or
+    ([], why) when the file is malformed."""
+    repo = pathlib.Path(repo)
+    f = next((x for x in (repo / ".port" / mc / GENERATED_FILE, repo / ".port" / GENERATED_FILE) if x.is_file()), None)
+    if f is None:
+        return [], None
+    rel = f.relative_to(repo).as_posix()
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except ValueError as e:
+        return [], f"{rel}: not JSON ({e})"
+    ents = data.get("generated") if isinstance(data, dict) else None
+    if not isinstance(ents, list) or not ents:
+        return [], f'{rel}: expected {{"generated": [{{"paths": [...], "gradle": [...]}}]}}'
+    out = []
+    for k, e in enumerate(ents):
+        paths, tasks = (e or {}).get("paths"), (e or {}).get("gradle")
+        if not (isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() for p in paths)):
+            return [], f"{rel}: entry {k}: `paths` must be a non-empty list of paths"
+        if not (isinstance(tasks, list) and tasks and all(isinstance(t, str) for t in tasks)):
+            return [], f"{rel}: entry {k}: `gradle` must be a non-empty list of Gradle task names"
+        for p in paths:
+            pp = pathlib.PurePosixPath(p.replace("\\", "/"))
+            if pp.is_absolute() or ".." in pp.parts or p.startswith(("/", "~")) or ":" in p:
+                return [], f"{rel}: entry {k}: path {p!r} must be relative to the repository, inside it"
+        bad = [t for t in tasks if not GRADLE_TASK_RE.match(t)]
+        if bad:
+            return [], f"{rel}: entry {k}: {bad[0]!r} is not a Gradle task name (no options, no shell)"
+        out.append({"paths": [p.replace("\\", "/") for p in paths], "gradle": list(tasks)})
+    return out, None
+
+
+def regenerate_generated(repo, mc, trailer="", say=print, runner=None, log=None, pins=True):
+    """#368: each declared generated set (generated_spec) remade by its Gradle tasks on `repo`'s checkout at version
+    `mc`, and what changed under its paths committed on its own, "regenerate <paths> for <mc>". Run after a cascade
+    hop's merge (fork-branches.py cascade, before the hop's gates) and before the round's gate run on every kind of fork,
+    so a version never ships a store made from the code below it (weekly round 2026-12-02: five rungs' releases refused
+    on a stale precompiled store until a hand PR regenerated it). Nothing declared: nothing runs. Never on a tree with
+    uncommitted changes. The build's pinned jars go into ~/.m2 first (a version branch's port_jar.* pins, a head's
+    workflow pins: layer-deps.py), as before any local build. runner(repo, tasks, log) -> exit code (default:
+    tools/port_gates.py gradle).
+    -> (changed paths, the commit or None, None) or ([], None, why) when it could not run or a task failed."""
+    repo = pathlib.Path(repo)
+    ents, why = generated_spec(repo, mc)
+    if why:
+        return [], None, why
+    if not ents:
+        return [], None, None
+    g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")
+    if g("status", "--porcelain").stdout.strip():
+        return [], None, "the working tree has uncommitted changes"
+    if pins:
+        ld = load("layer_deps_regen", "layer-deps.py")
+        try:
+            got = (ld.install_pins(repo, mc) if (repo / ".port" / mc / "branch.properties").is_file()
+                   else ld.install_workflow_pins(repo))
+        except ValueError as e:
+            return [], None, f"the build's pins: {e}"
+        bad = [m for ok_, m in got if not ok_]
+        if bad:
+            return [], None, "a pinned jar could not be put into mavenLocal: " + "; ".join(bad)[:400]
+    if runner is None:
+        pg = load("port_gates_regen", "port_gates.py")
+        runner = lambda r_, t_, l_: pg.gradle(r_, t_, l_).returncode
+    log = pathlib.Path(log) if log else repo / "build" / f"regenerate-{mc}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for e in ents:
+        say(f"regenerate {mc}: {', '.join(e['paths'])} by ./gradlew {' '.join(e['gradle'])}")
+        rc = runner(repo, e["gradle"], log)
+        if rc:
+            g("checkout", "--", *e["paths"])
+            return [], None, f"./gradlew {' '.join(e['gradle'])} exited {rc} (log: {log})"
+        paths += e["paths"]
+    g("add", "-A", "--", *paths)
+    changed = [ln for ln in g("diff", "--cached", "--name-status").stdout.splitlines() if ln]
+    if not changed:
+        say(f"regenerate {mc}: {', '.join(paths)} already current")
+        return [], None, None
+    r = g("commit", "-q", "-m", f"regenerate {', '.join(paths)} for {mc}\n\n" + "".join(f"{ln}\n" for ln in changed)
+          + (trailer or "\nMade by tools/fork-port.py regenerate_generated (.port/GENERATED.json)."))
+    if r.returncode:
+        g("reset", "-q")
+        return [], None, f"the commit failed: {(r.stderr or r.stdout).strip()[-300:]}"
+    c = g("rev-parse", "HEAD").stdout.strip()
+    say(f"regenerate {mc}: committed {c[:12]} ({len(changed)} file(s))")
+    return [ln.split("\t")[-1] for ln in changed], c, None
+
+
 def data_forms_after_merge(repo, mc, trailer="", say=print):
     """convert_data on `repo`'s checkout at version `mc` right after the authors' code came in (port-sync's merge on a
     single-version fork, each merge-up of the version-branch cascade): an authors' file merged in an older version's
@@ -3767,6 +3865,7 @@ def self_check():
         expect(seen.get("holder") == str(os.getpid()) and "-Dorg.gradle.daemon=false" in seen["env"].get("GRADLE_OPTS", ""),
                f"a child sees this run as the lock holder, daemon-less: {seen.get('holder')}")
     ok = self_check_freeze() and ok
+    ok = self_check_regenerate() and ok
     ok = self_check_mods() and ok
     print("self-check:", "OK" if ok else "FAIL")
     return 0 if ok else 1
@@ -3929,6 +4028,87 @@ def self_check_mods():
         expect(rc == 2 and "single-version fork" in buf.getvalue() and not (repo / "build").exists()
                and fb.checkout_version(repo) is None and fb.sv_version(repo, repo) is None,
                f"single-version, several mods: refused (exit {rc}), nothing written")
+    return ok
+
+
+def self_check_regenerate():
+    """#368: .port/GENERATED.json -- the declared generated set remade by Gradle task names only, committed on its own;
+    nothing declared runs nothing; a malformed file, a failing task or a dirty tree is a reason, never a commit; a
+    version's own .port/<mc>/GENERATED.json wins over the head's."""
+    ok = True
+
+    def expect(c, msg):
+        nonlocal ok
+        if not c:
+            ok = False; print("FAIL:", msg)
+    with tempfile.TemporaryDirectory() as d:
+        repo = pathlib.Path(d) / "r"
+        repo.mkdir()
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")
+        g("init", "-q", "-b", "neoforge-1.21.10")
+        for k_, v_ in (("user.email", "t@example.com"), ("user.name", "t"), ("core.autocrlf", "false")):
+            g("config", k_, v_)
+        store = repo / "src/main/resources/precompiled"
+        store.mkdir(parents=True)
+        (store / "store.json").write_text('{"made_from": "old"}\n', encoding="utf-8")
+        (repo / "Code.java").write_text("class Code { int v = 2; }\n", encoding="utf-8")
+        g("add", "-A"); g("commit", "-qm", "base")
+        calls = []
+
+        def runner(r_, tasks, log_, rc=0):
+            calls.append(list(tasks))
+            if not rc:      # the build makes the store from the code it has
+                code = (pathlib.Path(r_) / "Code.java").read_text(encoding="utf-8")
+                (pathlib.Path(r_) / "src/main/resources/precompiled/store.json").write_text(
+                    json.dumps({"made_from": code.strip()}) + "\n", encoding="utf-8")
+            return rc
+        run = lambda **k: regenerate_generated(repo, "1.21.10", say=lambda *_: None, runner=k.pop("runner", runner),
+                                               pins=False, log=pathlib.Path(d) / "regen.log")
+        expect(run() == ([], None, None) and not calls, "no GENERATED.json: nothing runs, nothing is committed")
+        spec = {"generated": [{"paths": ["src/main/resources/precompiled/"], "gradle": ["remakeStore"]}]}
+        (repo / ".port").mkdir()
+        (repo / ".port/GENERATED.json").write_text(json.dumps(spec), encoding="utf-8")
+        g("add", "-A"); g("commit", "-qm", "declare the generated store")
+        changed, c, why = run()
+        msg = g("log", "-1", "--format=%s").stdout.strip()
+        expect(not why and c and changed == ["src/main/resources/precompiled/store.json"] and calls == [["remakeStore"]]
+               and msg.startswith("regenerate src/main/resources/precompiled/ for 1.21.10")
+               and "class Code { int v = 2; }" in (store / "store.json").read_text(encoding="utf-8")
+               and not g("status", "--porcelain").stdout.strip(),
+               f"THE MEASURED CASE: a stale store is remade from the code and committed on its own: {changed} {c} {why} {msg}")
+        calls.clear()
+        expect(run() == ([], None, None) and calls == [["remakeStore"]], "a current store: the task runs, nothing to commit")
+        head_ = g("rev-parse", "HEAD").stdout.strip()
+        (repo / "Code.java").write_text("class Code { int v = 3; }\n", encoding="utf-8")
+        g("commit", "-qam", "new code")
+        head_ = g("rev-parse", "HEAD").stdout.strip()
+        changed, c, why = run(runner=lambda r_, t_, l_: ((store / "store.json").write_text("half\n", encoding="utf-8"), 1)[1])
+        expect(why and "exited 1" in why and not c and g("rev-parse", "HEAD").stdout.strip() == head_
+               and not g("status", "--porcelain").stdout.strip(),
+               f"a failing task: a reason, no commit, its paths restored: {why}")
+        (repo / "Code.java").write_text("dirty\n", encoding="utf-8")
+        expect("uncommitted" in (run()[2] or ""), "a dirty tree: never regenerated over")
+        g("checkout", "--", "Code.java")
+        for bad, want in (({"generated": [{"paths": ["x/"], "gradle": ["--init-script=evil.gradle"]}]}, "not a Gradle task"),
+                          ({"generated": [{"paths": ["x/"], "gradle": ["remake; rm -rf /"]}]}, "not a Gradle task"),
+                          ({"generated": [{"paths": ["../outside/"], "gradle": ["remake"]}]}, "inside it"),
+                          ({"generated": [{"paths": ["/etc/"], "gradle": ["remake"]}]}, "inside it"),
+                          ({"generated": [{"paths": [], "gradle": ["remake"]}]}, "non-empty list of paths"),
+                          ({"other": 1}, "expected")):
+            (repo / ".port/GENERATED.json").write_text(json.dumps(bad), encoding="utf-8")
+            g("commit", "-qam", "bad spec")
+            calls.clear()
+            changed, c, why = run()
+            expect(why and want in why and not c and not calls, f"a malformed declaration is refused, nothing run: {bad} {why}")
+        # a version's own declaration wins over the head's
+        (repo / ".port/GENERATED.json").write_text(json.dumps(spec), encoding="utf-8")
+        (repo / ".port/1.21.10").mkdir()
+        (repo / ".port/1.21.10/GENERATED.json").write_text(json.dumps(
+            {"generated": [{"paths": ["src/main/resources/precompiled/"], "gradle": [":mod:remakeStore121"]}]}), encoding="utf-8")
+        g("add", "-A"); g("commit", "-qm", "per-version")
+        calls.clear()
+        why = run()[2]
+        expect(calls == [[":mod:remakeStore121"]] and not why, f"the version's own GENERATED.json wins: {calls} {why}")
     return ok
 
 
