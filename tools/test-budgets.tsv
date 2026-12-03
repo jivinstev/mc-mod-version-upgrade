@@ -13,7 +13,7 @@ README: round-table --session DIR, MMVU_GH_TIMEOUT and the REST fallback, round-
 RegIds (1.21.11): the entered name holds for every Properties its supplier builds, an un-entered reg	2	2	3
 RegIds (1.21.3): the entered name holds for every Properties its supplier builds, an un-entered regi	2	2	3
 RenderPasses (26.3): an open pass is refused with a message naming the pass-free stages and getRende	2	2	3
-a .multiversion/ layer at HEAD is refused (exit 2) by all 24 fork-taking tools (fork-kind, fork-port	3	8	8
+a .multiversion/ layer at HEAD is refused (exit 2) by all 25 fork-taking tools (fork-kind, fork-port	3	8	8
 a Gradle compile stopped at its 1000-error cap is NOT a count (X5g)	2	2	2
 a bare-string ingredient is caught on 1.21.1	2	2	2
 a broken member table exits non-zero	2	2	2
@@ -167,6 +167,7 @@ round.py: init on a library + dependent fixture (three and two version branches)
 route planner: every hop finished before the next, a missing pack or row is said, never guessed	2	2	2
 run-catalog-scans.sh works through a symlinked tools/ (the workspace layout)	2	2	4
 run-port: the stop contract's estimate and block, per-run spend on a resumed log	2	2	2
+rung-off: a mod off at a version until upstream builds exist -- waiting, manual, unknown and ready t	2	3	6
 scaffold-gatec: the client harness template becomes a mod's harness with no example names left	2	2	2
 scope menu: integration, commands and a mob family found; shares from the first-compile log	2	2	2
 shared 1.21.5-26.3 render helpers (every version with LegacyRenderType): a LegacyRenderType's setupR	2	2	2
