@@ -28,7 +28,7 @@
 .claude/skills/keep-current/SKILL.md::1#2	a3a080a29348b4e4
 .claude/skills/keep-current/SKILL.md::1#3	6de5ad9176ba14b2
 .claude/skills/keep-current/SKILL.md::1#4	68d94b063a2d2e42
-.claude/skills/keep-current/SKILL.md::2	92ce3a972afaf711
+.claude/skills/keep-current/SKILL.md::2	bda01daead2c4269
 .claude/skills/keep-current/SKILL.md::2#2	00ed55509f0d0c10
 .claude/skills/keep-current/SKILL.md::2#3	99567b825131eff2
 .claude/skills/keep-current/SKILL.md::2#4	2ac9000a1e26dbdb
@@ -42,7 +42,7 @@
 .claude/skills/keep-current/SKILL.md::4#4	4f158815c7a02df8
 .claude/skills/keep-current/SKILL.md::4#5	a88b52a9467c029e
 .claude/skills/keep-current/SKILL.md::5	98e041c1cbd2899a
-.claude/skills/keep-current/SKILL.md::5#2	b3eca752a12177c5
+.claude/skills/keep-current/SKILL.md::5#2	86515bbbca415b1b
 .claude/skills/keep-current/SKILL.md::5#3	d9594aed9e6f8285
 .claude/skills/keep-current/SKILL.md::5#4	1d93c8e5a7292e4c
 .claude/skills/keep-current/SKILL.md::6	9f71bc27087c7c57
@@ -127,6 +127,11 @@
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L6	c253bc770f084e4d
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L60	8f99b1e46cd43bf7
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L61	704bc22fd13b9571
+.claude/skills/migrate-mod/references/minor-version-deltas.md::L62	e1d3dde642d000be
+.claude/skills/migrate-mod/references/minor-version-deltas.md::L63	2542852f40c7ffc4
+.claude/skills/migrate-mod/references/minor-version-deltas.md::L64	ddf81bc42131a672
+.claude/skills/migrate-mod/references/minor-version-deltas.md::L65	99f8e5f61258f78c
+.claude/skills/migrate-mod/references/minor-version-deltas.md::L66	f9415cf254544063
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L7	b705ca5ff1de7874
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L8	505922619bb3b8dd
 .claude/skills/migrate-mod/references/minor-version-deltas.md::L9	15771d0b0725feec
@@ -145,7 +150,7 @@
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M22	17ee4669fddecb6c
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M23	a225bedc6aef1113
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M24	1ce6cd159b01aede
-.claude/skills/migrate-mod/references/minor-version-deltas.md::M25	0603709854e83056
+.claude/skills/migrate-mod/references/minor-version-deltas.md::M25	2bc2b5fb90fac3b7
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M7	9999cfc023a454e7
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M8	08f019dc37cb3438
 .claude/skills/migrate-mod/references/minor-version-deltas.md::M9	30feffa650dfb9d3
