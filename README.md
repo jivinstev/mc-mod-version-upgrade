@@ -78,6 +78,17 @@ tree. Then:
   `port-ci.py promote --mod NAME` dispatches that mod's workflow; `port-ci.py args --file`
   with that workflow reads its options back. `--variant-jar` and `--dep-jar-variant` are not
   supported with `--mod-dir` yet. Without `--mod-dir`, the workflow is unchanged.
+  **No Gradle wrapper** (a repository that keeps no jar, so no `gradle/wrapper/gradle-wrapper.jar`): when no `gradlew`
+  is found from the project (the `--mod-dir` folder, else the root) up to the git root, the project's pinned Gradle
+  version builds it -- `gradle-version.txt` beside its build (one line, e.g. `9.9.1`), else a
+  `gradle/wrapper/gradle-wrapper.properties` kept without its jar, the nearest up to the git root. `port-ci.py` then
+  adds a step to every Gradle job that reads that file at run time and installs the version with
+  `gradle/actions/setup-gradle`, and every gate's Gradle call (`ci-gates.py`, `fork-port.py`, `fork-branches.py
+  cascade`, the round's gates: one rule, `tools/port_gates.py` `gradle_route`) runs it from the folder; locally that
+  is a `gradle` on `PATH` (or named in `PORT_GRADLE`) of exactly that version, else the gate stops saying what to
+  install. A repository with one mod in a folder and no root build is a repository of mods with one mod
+  (`fork-kind.py detect` says `mods=<folder>`): `port-ci.py --repo . --mod-dir <folder> --tag-name <name>`. With a
+  `gradlew` anywhere up to the root nothing changes.
   `python3 tools/fork-kind.py detect` names such a repository's mods (`mods=<folder>,...`: top-level folders whose own
   `gradle.properties` names a `mod_id`, none at the root), and calls it owned when every per-mod publish config says
   `own_mod`. The weekly round (`round.py`) treats its per-mod workflows as one fork: its head's gates run each mod's

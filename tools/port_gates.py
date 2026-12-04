@@ -61,9 +61,95 @@ def gradlew_of(cwd):
     return None
 
 
+# A project with NO Gradle wrapper (a repository that keeps no jar, so no gradle/wrapper/gradle-wrapper.jar) is built
+# with a Gradle of the version it pins: `gradle-version.txt` (one line, e.g. 9.9.1), else the distributionUrl of a
+# gradle/wrapper/gradle-wrapper.properties kept without its jar. Locally that is a `gradle` on PATH (or PORT_GRADLE),
+# checked to be that version; Port CI installs it with gradle/actions/setup-gradle (tools/port-ci.py gradle_pin_steps).
+GRADLE_PIN_FILE = "gradle-version.txt"
+GRADLE_WRAPPER_PROPS = "gradle/wrapper/gradle-wrapper.properties"
+GRADLE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+(?:-[A-Za-z0-9.]+)*)?")
+DIST_URL = re.compile(r"(?m)^[ \t]*distributionUrl[ \t]*[=:].*/gradle-([^/\s]*)-[a-z]+\.zip[ \t]*\r?$")
+_GRADLE_SEEN = {}     # (the command) -> the version its --version printed, once per process
+
+
+def gradle_pin_of(d):
+    """(the pin file, the version it names; '' when it names none readable) for the project directory `d`, else None:
+    `d`/gradle-version.txt (its text without whitespace), else `d`/gradle/wrapper/gradle-wrapper.properties'
+    distributionUrl (gradle-<version>-bin.zip). The workflow's pin step reads the same two files the same way."""
+    d = pathlib.Path(d)
+    f = d / GRADLE_PIN_FILE
+    if f.is_file():
+        return f, "".join(f.read_text(encoding="utf-8", errors="replace").split())
+    w = d / GRADLE_WRAPPER_PROPS
+    if w.is_file():
+        m = DIST_URL.search(w.read_text(encoding="utf-8", errors="replace"))
+        return w, m.group(1) if m else ""
+    return None
+
+
+def gradle_route(cwd):
+    """How the project at `cwd` is built: ("wrapper", <gradlew_of>) when a gradlew is found (its own, else the nearest
+    above it up to the git root -- every fork with a wrapper, unchanged); else ("pinned", <pin file>, <version>) for
+    the nearest directory from `cwd` up to the git root that pins a Gradle version (gradle_pin_of); else None."""
+    w = gradlew_of(cwd)
+    if w:
+        return ("wrapper", w)
+    cwd = pathlib.Path(cwd).resolve()
+    top = git_root(cwd)
+    for p in (cwd, *cwd.parents):
+        pin = gradle_pin_of(p)
+        if pin:
+            return ("pinned", *pin)
+        if top is None or p == top:
+            break
+    return None
+
+
+def has_gradle(cwd):
+    """Can the project at `cwd` be built: a gradlew (its own or an ancestor's) or a pinned Gradle version?"""
+    return gradle_route(cwd) is not None
+
+
+def pinned_gradle(pin, version, env=None):
+    """The command that runs the Gradle `pin` names: PORT_GRADLE, else `gradle` on PATH, checked (once per process) to
+    print that version. SystemExit, saying what to install, when there is none or it is another version."""
+    env = env if env is not None else os.environ
+    where = pathlib.Path(pin).as_posix()
+    if not GRADLE_VERSION.fullmatch(version or ""):
+        raise SystemExit(f"{where} pins no Gradle version this can read (got {version!r}): write one line such as 9.9.1")
+    exe = env.get("PORT_GRADLE") or shutil.which("gradle")
+    if not exe:
+        raise SystemExit(f"no Gradle wrapper (gradlew) up to the git root, and {where} pins Gradle {version}: install "
+                         f"Gradle {version} and put its `gradle` on PATH, or name it in PORT_GRADLE")
+    # a .bat/.cmd/.exe runs as itself on Windows; a script (Gradle's own `gradle` start script, a test's stand-in)
+    # through Git Bash there, and as itself elsewhere
+    cmd = ([BASH, exe] if os.name == "nt" and pathlib.Path(exe).suffix.lower() not in (".bat", ".cmd", ".exe")
+           else [exe])
+    key = tuple(cmd)
+    if key not in _GRADLE_SEEN:
+        try:
+            r = subprocess.run([*cmd, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=600, env=dict(env))
+            m = re.search(r"(?m)^Gradle (\S+)", r.stdout or "")
+            _GRADLE_SEEN[key] = m.group(1) if m else None
+        except (OSError, subprocess.TimeoutExpired):
+            _GRADLE_SEEN[key] = None
+    got = _GRADLE_SEEN[key]
+    if got != version:
+        raise SystemExit(f"{where} pins Gradle {version}, but {exe} is "
+                         + (f"Gradle {got}" if got else "not a Gradle that runs (`--version` printed no version)")
+                         + f": install Gradle {version} and put it first on PATH, or name it in PORT_GRADLE")
+    return cmd
+
+
 def gradlew_cmd(cwd):
-    """[BASH, <the wrapper gradlew_of finds for cwd>]: the start of every gate's Gradle call."""
-    return [BASH, gradlew_of(cwd) or "gradlew"]
+    """The start of every gate's Gradle call for the project at `cwd` (gradle_route): [BASH, <its gradlew>]; with no
+    wrapper up to the git root, the pinned Gradle (pinned_gradle); with neither, [BASH, "gradlew"], which then fails
+    as it always did."""
+    route = gradle_route(cwd)
+    if route and route[0] == "pinned":
+        return pinned_gradle(route[1], route[2])
+    return [BASH, route[1] if route else "gradlew"]
 
 
 def port_root(repo):

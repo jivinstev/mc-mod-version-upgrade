@@ -891,6 +891,65 @@ exit 0
 """
 
 
+def pinned_gradle_check():
+    """One mod in a folder of a repository that keeps NO Gradle wrapper (no gradlew anywhere: the folder pins its Gradle
+    in gradle-version.txt), on a single-version fork and on a version branch: every gate's Gradle call
+    (port_gates.gradle) runs the pinned Gradle -- here a stand-in, PORT_GRADLE -- in the mod's folder, and the version
+    branch's records are still read at the git root. A Gradle of another version stops the run, saying which."""
+    ok = True
+    pu = _load("port_gates_pin", "port_gates.py")
+    gl = _load("gate_loop_pin", "gate-loop.py")
+    saved = {k: os.environ.get(k) for k in ("PORT_GRADLE", "PORT_STUB_VERSION")}
+    try:
+        for kind in ("single-version", "version branch"):
+            with tempfile.TemporaryDirectory() as d:
+                r = pathlib.Path(d).resolve() / "repo"
+                m = r / "mod"
+                (m / "src/main/java").mkdir(parents=True)
+                g = lambda *a: subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                               *a], capture_output=True, text=True, encoding="utf-8")
+                g("init", "-q", "-b", "work"); g("config", "core.autocrlf", "false")
+                (m / "gradle.properties").write_text("mod_id=examplemod\nminecraft_version=1.21.8\n", encoding="utf-8")
+                (m / "settings.gradle").write_text("rootProject.name = 'examplemod'\n", encoding="utf-8")
+                (m / "gradle-version.txt").write_text("9.9.1\n", encoding="utf-8")
+                if kind == "version branch":
+                    (r / ".port/1.21.8").mkdir(parents=True)
+                    (r / ".port/1.21.8/branch.properties").write_text("parent=main\n", encoding="utf-8")
+                    (r / ".port/1.21.8/gate-gradle-args.txt").write_text("-Pshard=ci\n", encoding="utf-8")
+                g("add", "-A"); g("commit", "-qm", "fixture")
+                stub = gl.write_gradle_stub(pathlib.Path(d).resolve() / "gradle")
+                os.environ["PORT_GRADLE"], os.environ["PORT_STUB_VERSION"] = str(stub), "9.9.1"
+                pu._GRADLE_SEEN.clear()
+                pu.gradle(m, ["build"], pathlib.Path(d) / "g.log", timeout=60)
+                ran_f = stub.parent / "ran-in.txt"
+                ran = ran_f.read_text(encoding="utf-8").splitlines() if ran_f.is_file() else []
+                win = lambda x: re.sub(r"^/([A-Za-z])/", lambda m_: m_.group(1) + ":/", x) if os.name == "nt" else x
+                checks = [("the pinned Gradle ran in the mod's folder", len(ran) == 2
+                           and pathlib.Path(win(ran[0])).resolve() == m and ran[1].split()[-2:] == ["build", "-Dorg.gradle.jvmargs=-Xmx6g"], ran)]
+                if kind == "version branch":
+                    checks += [("the version from the root's .port/", branch_version(m) == "1.21.8", branch_version(m)),
+                               ("the gate arguments from the root's .port/", pu.gate_gradle_args(m, "1.21.8") == ["-Pshard=ci"],
+                                pu.gate_gradle_args(m, "1.21.8"))]
+                pu._GRADLE_SEEN.clear(); os.environ["PORT_STUB_VERSION"] = "8.14"
+                try:
+                    pu.gradle(m, ["build"], pathlib.Path(d) / "g2.log", timeout=60)
+                    checks.append(("another Gradle version: refused", False, "ran"))
+                except SystemExit as e:
+                    checks.append(("another Gradle version: refused, naming both", "9.9.1" in str(e) and "8.14" in str(e), str(e)))
+                for what, good, got in checks:
+                    if not good:
+                        ok = False
+                        print(f"ci-gates self-check FAIL [pinned Gradle, {kind}]: {what}: {got!r}")
+    finally:
+        pu._GRADLE_SEEN.clear()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return ok
+
+
 def fork_gatec_check():
     """The fork's own Gate C (issue #308) on fixture forks of both kinds: the file read for the version gated, else the
     nearest lower one's (never a higher one's); a passing script is a PASS Gate C row, a failing one a FAIL row (its
@@ -1427,6 +1486,7 @@ def self_check():
         tier.write_text("class InfTier implements Tier {\n  public int getUses() { return 512; }\n}\n", encoding="utf-8")
         ok &= zero_uses_row(r, d) is None
     ok &= multimod_check()
+    ok &= pinned_gradle_check()
     ok &= fork_gatec_check()
     ok &= download_retry_check()
     print("self-check:", "OK" if ok else "FAIL")

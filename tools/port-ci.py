@@ -22,6 +22,13 @@ Several mods in one repository (opt-in; without it the workflow is byte-for-byte
   --also-path PATH (repeat)    a folder or file the mod builds from (a shared folder): a push to it runs this workflow.
   `promote --mod NAME` dispatches port-ci-<NAME>.yml.
 
+No Gradle wrapper (read from the checkout, no option): when no gradlew is found from the project (DIR, else the root)
+up to the git root, and the project pins a Gradle version -- DIR/gradle-version.txt (one line, e.g. 9.9.1), else a
+gradle/wrapper/gradle-wrapper.properties kept without its jar, the nearest up to the git root -- every Gradle job
+installs that version with gradle/actions/setup-gradle (read from the file at run time) and the gates run it from DIR
+(tools/port_gates.py gradle_route; locally a `gradle` on PATH, or PORT_GRADLE, of that version). With a gradlew the
+workflow is unchanged.
+
 A release gate of the fork's own (opt-in, a file rather than an option; without it the workflow is byte-for-byte what it
 was): .github/port-release-gate.json, {"schema": 1, "script": "<path>.py|.sh", "args": [...], "timeout_minutes": N},
 read here and refused when bad (release_gate), adds a `release-gate` job that runs the script as an argv on the release
@@ -612,7 +619,7 @@ def variant_values(values, variant_jars=(), dep_variants=(), dep_specs=(), sha_o
         if len(set(variant_jars)) != len(variant_jars):
             raise SystemExit("--variant-jar: the same glob given twice")
         deps = " ".join(_m2_jar(*DEP_JAR.fullmatch(d).groups()[3:]) for d in dep_specs if DEP_JAR.fullmatch(d))
-        pre, post = gradle_cache_steps()             # the shipped job builds the repository root
+        pre, post = gradle_cache_steps(pin=values.get("GRADLE_PIN"))     # the shipped job builds the repository root
         sv = dict(v, VARIANT_JARS=" ".join(variant_jars), SHIPPED_DEPS=deps, GRADLE_CACHE=pre, GRADLE_CACHE_SAVE=post)
         v.update(SHIPPED_JOB="\n\n" + render(SHIPPED_TEMPLATE.read_text(encoding="utf-8"), sv).rstrip("\n"),
                  RELEASE_NEEDS="[gates, shipped]", RELEASE_SHIPPED_IF=RELEASE_SHIPPED_IF)
@@ -932,9 +939,59 @@ MC_DERIVED_MODULES = ("com.mojang", "net.minecraft", "net.neoforged/neoform*", "
 MC_DERIVED_CACHES = ("neoformruntime", "minecraft*", "jars-*", "transforms-*", "*/transforms")
 
 
-def gradle_cache_steps(mod_dir=".", name=""):
+# A repository that keeps NO Gradle wrapper (no jar may be committed, so no gradle/wrapper/gradle-wrapper.jar) pins the
+# Gradle version its project builds with: gradle-version.txt beside the project's build (one line, e.g. 9.9.1), or a
+# gradle/wrapper/gradle-wrapper.properties kept without its jar (tools/port_gates.py gradle_route: a gradlew anywhere up
+# to the git root wins, so a fork with a wrapper renders exactly what it always did). Every Gradle job then installs
+# that version with gradle/actions/setup-gradle (its own cache off: the jobs keep theirs) before its build, reading the
+# version from the file at run time, so a bump of the pin needs no new workflow; the gates find it on PATH and check it.
+GRADLE_PIN_VERSION_RE = r"^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.]+)*$"     # tools/port_gates.py GRADLE_VERSION
+
+
+def gradle_pin(repo, proj):
+    """The pin file (relative to the repository root, posix) the Gradle project at `proj` builds with when no gradlew
+    is found up to the git root (tools/port_gates.py gradle_route), else None."""
+    route = _load_tool("port_gates_pin", "port_gates.py").gradle_route(proj)
+    if not route or route[0] != "pinned":
+        return None
+    return pathlib.Path(route[1]).resolve().relative_to(pathlib.Path(repo).resolve()).as_posix()
+
+
+def gradle_pin_steps(pin):
+    """The steps before a Gradle job's cache for a project with no wrapper whose Gradle version `pin` names
+    (gradle-version.txt, or a jar-less gradle-wrapper.properties): read the version (as port_gates.gradle_pin_of reads
+    it) and install it with setup-gradle. '' without a pin: a workflow with a wrapper is unchanged, byte for byte."""
+    if not pin:
+        return ""
+    if not REL_PATH.fullmatch(pin):
+        raise SystemExit(f"port-ci: the Gradle version pin {pin!r} is not a plain path inside the repository")
+    if pin.endswith("gradle-wrapper.properties"):
+        read = (f"v=$(tr -d '\\r' < \"{pin}\" | sed -n 's#^[[:space:]]*distributionUrl[[:space:]]*[=:].*/gradle-"
+                f"\\([^/[:space:]]*\\)-[a-z][a-z]*\\.zip[[:space:]]*$#\\1#p' | head -1)")
+    else:
+        read = f"v=$(tr -d '[:space:]' < \"{pin}\")"
+    return f"""
+      # No Gradle wrapper in this repository: the build uses the Gradle version pinned in {pin},
+      # installed by setup-gradle and found on PATH by the gates (tools/port-ci.py gradle_pin_steps).
+      - name: Gradle version (pinned in {pin}; no wrapper)
+        id: gradle-pin
+        run: |
+          {read}
+          if ! printf '%s' "$v" | grep -Eq '{GRADLE_PIN_VERSION_RE}'; then
+            echo "::error::{pin} pins no Gradle version this can read (got '$v'): write one line such as 9.9.1"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{{{ steps.gradle-pin.outputs.version }}}}
+          cache-disabled: true
+          add-job-summary: never"""
+
+
+def gradle_cache_steps(mod_dir=".", name="", pin=None):
     """(GRADLE_CACHE, GRADLE_CACHE_SAVE): the steps a Gradle job runs before its build (restore, and the count of
-    artifacts already there) and after it, whatever its outcome (the record, the public prune, the saves)."""
+    artifacts already there; first, for a project with no wrapper, its pinned Gradle: gradle_pin_steps) and after it,
+    whatever its outcome (the record, the public prune, the saves)."""
     files = [f"{mod_dir}/{f}" for f in GRADLE_CACHE_FILES] if mod_dir not in (".", "") else []
     files += [*GRADLE_CACHE_FILES, WRAPPER_PROPS]
     hashed = ", ".join(f"'{f}'" for f in files)
@@ -947,7 +1004,7 @@ def gradle_cache_steps(mod_dir=".", name=""):
                           + [f"            {mods_}/{m}" for mods_ in ("~/.gradle/caches/modules-2/files-2.1",)
                              for m in MC_DERIVED_MODULES])
     prune = " ".join(f"{mods}/{m}" for m in MC_DERIVED_MODULES)
-    pre = f"""
+    pre = gradle_pin_steps(pin) + f"""
       # The Gradle cache (tools/port-ci.py, gradle_cache_steps): a public repository's cache is readable by any fork's
       # pull request ("forks of a repository can create pull requests on the base branch and access caches on the base
       # branch", GitHub's docs, Dependency caching), so the main cache never keeps anything derived from Minecraft, on
@@ -1015,7 +1072,7 @@ def mod_values(values, mod_dir=None, name=None, also=()):
     folder, the path itself for a file). The placeholders that make the workflow one mod's of several (--mod-dir): its name, push paths, tag series,
     build folder, artifacts, promote check and publish config. With no mod_dir every one is the single-mod text."""
     if not mod_dir:
-        pre, post = gradle_cache_steps()
+        pre, post = gradle_cache_steps(pin=values.get("GRADLE_PIN"))
         return dict(values, MOD_TITLE="", TAG_GLOB="", MOD_DIR=".", LOGS="gate-logs-", JARS="jars", LIBS="build/libs",
                     MOD_PROPS="gradle.properties", TAG_NAME=values["MODID"], PROMOTE_TAG_CHECK="", PUBLISH_IF="",
                     PUBLISH_MOD="", MOD_PUSH="", GRADLE_CACHE=pre, GRADLE_CACHE_SAVE=post)
@@ -1030,7 +1087,7 @@ def mod_values(values, mod_dir=None, name=None, also=()):
              f'          esac\n')
     # a mod's releases are `<name>-<digit>...`: never by prefix alone, so a mod `a` never takes mod `a-b`'s tags
     mine = " || ".join(f"startsWith(github.event.release.tag_name, '{name}-{n}')" for n in range(10))
-    pre, post = gradle_cache_steps(mod_dir, name)
+    pre, post = gradle_cache_steps(mod_dir, name, values.get("GRADLE_PIN"))
     return dict(values, GRADLE_CACHE=pre, GRADLE_CACHE_SAVE=post,
                 MOD_TITLE=f" {name}", TAG_GLOB=f"{name}-[0-9]", MOD_DIR=mod_dir, LOGS=f"gate-logs-{name}-",
                 JARS=f"jars-{name}", LIBS=f"{mod_dir}/build/libs", MOD_PROPS=f"{mod_dir}/gradle.properties",
@@ -1320,7 +1377,7 @@ FIX_DEP = "o/lib@lib-1.0-mc1.21.1/lib-1.0_mr.jar=com.example.lib:lib:1.0"
 
 
 def fixture(deps=True, variant_jars=(), dep_variants=(), version_branch=False, owned=False, mod=None, gate=None,
-            gatec=None):
+            gatec=None, pin=None):
     """The workflow for fixed, invented values (no network: every sha256 is fake). The two option-free cases are
     recorded in tools/golden/port-ci-<case>.yml, captured from port-ci.py BEFORE --variant-jar/--dep-jar-variant
     existed: an option a fork does not use must not change one byte of its workflow."""
@@ -1330,7 +1387,7 @@ def fixture(deps=True, variant_jars=(), dep_variants=(), version_branch=False, o
     values = {"TARGET": "NeoForge 21.1.100 (Minecraft 1.21.1)", "BRANCH": "neoforge-1.21.1", "MC": "1.21.1",
               "MODID": "examplemod", "BASE": "master", "JAVA": "21", "MIGRATOR_REPO": "owner/migrator", "KIT_VERSION": "7",
               "KIT_SHA256": "b" * 64, "GATEC": "launch,spawn", "TAG_SUFFIX": "", "PRE_BUILD": pre,
-              "UPSTREAM": "https://github.com/a/examplemod"}
+              "UPSTREAM": "https://github.com/a/examplemod", "GRADLE_PIN": pin}   # pin: no wrapper, the Gradle pin file
     values = variant_values(values, list(variant_jars), list(dep_variants), [FIX_DEP] if deps else [], sha)
     values = release_gate_values(values, gate)      # gate: release_gate()'s dict, None for none
     values = records_values(kind_values(values, owned), version_branch)
@@ -1471,6 +1528,89 @@ def multimod_check():
                              capture_output=True, text=True, encoding="utf-8")
         ok &= want("mod cli: --also-path needs --mod-dir", bad.returncode != 0, "refused", bad.returncode)
     print(f"port-ci self-check: multi-mod --mod-dir: {'OK' if ok else 'FAIL'}")
+    return ok
+
+
+def pinned_gradle_ci_check():
+    """A repository with NO Gradle wrapper (its mod in a folder, the Gradle version pinned in the folder's
+    gradle-version.txt or a jar-less gradle-wrapper.properties): every Gradle job installs that version with
+    setup-gradle before its build, the version read from the file at run time (the step's script run here on both
+    kinds of pin, and a pin it cannot read refused); a repository with a gradlew renders no such step (the goldens,
+    and the CLI on the same checkout once a gradlew is added). Single-version and version-branch checkouts alike."""
+    import tempfile
+    ok = True
+    bash = _load_tool("gitbash", "gitbash.py").BASH
+    setup = "      - uses: gradle/actions/setup-gradle@v4\n"
+    wf = fixture(False, mod=("mod", "examplemod", []), pin="mod/gradle-version.txt",
+                 gatec={"file": ".port/1.21.1/gate-c.json", "timeout_minutes": 30})
+    ok &= want("pin: setup-gradle in each Gradle job (gates, gate-c)", wf.count(setup) == 2, 2, wf.count(setup))
+    gates = wf.split("\n  gates:\n", 1)[1].split("\n  release:\n", 1)[0]
+    order = [gates.find(x) for x in ("- uses: actions/setup-java@v4", "- name: Gradle version (pinned in mod/gradle-version.txt",
+                                     setup.strip(), "- name: Gradle cache (restore)", "- name: Build and gates")]
+    ok &= want("pin: after Java, before the cache and the build", -1 not in order and order == sorted(order), "in order", order)
+    ok &= want("pin: the version from the step's output", "          gradle-version: ${{ steps.gradle-pin.outputs.version }}\n"
+               "          cache-disabled: true\n" in wf, "present", "absent")
+    shipped = fixture(False, variant_jars=["*_mr.jar"], pin="gradle-version.txt")
+    ok &= want("pin: the shipped job too", shipped.count(setup) == 2, 2, shipped.count(setup))
+    for plain in (fixture(False), fixture(True), fixture(False, mod=("mod", "examplemod", []))):
+        ok &= want("no pin (a gradlew): no Gradle install step", "setup-gradle" not in plain and "gradle-pin" not in plain,
+                   "none", "present")
+    # the step's script, as the job runs it, on each kind of pin
+    with tempfile.TemporaryDirectory() as d:
+        dd = pathlib.Path(d)
+        cases = (("mod/gradle-version.txt", " 9.9.1\r\n", 0, "version=9.9.1"),
+                 ("mod/gradle/wrapper/gradle-wrapper.properties",
+                  "distributionBase=GRADLE_USER_HOME\r\ndistributionUrl=https\\://services.gradle.org/distributions/"
+                  "gradle-8.10-rc-1-all.zip\r\n", 0, "version=8.10-rc-1"),
+                 ("mod/gradle-version.txt", "latest\n", 1, ""))
+        for pin, text, rc, line in cases:
+            f = dd / pin; f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            step = gradle_pin_steps(pin).split("        run: |\n", 1)[1].split("\n      - uses:", 1)[0]
+            script = "\n".join(l[10:] for l in step.splitlines())
+            out = dd / "out.txt"
+            if out.exists():
+                out.unlink()
+            r = subprocess.run([bash, "-c", script], cwd=str(dd), env=dict(os.environ, GITHUB_OUTPUT=out.as_posix()),
+                               capture_output=True, text=True, encoding="utf-8")
+            got = out.read_text(encoding="utf-8").strip() if out.is_file() else ""
+            pg = _load_tool("port_gates_pinck", "port_gates.py")
+            ok &= want(f"pin step on {pin} {text.strip()!r}", r.returncode == rc and got == line
+                       and (rc or pg.gradle_pin_of(f.parent if f.name == "gradle-version.txt" else f.parents[2])[1] == line[8:]),
+                       (rc, line), (r.returncode, got, r.stdout + r.stderr))
+            f.unlink()
+    # the CLI: one mod in mod/ with no wrapper, single-version and on a version branch; then a gradlew at the root
+    for vb in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            r = pathlib.Path(d)
+            (r / "mod").mkdir()
+            (r / "mod/gradle.properties").write_text("mod_id=examplemod\nmod_version=1.0.0\nminecraft_version=1.21.8\n"
+                                                     "neo_version=21.8.50\n", encoding="utf-8")
+            (r / "mod/settings.gradle").write_text("rootProject.name = 'examplemod'\n", encoding="utf-8")
+            (r / "mod/build.gradle").write_text("// no toolchain line\n", encoding="utf-8")
+            (r / "mod/gradle-version.txt").write_text("9.9.1\n", encoding="utf-8")
+            if vb:
+                (r / ".port/1.21.8").mkdir(parents=True)
+                (r / ".port/1.21.8/branch.properties").write_text("parent=main\njava_version=21\n", encoding="utf-8")
+            g = lambda *a: subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+                                          capture_output=True, text=True, encoding="utf-8")
+            g("init", "-q", "-b", "neoforge-1.21.8" if vb else "main"); g("config", "core.autocrlf", "false")
+            g("add", "-A"); g("commit", "-qm", "fixture")
+            cli = lambda: subprocess.run([sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(r), "--mod-dir", "mod",
+                                          "--tag-name", "examplemod", "--kit-version", "7", "--kit-sha", "b" * 64, "--print"],
+                                         capture_output=True, text=True, encoding="utf-8")
+            p_ = cli()
+            kind = "version branch" if vb else "single-version"
+            ok &= want(f"pin cli ({kind}): setup-gradle reading mod/gradle-version.txt", p_.returncode == 0
+                       and p_.stdout.count(setup) == 1 and 'tr -d \'[:space:]\' < "mod/gradle-version.txt"' in p_.stdout
+                       and 'ci-gates.py --repo mod --modid "examplemod"' in p_.stdout
+                       and (('branches: ["neoforge-1.21.8"]' in p_.stdout) if vb else True), "rendered", p_.stdout[-300:] + p_.stderr)
+            (r / "gradlew").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            p_ = cli()
+            ok &= want(f"pin cli ({kind}): a gradlew at the root, no Gradle install", p_.returncode == 0 and "setup-gradle" not in p_.stdout,
+                       "none", p_.stderr[-300:])
+    print(f"port-ci self-check: no wrapper, pinned Gradle: {'OK' if ok else 'FAIL'}")
     return ok
 
 
@@ -3132,6 +3272,7 @@ def self_check():
     ok &= reuse_check()
     ok &= default_branch_check()
     ok &= multimod_check()
+    ok &= pinned_gradle_ci_check()
     ok &= release_gate_check()
     ok &= gatec_check()
     ok &= diagnosis_check()
@@ -3234,7 +3375,8 @@ def main():
                          floor=max(pinned_kits(f.read_text(encoding="utf-8", errors="replace") for f in wfs), default=None))
     values = {"TARGET": f"NeoForge {neo} (Minecraft {mc})", "BRANCH": branch, "MC": mc, "MODID": a.modid,
               "BASE": base, "JAVA": java_version(repo, mc, proj), "MIGRATOR_REPO": mrepo, "KIT_VERSION": str(kver), "KIT_SHA256": ksha,
-              "GATEC": a.gatec, "TAG_SUFFIX": a.tag_suffix, "PRE_BUILD": "\n".join(x for x in (dep_jars(a.dep_jar), pre_build(a.dep)) if x), "UPSTREAM": a.upstream or "the original"}
+              "GATEC": a.gatec, "TAG_SUFFIX": a.tag_suffix, "PRE_BUILD": "\n".join(x for x in (dep_jars(a.dep_jar), pre_build(a.dep)) if x), "UPSTREAM": a.upstream or "the original",
+              "GRADLE_PIN": gradle_pin(repo, proj)}     # no gradlew up to the root: the Gradle version it pins (setup-gradle)
     values = variant_values(values, a.variant_jar, a.dep_jar_variant, a.dep_jar)
     values = release_gate_values(values, release_gate(repo))     # .github/port-release-gate.json, refused when bad
     fk = _load_tool("fork_kind", "fork-kind.py")
