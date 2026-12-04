@@ -212,6 +212,45 @@ for m in miss:
 sys.exit(1 if miss or "INVULNERABLE_DURATION;" in t or "INVULNERABLE_DURATION /" in t else 0)
 PY
 
+# a 1.21.1 base's spellings come back up through the 1.21.4, 1.21.5 and 1.21.8 tables (a mod written on 1.21.8 and
+# downported to be its ladder's base): ClickEvent/HoverEvent records, getOrLoad's Optional, WorldVersion.name(), deferred
+# tooltips. An unrelated getName(), a mod's own renderTooltip(GuiGraphics, ...) and a method-reference thenAccept are kept.
+mkdir -p "$T/up/src/a"
+cat > "$T/up/src/a/Chat.java" <<'JAVA'
+package a;
+class Chat extends Screen {
+    Style s(String hex, Component name) { return Style.EMPTY.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/f add " + hex))
+            .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("Add " + name.getString()))); }
+    Style c(String v) { return Style.EMPTY.withClickEvent(new ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, v)); }
+    String v(Player p) { return SharedConstants.getCurrentVersion().getName() + p.getName(); }
+    void skin(GameProfile gp) {
+        mc.getSkinManager().getOrLoad(gp).thenAccept(skin -> SKINS.put(id(gp), skin));
+    }
+    void ref(GameProfile gp) { mc.getSkinManager().getOrLoad(gp).thenAccept(this::keep); }
+    public void render(GuiGraphics g, int x, int y, float p) { g.renderTooltip(this.font, Component.literal("hi"), x, y); }
+    void renderTooltip(GuiGraphics g, int x, int y) {}
+    void own(GuiGraphics g) { this.renderTooltip(g, 1, 2); }
+}
+JAVA
+prev="$T/up/src"
+for v in 1.21.4 1.21.5 1.21.8; do
+  python3 templates/fork-layer/tools/prepare-sources.py --src "$prev" --renames templates/fork-layer/shared/$v/renames.tsv --out "$T/up/$v" >/dev/null 2>&1
+  prev="$T/up/$v"
+done
+python3 - "$T/up/1.21.8/a/Chat.java" <<'PY' && ok "a 1.21.1 base carried up to 1.21.8: ClickEvent/HoverEvent records, getOrLoad's Optional, WorldVersion.name(), deferred tooltips; an unrelated getName(), a method reference and a mod's own renderTooltip kept" || bad "the 1.21.4/1.21.5/1.21.8 rows for a 1.21.1 base rewrote the wrong thing or missed one"
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+want = ['new ClickEvent.RunCommand("/f add " + hex)', 'new HoverEvent.ShowText(Component.literal("Add " + name.getString()))',
+        "new ClickEvent.CopyToClipboard(v)", "getCurrentVersion().name() + p.getName()",
+        "thenAccept(mv$skin -> mv$skin.ifPresent(skin -> SKINS.put(id(gp), skin)));", ".getOrLoad(gp).thenAccept(this::keep);",
+        'g.setTooltipForNextFrame(this.font, Component.literal("hi"), x, y);', "void renderTooltip(GuiGraphics g, int x, int y) {}",
+        "this.renderTooltip(g, 1, 2);"]
+miss = [w for w in want if w not in t]
+for m in miss:
+    print("  missing: " + m, file=sys.stderr)
+sys.exit(1 if miss or "Action." in t else 0)
+PY
+
 # the guard's mark is its own: a mod's private-use glyph (U+E000) in a string, in a file with a mulPose call, is kept
 python3 - "$T" <<'PY' && ok "prepare-sources: a literal U+E000 glyph is kept byte for byte in a file the mulPose guard marks" || bad "the overload guard deleted a mod's own U+E000 character"
 import pathlib, subprocess, sys
