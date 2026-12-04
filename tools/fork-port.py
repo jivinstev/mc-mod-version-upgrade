@@ -127,6 +127,17 @@ def load(name, file):
     return m
 
 
+_PG = []
+
+
+def port_gates():
+    """tools/port_gates.py, loaded once: its Gradle rule (gradlew_cmd) is asked on every Gradle call, and loading it runs
+    `git --exec-path` on Windows (gitbash) and forgets which Gradle --version it already checked."""
+    if not _PG:
+        _PG.append(load("port_gates_fp", "port_gates.py"))
+    return _PG[0]
+
+
 # ---------------------------------------------------------------- pure helpers (covered by --self-check)
 
 
@@ -2134,7 +2145,7 @@ class Run:
         """The start of a Gradle call for the project at cwd (default: the checkout's root), run from there: its
         `gradlew`, else the nearest wrapper up to the git root (a mod folder of several), else the Gradle version it pins
         when the repository keeps no wrapper (tools/port_gates.py gradlew_cmd, the one rule)."""
-        return load("port_gates_fp", "port_gates.py").gradlew_cmd(cwd or self.repo)
+        return port_gates().gradlew_cmd(cwd or self.repo)
 
     def gradle(self, tasks, log, cwd=None):
         init = [str(x) for x in ("--init-script", ROOT / "tools/maxerrs.init.gradle",
@@ -3625,7 +3636,8 @@ def self_check():
             Run(a_).gradle(["compileJava"], str(repo / "g.log"))
         finally:
             subprocess.run = real_run
-        cmd, kw = seen[0]
+        # the Gradle call itself (on Windows, loading the Gradle rule may first run `git --exec-path`)
+        cmd, kw = next((x for x in seen if "compileJava" in x[0]), (None, {}))
         opts = (kw.get("env") or {}).get("GRADLE_OPTS", "")
         expect("-Dorg.gradle.daemon=false" in opts and kw["env"].get("PATH") == os.environ.get("PATH"),
                f"a version branch's Gradle runs daemon-less (GRADLE_OPTS), with the rest of the environment: {opts!r}")
@@ -4047,7 +4059,7 @@ def self_check_one_mod_pinned():
         if not c:
             ok = False; print("FAIL (one mod, pinned Gradle):", msg)
     fb = fork_branches()
-    pg = load("port_gates_fp1", "port_gates.py")
+    pg = port_gates()          # the module Run asks, so its checked-version cache is the one cleared here
     t = "1.21.8"
     saved = {k: os.environ.get(k) for k in ("PORT_GRADLE", "PORT_STUB_VERSION", "MMVU_STUB_LOG")}
     with tempfile.TemporaryDirectory() as d:
