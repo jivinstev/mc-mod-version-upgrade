@@ -57,20 +57,25 @@ from gitbash import BASH   # noqa: E402  (Git Bash on Windows; plain bash elsewh
 _PG = None
 
 
-def gradlew(work):
-    """[BASH, the Gradle wrapper for the project at `work`]: its own gradlew, else the nearest one above it up to the git
-    root (a mod folder of a repository of several mods; tools/port_gates.py gradlew_of, the one lookup every gate
-    tool uses)."""
+def _pg():
     global _PG
     if _PG is None:
         spec = importlib.util.spec_from_file_location("port_gates", ROOT / "tools/port_gates.py")
         _PG = importlib.util.module_from_spec(spec); sys.modules.setdefault("port_gates", _PG); spec.loader.exec_module(_PG)
-    return _PG.gradlew_cmd(work)
+    return _PG
+
+
+def gradlew(work):
+    """The start of a Gradle call for the project at `work`: [BASH, its own gradlew, else the nearest one above it up to
+    the git root] (a mod folder of a repository of several mods), else the Gradle version it pins when there is no
+    wrapper (tools/port_gates.py gradlew_cmd, the one rule every gate tool uses)."""
+    return _pg().gradlew_cmd(work)
 
 
 def has_gradlew(work):
-    """Does the project at `work` have a Gradle wrapper, its own or an ancestor's (gradlew)?"""
-    return gradlew(work)[1] != "gradlew" or (pathlib.Path(work) / "gradlew").exists()
+    """Can the project at `work` be built: a Gradle wrapper, its own or an ancestor's (gradlew), or a pinned Gradle
+    version (tools/port_gates.py has_gradle)?"""
+    return _pg().has_gradle(work)
 
 PROMPT = """A Minecraft mod ported to {target} compiles, but its headless GameTest server (Gate B) fails:
 
@@ -1062,6 +1067,103 @@ def multimod_gradlew_check():
     return ok
 
 
+# A stand-in `gradle` for pinned_gradle_check: prints its version (PORT_STUB_VERSION) for --version, else records the
+# directory it ran in and its arguments beside itself
+GRADLE_STUB = ('#!/usr/bin/env bash\n'
+               'if [ "$1" = "--version" ]; then printf \'\\n------\\nGradle %s\\n------\\n\' "$PORT_STUB_VERSION"; exit 0; fi\n'
+               'pwd > "$(dirname "$0")/ran-in.txt"\necho "$@" >> "$(dirname "$0")/ran-in.txt"\n')
+
+
+def write_gradle_stub(path):
+    """GRADLE_STUB at `path`, LF and executable (run as itself off Windows, through Git Bash on it)."""
+    path = pathlib.Path(path)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(GRADLE_STUB)
+    if os.name != "nt":
+        path.chmod(0o755)
+    return path
+
+
+def pinned_gradle_check():
+    """A project with NO Gradle wrapper up to the git root (a repository that keeps no jar: its mod in a folder, the
+    Gradle version pinned in that folder's gradle-version.txt or a jar-less gradle-wrapper.properties) is built by the
+    Gradle it pins, from its folder: a gradlew anywhere up to the git root still wins (every fork with a wrapper is
+    unchanged), the nearest pin counts, never one above the git root; the Gradle found (PORT_GRADLE, else PATH) must be
+    that version, and a wrong one, none, or an unreadable pin stops with what to install."""
+    import tempfile
+    pg = _pg()
+    ok = True
+
+    def want(what, good, got=None):
+        nonlocal ok
+        if not good:
+            ok = False
+            print(f"gate-loop self-check FAIL [pinned Gradle]: {what}: {got!r}")
+    saved = {k: os.environ.get(k) for k in ("PORT_GRADLE", "PORT_STUB_VERSION")}
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            top = pathlib.Path(d).resolve()
+            (top / "gradle-version.txt").write_text("1.0\n", encoding="utf-8")         # above the git root: never read
+            r = top / "repo"
+            m = r / "mod"
+            m.mkdir(parents=True); (r / ".git").mkdir()
+            want("no wrapper, no pin: nothing to build with", pg.gradle_route(m) is None and not has_gradlew(m)
+                 and gradlew(m) == [BASH, "gradlew"], gradlew(m))
+            (m / "gradle-version.txt").write_text("9.9.1\n", encoding="utf-8")
+            want("the folder's gradle-version.txt", pg.gradle_route(m) == ("pinned", m / "gradle-version.txt", "9.9.1")
+                 and has_gradlew(m), pg.gradle_route(m))
+            (m / "sub").mkdir()
+            want("the nearest pin up to the git root", pg.gradle_route(m / "sub")[1:] == (m / "gradle-version.txt", "9.9.1"),
+                 pg.gradle_route(m / "sub"))
+            (m / "gradle-version.txt").unlink()
+            (m / "gradle/wrapper").mkdir(parents=True)
+            (m / "gradle/wrapper/gradle-wrapper.properties").write_text(
+                "distributionBase=GRADLE_USER_HOME\r\ndistributionUrl=https\\://services.gradle.org/distributions/"
+                "gradle-8.10-rc-1-bin.zip\r\n", encoding="utf-8")
+            want("a jar-less wrapper's distributionUrl (CRLF)", pg.gradle_route(m)[2] == "8.10-rc-1", pg.gradle_route(m))
+            (m / "gradle-version.txt").write_text("9.9.1", encoding="utf-8")
+            want("gradle-version.txt before the wrapper's properties", pg.gradle_route(m)[2] == "9.9.1", pg.gradle_route(m))
+            stub = write_gradle_stub(top / "gradle")
+            os.environ["PORT_GRADLE"], os.environ["PORT_STUB_VERSION"] = str(stub), "9.9.1"
+            cmd = gradlew(m)
+            want("the pinned Gradle is PORT_GRADLE", pathlib.Path(cmd[-1]).resolve() == stub.resolve(), cmd)
+            subprocess.run([*cmd, "build", "-x", "test"], cwd=str(m), capture_output=True, timeout=60)
+            ran = (top / "ran-in.txt").read_text(encoding="utf-8").splitlines() if (top / "ran-in.txt").is_file() else []
+            win = lambda x: re.sub(r"^/([A-Za-z])/", lambda m_: m_.group(1) + ":/", x) if os.name == "nt" else x
+            want("it runs in the mod's folder", len(ran) == 2 and pathlib.Path(win(ran[0])).resolve() == m
+                 and ran[1] == "build -x test", ran)
+            for ver, pin, says in (("9.9.0", "9.9.1", "but"), ("9.9.1", "nine", "pins no Gradle version")):
+                pg._GRADLE_SEEN.clear(); os.environ["PORT_STUB_VERSION"] = ver
+                (m / "gradle-version.txt").write_text(pin, encoding="utf-8")
+                try:
+                    got = gradlew(m)
+                    want(f"Gradle {ver} for a pin of {pin!r}: refused", False, got)
+                except SystemExit as e:
+                    want(f"Gradle {ver} for a pin of {pin!r}: refused, saying what", says in str(e)
+                         and "gradle-version.txt" in str(e), str(e))
+            (m / "gradle-version.txt").write_text("9.9.1", encoding="utf-8")
+            os.environ.pop("PORT_GRADLE")
+            saved_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = str(top / "empty")
+            try:
+                gradlew(m); want("no gradle anywhere: refused", False)
+            except SystemExit as e:
+                want("no gradle anywhere: refused, naming the version", "install Gradle 9.9.1" in str(e), str(e))
+            finally:
+                os.environ["PATH"] = saved_path
+            (r / "gradlew").write_text(GRADLE_STUB, encoding="utf-8")
+            want("a gradlew up to the git root still wins over a pin", pg.gradle_route(m) == ("wrapper", (r / "gradlew").as_posix())
+                 and gradlew(m)[0] == BASH, pg.gradle_route(m))
+    finally:
+        pg._GRADLE_SEEN.clear()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return ok
+
+
 def self_check():
     crash = ("[x] FATAL\nCaused by: java.lang.RuntimeException: wrapper\n\tat net.neoforged.fml.X.y(X.java:1)\n"
              "Caused by: java.lang.IllegalArgumentException: class a.b.H has no @SubscribeEvent methods\n"
@@ -1299,6 +1401,7 @@ def self_check():
                                                   "last": "[1.0] Memory cgroup out of memory: Killed process 9 (java)"}) or "")
     ok &= gatec_lock_check()
     ok &= multimod_gradlew_check()
+    ok &= pinned_gradle_check()
     print("self-check:", "OK" if ok else f"FAIL {k} {text!r}")
     return 0 if ok else 1
 

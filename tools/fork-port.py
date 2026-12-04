@@ -2131,9 +2131,10 @@ class Run:
         return self.fb.info(self.repo, self.t)
 
     def gradlew(self, cwd=None):
-        """The start of a Gradle call: the root's `gradlew`, or for a mod folder (cwd) the nearest wrapper up to the git
-        root (tools/port_gates.py gradlew_cmd), run from that folder."""
-        return [BASH, "gradlew"] if cwd is None else load("port_gates_fp", "port_gates.py").gradlew_cmd(cwd)
+        """The start of a Gradle call for the project at cwd (default: the checkout's root), run from there: its
+        `gradlew`, else the nearest wrapper up to the git root (a mod folder of several), else the Gradle version it pins
+        when the repository keeps no wrapper (tools/port_gates.py gradlew_cmd, the one rule)."""
+        return load("port_gates_fp", "port_gates.py").gradlew_cmd(cwd or self.repo)
 
     def gradle(self, tasks, log, cwd=None):
         init = [str(x) for x in ("--init-script", ROOT / "tools/maxerrs.init.gradle",
@@ -2278,11 +2279,11 @@ class Run:
                     "choices": [f"stage it by hand: git worktree add <dir> {name} && ./gradlew createMinecraftArtifacts"]}
         old = self.artifacts(work, pv)[0]
         if not old:
-            self.sh([BASH, "gradlew", "createMinecraftArtifacts", "--console=plain", *gradle_args(self.env)],
+            self.sh([*self.gradlew(work), "createMinecraftArtifacts", "--console=plain", *gradle_args(self.env)],
                     self.work / "stage-prev.log", cwd=work)
             old = self.artifacts(work, pv)[0]
         if not old:          # NeoGradle has no createMinecraftArtifacts: compiling stages the game
-            self.sh([BASH, "gradlew", "compileJava", "--console=plain", *gradle_args(self.env)],
+            self.sh([*self.gradlew(work), "compileJava", "--console=plain", *gradle_args(self.env)],
                     self.work / "stage-prev-compile.log", cwd=work)
             old = self.artifacts(work, pv)[0]
         new, _ = self.artifacts()
@@ -3867,6 +3868,7 @@ def self_check():
     ok = self_check_freeze() and ok
     ok = self_check_regenerate() and ok
     ok = self_check_mods() and ok
+    ok = self_check_one_mod_pinned() and ok
     print("self-check:", "OK" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -4028,6 +4030,107 @@ def self_check_mods():
         expect(rc == 2 and "single-version fork" in buf.getvalue() and not (repo / "build").exists()
                and fb.checkout_version(repo) is None and fb.sv_version(repo, repo) is None,
                f"single-version, several mods: refused (exit {rc}), nothing written")
+    return ok
+
+
+def self_check_one_mod_pinned():
+    """One mod in a folder (mod/) of a version branch whose repository keeps NO Gradle wrapper (the folder pins its
+    Gradle in gradle-version.txt; a stand-in Gradle, PORT_GRADLE, answers here): fork-port measures and gates it like
+    any repository of mods -- the compile run by the pinned Gradle from the folder, ci-gates.py once with --repo mod and
+    its mod_id, the gate record in .port/<t>/mod/GATES.md -- and fork-kind names it (mods=mod)."""
+    import contextlib, io
+    from subprocess import CompletedProcess
+    ok = True
+
+    def expect(c, msg):
+        nonlocal ok
+        if not c:
+            ok = False; print("FAIL (one mod, pinned Gradle):", msg)
+    fb = fork_branches()
+    pg = load("port_gates_fp1", "port_gates.py")
+    t = "1.21.8"
+    saved = {k: os.environ.get(k) for k in ("PORT_GRADLE", "PORT_STUB_VERSION", "MMVU_STUB_LOG")}
+    with tempfile.TemporaryDirectory() as d:
+        repo = pathlib.Path(d).resolve() / "one"; repo.mkdir()
+        stub_log = pathlib.Path(d) / "gradle-calls.txt"
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8",
+                                      check=True).stdout
+
+        def w(rel, text, mode=None):
+            f = repo / rel if not pathlib.Path(rel).is_absolute() else pathlib.Path(rel)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "w", encoding="utf-8", newline="\n") as fh:      # LF: the stand-in Gradle is a bash script
+                fh.write(text)
+            if mode and os.name != "nt":
+                f.chmod(mode)
+        g("init", "-q", "-b", "main"); g("config", "user.email", "a@b"); g("config", "user.name", "a")
+        g("config", "core.autocrlf", "false")
+        w(".gitignore", "build/\n")
+        w("mod/gradle.properties", f"mod_id=examplemod\nmod_version=0.1.0\nminecraft_version={t}\n")
+        w("mod/settings.gradle", "rootProject.name = 'examplemod'\n")
+        w("mod/gradle-version.txt", "9.9.1\n")
+        w("mod/src/main/java/com/example/mod/Mod.java", "package com.example.mod;\npublic class Mod {}\n")
+        w(f".port/{t}/branch.properties", f"minecraft_version={t}\nbranch=neoforge-{t}\n")
+        g("add", "-A"); g("commit", "-qm", "one mod"); g("checkout", "-q", "-b", f"neoforge-{t}")
+        gradle = pathlib.Path(d).resolve() / "gradle"
+        w(str(gradle), '#!/usr/bin/env bash\nif [ "$1" = "--version" ]; then echo "Gradle $PORT_STUB_VERSION"; exit 0; fi\n'
+          + MODS_STUB_GRADLEW.split("\n", 1)[1], 0o755)
+        fk = fb.fork_kind()
+        expect(fb.mod_dirs(repo) == ["mod"] and fk.mod_dirs(repo) == ["mod"] and fb.checkout_version(repo) == t,
+               f"one mod folder: mods=mod, the version from it: {fb.mod_dirs(repo)} {fb.checkout_version(repo)}")
+        expect(pg.gradle_route(repo / "mod") == ("pinned", repo / "mod/gradle-version.txt", "9.9.1"),
+               f"no wrapper: the folder's pinned Gradle: {pg.gradle_route(repo / 'mod')}")
+        calls, real_sh = [], Run.sh
+
+        def fake_sh(self, cmd, log=None, cwd=None):
+            tool = pathlib.Path(str(cmd[1])).name if len(cmd) > 1 else ""
+            if tool == "ci-gates.py":
+                arg = lambda k: cmd[cmd.index(k) + 1]
+                folder = pathlib.Path(arg("--repo"))
+                calls.append(("ci-gates", folder.name, arg("--modid")))
+                b = subprocess.run([*pg.gradlew_cmd(folder), "build"], cwd=folder, capture_output=True, text=True,
+                                   encoding="utf-8", env=self.env)
+                rows = ["[ci-gates] author build: " + ("PASS" if b.returncode == 0 else "FAIL"), "[ci-gates] Gate A: PASS",
+                        "[ci-gates] Gate B -- server: PASS", "[ci-gates] Gate C -- real client, `launch`: PASS"]
+                pathlib.Path(log).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(log).write_text("\n".join(rows) + "\n", encoding="utf-8")
+                pathlib.Path(arg("--summary")).write_text(
+                    f"Gates at `{g('rev-parse', 'HEAD').strip()}` for Minecraft {t}\n\n" + "".join(
+                        f"| {r_.split('] ', 1)[1].rsplit(': ', 1)[0]} | {r_.rsplit(': ', 1)[1]} | x |\n" for r_ in rows),
+                    encoding="utf-8")
+                return CompletedProcess(cmd, b.returncode, "", "")
+            if tool in ("audit-mixin-targets.py", "audit-event-listeners.py"):
+                calls.append((tool, pathlib.Path(str(cmd[2])).name))
+                return CompletedProcess(cmd, 0, "checked 1 target: all targets match\n", "")
+            return real_sh(self, cmd, log, cwd)
+        old_argv = sys.argv
+        sys.argv = ["fork-port.py", "--repo", str(repo), "--target", t, "--from-stage", "measure", "--budget", "0",
+                    "--max-errors", "0", "--gates", "full"]
+        os.environ.update(PORT_GRADLE=str(gradle), PORT_STUB_VERSION="9.9.1", MMVU_STUB_LOG=str(stub_log))
+        pg._GRADLE_SEEN.clear()
+        Run.sh = fake_sh
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = main()
+        finally:
+            Run.sh, sys.argv = real_sh, old_argv
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        out = buf.getvalue()
+        stub = stub_log.read_text(encoding="utf-8").splitlines() if stub_log.is_file() else []
+        tdir = repo / ".port" / t
+        expect(any(x.startswith("mod|compileJava") for x in stub) and not any(x.startswith("one|") for x in stub),
+               f"the compile runs the pinned Gradle from the mod's folder, never the root: {stub}")
+        expect([c for c in calls if c[0] == "ci-gates"] == [("ci-gates", "mod", "examplemod")],
+               f"ci-gates.py once with --repo mod and its mod_id: {calls}")
+        expect(any(x.startswith("mod|build") for x in stub) and (repo / "mod/build/libs/mod-1.0.jar").is_file(),
+               f"the author build ran in the folder by the pinned Gradle: {stub}")
+        expect(rc in (0, UNDONE_EXIT) and (tdir / "mod/GATES.md").is_file() and not (tdir / "GATES.md").exists(),
+               f"a green full run: exit {rc}, the record in .port/{t}/mod/GATES.md\n{out[-600:]}")
     return ok
 
 
