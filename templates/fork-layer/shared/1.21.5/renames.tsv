@@ -137,4 +137,19 @@ re:"([a-z0-9_.-]+):geo/([\w/.-]+?)\.geo\.json"	"\1:\2"
 re:"([a-z0-9_.-]+):animations/([\w/.-]+?)\.animation\.json"	"\1:\2"
 re:"geo/"\s*\+\s*([\w.()]+)\s*\+\s*"\.geo\.json"	\1
 re:"animations/"\s*\+\s*([\w.()]+)\s*\+\s*"\.animation\.json"	\1
+# ---- 1.21.5: ClickEvent and HoverEvent are interfaces with a record per action (the Action enum is no longer an argument,
+# it is the type you construct). The ClickEvent rows are the 26.2 table's (X138: any balanced argument, the bare `Action.X`
+# a nested import produces, every action); found missing here by a 1.21.8 -> 1.21.1 downport whose 1.21.1 spelling had to
+# come back up through this rung.
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.SUGGEST_COMMAND,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.SuggestCommand(\1)
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.RUN_COMMAND,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.RunCommand(\1)
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.OPEN_URL,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.OpenUrl(java.net.URI.create(\1))
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.OPEN_FILE,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.OpenFile(\1)
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.COPY_TO_CLIPBOARD,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.CopyToClipboard(\1)
+re:new ClickEvent\(\s*(?:ClickEvent\.)?Action\.CHANGE_PAGE,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new ClickEvent.ChangePage(Integer.parseInt(\1))
+# HoverEvent: SHOW_TEXT takes the same Component, SHOW_ENTITY the same EntityTooltipInfo; SHOW_ITEM's 1.21.1 ItemStackInfo
+# wrapper is gone (ShowItem takes the ItemStack), so only the `new HoverEvent.ItemStackInfo(stack)` form is rewritten.
+re:new HoverEvent\(\s*(?:HoverEvent\.)?Action\.SHOW_TEXT,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new HoverEvent.ShowText(\1)
+re:new HoverEvent\(\s*(?:HoverEvent\.)?Action\.SHOW_ENTITY,\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)	new HoverEvent.ShowEntity(\1)
+re:new HoverEvent\(\s*(?:HoverEvent\.)?Action\.SHOW_ITEM,\s*new (?:HoverEvent\.)?ItemStackInfo\(\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)\s*\)\s*\)	new HoverEvent.ShowItem(\1)
 #!strict

@@ -32,4 +32,8 @@ re:(method = "renderScreenEffect"[^;{]*?\(\s*Minecraft \w+,\s*PoseStack \w+,)(\s
 # NOT on 26.3: NeoForge 26.3 has no NeoForgeRenderTypes.getItemLayeredTranslucent (cannot find symbol); vanilla's
 # RenderTypes.entityTranslucentCull(texture) is back there (RenderPipelines.ENTITY_TRANSLUCENT_CULL, culled). CATALOG M73.
 re:\bRenderType\.entityTranslucentCull\(	net.neoforged.neoforge.client.NeoForgeRenderTypes.getItemLayeredTranslucent(
+# ---- 1.21.4: SkinManager.getOrLoad(GameProfile) returns CompletableFuture<Optional<PlayerSkin>> (1.21.1-1.21.3: <PlayerSkin>).
+# The 1.21.1 idiom, a one-line expression lambda handed the skin, is wrapped so the lambda runs only when there is one
+# (measured: 21.3.100 has the old type, 21.4.161 the new). A method reference or a block lambda is the fork's to write.
+re:(?m)\.getOrLoad\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)\.thenAccept\(\s*(\w+)\s*->\s*(.+?)\);[ \t]*$	.getOrLoad(\1).thenAccept(mv$\2 -> mv$\2.ifPresent(\2 -> \3));
 #!strict

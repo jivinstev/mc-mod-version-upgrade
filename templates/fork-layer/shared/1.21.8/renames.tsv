@@ -53,4 +53,17 @@ re:(\bextends\s+[\w$.]*Screen\b(?:(?!public void render\(GuiGraphics\b)[\s\S])*?
 # (CATALOG M75). Write it opaque: 0xRRGGBB -> 0xFFRRGGBB, only where the literal is a whole argument of one of those
 # calls (followed by `,` or `)`). A COMPUTED colour (a variable, a mix) is the fork's: wrap it in ARGB.opaque(...).
 re:(\.(?:drawString|drawCenteredString|drawWordWrap)\([^;]*?,\s*)0x([0-9A-Fa-f]{6})(\s*[,)])	\g<1>0xFF\2\3
+# ---- 1.21.6: WorldVersion's accessors are record-style: getName() -> name() (and getDataVersion() -> dataVersion(),
+# getPackVersion(type) -> packVersion(type), CATALOG M101). Anchored on getCurrentVersion() so an unrelated getName() is untouched.
+re:\bgetCurrentVersion\(\)\.getName\(\)	getCurrentVersion().name()
+re:\bgetCurrentVersion\(\)\.getDataVersion\(\)	getCurrentVersion().dataVersion()
+re:\bgetCurrentVersion\(\)\.getPackVersion\(	getCurrentVersion().packVersion(
+# ---- 1.21.6: GuiGraphics no longer draws a tooltip on the spot; it is queued for the end of the frame. renderTooltip(font,
+# ...) / renderComponentTooltip(font, ...) -> setTooltipForNextFrame / setComponentTooltipForNextFrame with the same
+# arguments (the Component, ItemStack, List<Component>+Optional and List<FormattedCharSequence> overloads all carry over).
+# Anchored on a first argument that is a font, so a mod's own renderTooltip(GuiGraphics, ...) method is left alone. The
+# ClientTooltipPositioner overload gained a boolean, and Screen.setTooltipForNextRenderPass(...) is gone with no
+# argument-for-argument successor (it needs the GuiGraphics and the mouse position): both are the fork's to write.
+re:\.renderTooltip\(\s*((?:this\.|[\w$]+\.)?font(?:\(\))?\s*,)	.setTooltipForNextFrame(\1
+re:\.renderComponentTooltip\(\s*((?:this\.|[\w$]+\.)?font(?:\(\))?\s*,)	.setComponentTooltipForNextFrame(\1
 #!strict
