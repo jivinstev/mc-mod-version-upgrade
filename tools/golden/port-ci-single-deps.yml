@@ -285,6 +285,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          # a re-run job replaces its earlier attempt's artifact: two of one name and the release reads the older (stale FAIL)
+          overwrite: true
           name: gate-logs-${{ matrix.env }}
           path: |
             ${{ runner.temp }}/port-ci/*.log
@@ -304,6 +306,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.env == 'full'
         with:
+          # a re-run job replaces its earlier attempt's artifact: two of one name and the release reads the older (stale FAIL)
+          overwrite: true
           name: jars
           path: |
             build/libs/*.jar
