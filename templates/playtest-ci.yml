@@ -75,8 +75,6 @@ __ENVIRONMENT__
       PROPS: ${{ fromJSON(needs.plan.outputs.out).props }}
       PLAYTESTS: ${{ toJSON(matrix.playtests) }}
       HOME_PROP: ${{ matrix.home_prop }}
-      PT_PLAN: ${{ runner.temp }}/work/plan.json
-      PT_PROPS: ${{ runner.temp }}/props.txt
       GH_TOKEN: ${{ github.token }}
       GALLIUM_DRIVER: llvmpipe
       ALSOFT_DRIVERS: 'null'
@@ -114,6 +112,9 @@ __ENVIRONMENT__
           find "$R/mc/runtime" -name java.exe | while read -r j; do cp "$R/mesa/x64/"*.dll "$(dirname "$j")/"; echo "Mesa beside $j"; done
       - name: Set up the leg
         if: ${{ '__SETUP__' != '' }}
+        env:                      # the runner context is a step's, not a job's
+          PT_PLAN: ${{ runner.temp }}/work/plan.json
+          PT_PROPS: ${{ runner.temp }}/props.txt
         run: |
           case "__SETUP__" in
             *.ps1) pwsh -NoProfile -File "repo/__SETUP__" ;;
@@ -122,6 +123,7 @@ __ENVIRONMENT__
       - name: Run the playtests
         env:
           PT_NONE: ''
+          PT_PROPS: ${{ runner.temp }}/props.txt
 __SECRETS__
         run: |
           OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"

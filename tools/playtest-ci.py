@@ -467,6 +467,9 @@ def self_check():
     expect("pull_request" not in wf, "no pull request runs it (secrets, and a fork's code)")
     expect("playtest.py explain" in wf, "a failed playtest is explained in the job log, not only in its artifact")
     expect('"$PT_PROPS"' in wf and "PT_PLAN:" in wf, "a leg's setup can add properties read from the install")
+    jobs_env = [blk.split("    steps:")[0] for blk in wf.split("runs-on: windows-latest")[1:]]
+    expect(all("runner." not in j for j in jobs_env),
+           "no job-level env reads the runner context (GitHub refuses the whole workflow file)")
     expect("# play-timeout:" in wf and '"$HOME_PROP=' in wf, "a playtest's own timeout, and a new home per playtest")
     rec_step = wf[wf.index("playtest-ci.py record"):]
     expect("playtest-ci.py storable" in rec_step and rec_step.index("storable") < rec_step.index("git push"),
