@@ -105,7 +105,7 @@ Exit codes: 0 resolved (written unless --dry-run); 15 a required dependency has 
 library's target is not done (library-done: 0 done, 18 not); 2 bad input.
 Standard library only.
 """
-import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
+import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, urllib.parse, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools/mod-registry"))
@@ -659,6 +659,7 @@ def pick_release_asset(names, want, target):
     (asset_shape: the mod's name and the variant honoured, so `_cf` never stands in for `_mr`, nor another mod's jar for
     this one's). A lone jar of another shape is no match. -> (name, None) or (None, why)."""
     jars = [n for n in names if n.endswith(".jar") and not SIDE_JAR.search(n)]
+    want = urllib.parse.unquote(want)   # a name read back out of a download URL (`+` as %2B) is the asset's real name
     stem = want[:-4]
     for n in (want, f"{stem}-mc{target}.jar"):
         if n in jars:
@@ -2029,6 +2030,11 @@ def self_check():
                and pick_release_asset(["examplelib-1.2-mc1.21.8.jar"], "examplelib-1.1.jar", "1.21.8")[0]
                == "examplelib-1.2-mc1.21.8.jar",
                "pick_release_asset: the variant honoured; a bare name with two variants is ambiguous, never a guess")
+        # a pinned name read back out of a download URL (`+` as %2B, round 2026-12-05) still finds the release's `+` jar
+        plus = ["examplelib-1.2+mc1.21.8.jar", "examplelib-1.2+mc1.21.8-sources.jar"]
+        expect(pick_release_asset(plus, "examplelib-1.2%2Bmc1.21.8.jar", "1.21.8")[0] == "examplelib-1.2+mc1.21.8.jar"
+               and pick_release_asset(plus, "examplelib-1.1%2Bmc1.21.4.jar", "1.21.8")[0] == "examplelib-1.2+mc1.21.8.jar",
+               "pick_release_asset: a %2B-encoded pin is the release's `+` asset")
         # a version with a letters-only qualifier (`1.1.9-fix`, `-fix-fix`; weekly round 2026-10-21): the same shape, and
         # still the variant and the mod's name honoured
         fixrel = ["examplelib-1.2-fix-fix_mr.jar", "examplelib-1.2-fix-fix_cf.jar", "otherlib-1.2-fix_mr.jar"]
