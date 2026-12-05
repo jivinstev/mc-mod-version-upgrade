@@ -208,11 +208,11 @@ def fetch_zip(repo, tag, dest):
 
 def known_good_tag(repo, mod):
     try:
-        out = gh("api", f"repos/{repo}/contents/{known_good_path(mod)}?ref=gate-data", "--jq", ".content")
+        out = gh("api", "-H", "Accept: application/vnd.github.raw+json",
+                 f"repos/{repo}/contents/{known_good_path(mod)}?ref=gate-data")
     except Bad:
         return None
-    import base64
-    return json.loads(base64.b64decode(out.strip()).decode("utf-8")).get("tag")
+    return json.loads(out).get("tag")
 
 
 def load_zip(p):
