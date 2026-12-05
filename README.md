@@ -440,7 +440,11 @@ frames.
 repository that has a `playtest-ci.json` in its `.github` folder; `playtest-ci.py check --repo DIR` reads that config back. The config
 names the forks to install, and the playtests in "legs" (each leg its own job, split into shards). A leg may run on
 some Minecraft versions only, and may name an Actions environment and the secrets from it that its playtests get (a
-model's API key for real wishes, say). A leg without one never sees a secret. The workflow runs when Port CI publishes
+model's API key for real wishes, say). A leg without one never sees a secret. In a repository that releases several
+mods, a leg's `"tags"` (tag prefixes) and `"forks"` (`owner/repo:NAME`) make it run only for that mod's tags. A leg's
+setup script may add game properties it reads out of the install (it gets the plan at `$PT_PLAN` and appends `K=V`
+lines to `$PT_PROPS`), and `"home_prop"` gives every playtest a new empty folder as that property. A playtest's own
+`# play-timeout: <seconds>` line replaces the config's timeout for it. The workflow runs when Port CI publishes
 a pre-release, and by hand with a tag. Every shard runs on `windows-latest`:
 - it installs that tag's pre-release the way a player's launcher would (`real-install.py install --prerelease
   --with-carrier`), refusing a plan that installs any other release;

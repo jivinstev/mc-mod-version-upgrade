@@ -24,7 +24,11 @@ A repository opts in with `.github/playtest-ci.json` (nothing changes for one wi
                  "versions": ["1.21.8", "26.3"],  # only these Minecraft versions run this leg (default: every one)
                  "environment": "real-wishes",    # an Actions environment (its secrets) for this leg only
                  "secrets": ["SOME_API_KEY"],     # the environment's secrets the game's environment gets
-                 "setup": "tools/x.ps1",          # run before the playtests (.ps1 with pwsh, else bash)
+                 "setup": "tools/x.ps1",          # run before the playtests (.ps1 with pwsh, else bash); it may
+                                                  # append K=V lines to $PT_PROPS (the game's -D properties) and
+                                                  # reads the install's plan at $PT_PLAN
+                 "tags": ["isle-"],               # only for tags starting so (a repository releasing several mods)
+                 "home_prop": "examplemod.home",  # a new empty folder per playtest, passed as this property
                  "forks": ["owner/Mod"]}}}        # this leg installs these instead (a companion only some versions have)
 
 `install` renders templates/playtest-ci.yml into the repository, pinned to this checkout's commit (--kit-ref), with
@@ -35,7 +39,8 @@ pre-release (`release: prereleased`) and by hand with a tag; per shard it instal
 launcher does (real-install.py, the tag's own pre-release, the Gate C carrier), runs each playtest, and uploads the
 reports, frames and recordings. Its last job folds every shard into ONE record per tag (`record`): every playtest's
 verdict, every key frame's sha256 and the run's URL, pushed to the repository's data-only `gate-data` branch as
-`playtest/<tag>.json`. plan-promote.py reads that record before it promotes (`"playtest_gate": true` in
+`playtest/<tag>.json`. A playtest's own `# play-timeout: <seconds>` line (60..5400) replaces the config's timeout
+for it. plan-promote.py reads that record before it promotes (`"playtest_gate": true` in
 .github/weekly-plan.json): no green record for the exact tag, no promotion.
 
 A record is green when every leg that should have run for its version ran, and every playtest in it passed. A run in
@@ -52,6 +57,8 @@ WORKFLOW = ".github/workflows/playtest-ci.yml"
 RECORD_DIR = "playtest"
 DATA_BRANCH = "gate-data"
 MC = r"\d+\.\d+(?:\.\d+)?"
+PREFIX_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+PROPNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 TAG_RE = re.compile(rf"-mc(?P<mc>{MC})(?:-r\d+)?$")
 LEG_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 ENV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -125,8 +132,16 @@ def load_config(text, repo_slug=None):
         if lforks is not None and not (isinstance(lforks, list) and lforks
                                        and all(isinstance(f, str) and FORK_RE.match(f) for f in lforks)):
             raise Bad(f'{CONFIG}: leg {name}: "forks" must list owner/repo: {lforks!r}')
+        tags = leg.get("tags")
+        if tags is not None and not (isinstance(tags, list) and tags
+                                     and all(isinstance(t, str) and PREFIX_RE.match(t) for t in tags)):
+            raise Bad(f'{CONFIG}: leg {name}: "tags" lists tag prefixes: {tags!r}')
+        home = leg.get("home_prop")
+        if home is not None and not (isinstance(home, str) and PROPNAME_RE.match(home)
+                                     and not home.startswith("smokeharness.")):
+            raise Bad(f'{CONFIG}: leg {name}: "home_prop" is a property name: {home!r}')
         out[name] = {"shards": shards, "versions": versions, "environment": env, "secrets": secrets, "setup": setup,
-                     "forks": lforks}
+                     "forks": lforks, "tags": tags, "home_prop": home}
     return {"forks": forks, "label": label, "timeout": timeout, "props": props, "legs": out}
 
 
@@ -135,9 +150,10 @@ def tag_mc(tag):
     return m.group("mc") if m else None
 
 
-def legs_for(cfg, mc):
-    """The legs that run for Minecraft `mc`, in the config's order."""
-    return [n for n, leg in cfg["legs"].items() if not leg["versions"] or mc in leg["versions"]]
+def legs_for(cfg, mc, tag=None):
+    """The legs that run for Minecraft `mc` (and, when given, the tag's prefix), in the config's order."""
+    return [n for n, leg in cfg["legs"].items() if (not leg["versions"] or mc in leg["versions"])
+            and (tag is None or not leg["tags"] or any(tag.startswith(t) for t in leg["tags"]))]
 
 
 def matrix(cfg, tag):
@@ -146,8 +162,9 @@ def matrix(cfg, tag):
     mc = tag_mc(tag)
     if not mc:
         raise Bad(f"{tag!r} is not a release tag ending -mc<version> (or -mc<version>-rN)")
-    run = set(legs_for(cfg, mc))
-    return mc, {n: ([{"shard": i + 1, "playtests": s, "forks": " ".join(leg["forks"] or cfg["forks"])}
+    run = set(legs_for(cfg, mc, tag))
+    return mc, {n: ([{"shard": i + 1, "playtests": s, "forks": " ".join(leg["forks"] or cfg["forks"]),
+                      "home_prop": leg["home_prop"] or ""}
                      for i, s in enumerate(leg["shards"])] if n in run else [])
                 for n, leg in cfg["legs"].items()}
 
@@ -414,7 +431,20 @@ def self_check():
     mc, m = matrix(cfg, "mod-1.2.3-mc1.21.8")
     expect(m["companions"][0]["forks"] == "o/companion o/mod" and m["model-free"][0]["forks"] == "o/lib o/mod",
            f"a leg's own forks, else the config's: {m}")
+    multi = load_config(json.dumps({"schema": 1, "forks": ["o/mods:alpha"], "legs": {
+        "alpha": {"playtests": ["alpha/p/1.playtest"], "tags": ["alpha-"], "home_prop": "examplemod.home"},
+        "beta": {"playtests": ["beta/p/1.playtest"], "tags": ["beta-"], "forks": ["o/mods:beta"]}}}))
+    mc, m = matrix(multi, "beta-0.1.0-mc1.21.8")
+    expect(m["alpha"] == [] and m["beta"][0]["forks"] == "o/mods:beta" and m["beta"][0]["home_prop"] == "",
+           f"a repository of several mods runs only the tag's own legs: {m}")
+    mc, m = matrix(multi, "alpha-0.1.0-mc1.21.8")
+    expect(m["beta"] == [] and m["alpha"][0]["home_prop"] == "examplemod.home", f"the alpha tag's leg: {m}")
+    r = merge_record("alpha-0.1.0-mc1.21.8", [{"schema": 1, "tag": "alpha-0.1.0-mc1.21.8", "leg": "alpha",
+                                               "shard": 1, "playtests": {"1": {"verdict": "PASS"}}}], multi)
+    expect(r["green"], f"the other mod's legs are not expected in its record: {r}")
     for change, want in [({"legs": {"x": {"playtests": ["../up.playtest"]}}}, "relative path"),
+                         ({"legs": {"x": {"playtests": ["a.playtest"], "tags": ["a b"]}}}, "tag prefixes"),
+                         ({"legs": {"x": {"playtests": ["a.playtest"], "home_prop": "a=b"}}}, "home_prop"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "secrets": ["K"]}}}, "need an"),
                          ({"legs": {"X y": {"playtests": ["a.playtest"]}}}, "leg name"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "environment": "a\nb"}}}, "environment"),
@@ -436,6 +466,11 @@ def self_check():
     expect("runs-on: windows-latest" in wf and "gdigrab" not in wf, "legs run on Windows; the recorder is playtest.py's")
     expect("pull_request" not in wf, "no pull request runs it (secrets, and a fork's code)")
     expect("playtest.py explain" in wf, "a failed playtest is explained in the job log, not only in its artifact")
+    expect('"$PT_PROPS"' in wf and "PT_PLAN:" in wf, "a leg's setup can add properties read from the install")
+    jobs_env = [blk.split("    steps:")[0] for blk in wf.split("runs-on: windows-latest")[1:]]
+    expect(all("runner." not in j for j in jobs_env),
+           "no job-level env reads the runner context (GitHub refuses the whole workflow file)")
+    expect("# play-timeout:" in wf and '"$HOME_PROP=' in wf, "a playtest's own timeout, and a new home per playtest")
     rec_step = wf[wf.index("playtest-ci.py record"):]
     expect("playtest-ci.py storable" in rec_step and rec_step.index("storable") < rec_step.index("git push"),
            "a run in which a leg never started stores no record over the last one")

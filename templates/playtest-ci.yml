@@ -74,6 +74,7 @@ __ENVIRONMENT__
       PT_TIMEOUT: ${{ fromJSON(needs.plan.outputs.out).timeout }}
       PROPS: ${{ fromJSON(needs.plan.outputs.out).props }}
       PLAYTESTS: ${{ toJSON(matrix.playtests) }}
+      HOME_PROP: ${{ matrix.home_prop }}
       GH_TOKEN: ${{ github.token }}
       GALLIUM_DRIVER: llvmpipe
       ALSOFT_DRIVERS: 'null'
@@ -111,6 +112,9 @@ __ENVIRONMENT__
           find "$R/mc/runtime" -name java.exe | while read -r j; do cp "$R/mesa/x64/"*.dll "$(dirname "$j")/"; echo "Mesa beside $j"; done
       - name: Set up the leg
         if: ${{ '__SETUP__' != '' }}
+        env:                      # the runner context is a step's, not a job's
+          PT_PLAN: ${{ runner.temp }}/work/plan.json
+          PT_PROPS: ${{ runner.temp }}/props.txt
         run: |
           case "__SETUP__" in
             *.ps1) pwsh -NoProfile -File "repo/__SETUP__" ;;
@@ -119,18 +123,30 @@ __ENVIRONMENT__
       - name: Run the playtests
         env:
           PT_NONE: ''
+          PT_PROPS: ${{ runner.temp }}/props.txt
 __SECRETS__
         run: |
           OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
           # Windows' Python prints CRLF: strip the CR, or every path read below ends in one
           python -c "import json,os; print('\n'.join(json.loads(os.environ['PLAYTESTS'])))" | tr -d '\r' > "$OUT/expected.txt"
           props=(); while IFS= read -r p; do [ -n "$p" ] && props+=(--prop "$p"); done < <(python -c "import json,os; print('\n'.join(json.loads(os.environ['PROPS'])))" | tr -d '\r')
+          # the leg's setup may have added K=V lines (properties it read out of the install)
+          if [ -f "$PT_PROPS" ]; then
+            while IFS= read -r p; do [ -n "$p" ] && [ "${p#\#}" = "$p" ] && props+=(--prop "$p"); done < <(tr -d '\r' < "$PT_PROPS")
+          fi
           while IFS= read -r p; do
             [ -n "$p" ] || continue
             stem="$(basename "$p" .playtest)"
             echo "::group::$p"
+            # a playtest's own `# play-timeout: <seconds>` line replaces the config's timeout for it
+            t="$(sed -n 's/^# play-timeout: *\([0-9][0-9]*\).*/\1/p' "repo/$p" | head -1)"
+            { [ -n "$t" ] && [ "$t" -ge 60 ] && [ "$t" -le 5400 ]; } || t="$PT_TIMEOUT"
+            # a new empty home per playtest, when the leg names the property that holds it
+            home=(); if [ -n "$HOME_PROP" ]; then
+              h="$RUNNER_TEMP/home/$stem"; rm -rf "$h"; mkdir -p "$h"; home=(--prop "$HOME_PROP=$(cygpath -w "$h")")
+            fi
             if ! python kit/tools/playtest.py run "repo/$p" --plan "$RUNNER_TEMP/work/plan.json" --mc "$MC" --video \
-              --timeout "$PT_TIMEOUT" --report "$OUT/$stem" "${props[@]}"; then
+              --timeout "$t" --report "$OUT/$stem" "${props[@]}" "${home[@]}"; then
               # the failure in the job log too: the step, what was expected and seen, the log's errors
               python kit/tools/playtest.py explain "$OUT/$stem" --mc "$MC" || true
             fi
