@@ -98,6 +98,8 @@
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          # a re-run job replaces its earlier attempt's artifact: two of one name and the release reads the older (stale FAIL)
+          overwrite: true
           name: shipped-logs
           path: |
             ${{ runner.temp }}/shipped/**/*.log

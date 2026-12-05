@@ -819,6 +819,8 @@ def gatec_values(values, g=None):
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          # a re-run job replaces its earlier attempt's artifact: two of one name and the release reads the older (stale FAIL)
+          overwrite: true
           name: {v["LOGS"]}gate-c
           path: |
             ${{{{ runner.temp }}}}/port-ci/*.log
@@ -1447,6 +1449,10 @@ def multimod_check():
     ok &= want("mod: jars artifact per mod", wf.count("name: jars-alpha\n") == 2, 2, wf.count("name: jars-alpha\n"))
     ok &= has("mod: gate logs per mod", "name: gate-logs-alpha-${{ matrix.env }}")
     ok &= has("mod: gate logs downloaded per mod", "pattern: gate-logs-alpha-*")
+    for t_, w_ in (("single", single), ("mod", wf)):   # a re-run job must REPLACE its artifact: two of one name and
+        ups_ = w_.count("uses: actions/upload-artifact@v4")  # the release downloads the older attempt (a stale FAIL)
+        ok &= want(f"{t_}: every upload overwrites a re-run attempt's artifact", ups_ and w_.count("overwrite: true") == ups_,
+                   ups_, w_.count("overwrite: true"))
     ok &= has("mod: gate summary assets keep their names", 'gate-assets/gates-${n#gate-logs-alpha-}.md')
     ok &= want("mod: no single-mod artifact name left", "gate-logs-$e" not in wf and "logs/gate-logs-*/" not in wf
                and "name: jars\n" not in wf, "none", "a single-mod artifact name")
@@ -2181,6 +2187,8 @@ def shipped_script_check():
 # dep_override): with exactly what that change added taken out again (_without_reuse), the workflow is that text.
 PRE_REUSE_SHA256 = {"single-deps": "fd672caf828154562fa0f53da179caf6d5b444985a9e44b8d9b48e5a0dd782e4",
                     "single-nodeps": "2360c97f5565ae81ddcfed6c2b94e0bd9e320eaaabedc2c16846bcf8d6a2fe71"}
+OVERWRITE_LINES = ("          # a re-run job replaces its earlier attempt's artifact: two of one name and the release "
+                   "reads the older (stale FAIL)\n          overwrite: true\n")
 RELEASE_IF = ("    if: ${{{{ !cancelled() && github.event_name != 'release' && (startsWith(github.ref, 'refs/tags/') || "
               "inputs.release || inputs.from_run) && (needs.gates.result == 'success' || (inputs.from_run && "
               "needs.gates.result == 'skipped')){} }}}}\n")
@@ -2198,6 +2206,7 @@ def _without_reuse(wf):
         wf = wf[:wf.index("\n\n  player-install:\n") + 1]
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
     wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
+    wf = wf.replace(OVERWRITE_LINES, "")                 # a later change: a re-run job replaces its artifact
     wf = wf.replace(pre, "").replace(post, "").replace("            ${{ runner.temp }}/port-ci/cache-record.json\n", "")
     w = _cut(wf, "#\n# Every pre-release carries", "name: Port CI (")
     w = _cut(w, "      from_run:\n", "\npermissions:")
