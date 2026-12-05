@@ -157,18 +157,27 @@ def branch_for(version, head):
 
 # ---------------------------------------------------------------- the playtest record
 
-def playtest_record(api, slug, tag):
+def raw_file(slug, branch, path):
+    """`path` on `branch` of `slug`, as text, from raw.githubusercontent.com (the token, when one is set, for a private
+    repository); raises on a 404 or any failure."""
+    import urllib.request
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    req = urllib.request.Request(f"https://raw.githubusercontent.com/{slug}/{branch}/{path}",
+                                 headers={"Authorization": f"token {tok}"} if tok else {})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8")
+
+
+def playtest_record(slug, tag, fetch=raw_file):
     """(green, why, run url) from the carrier playtests' record of exactly `tag`: `playtest/<tag>.json` on the
     repository's gate-data branch (tools/playtest-ci.py writes it). Read only with `"playtest_gate": true` in the
     config; no record, or a record that is not green, refuses the promotion."""
-    import base64, importlib.util, urllib.parse
+    import importlib.util, urllib.parse
     spec = importlib.util.spec_from_file_location("playtest_ci_pp", TOOLS / "playtest-ci.py")
     pc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pc)
-    path = urllib.parse.quote(pc.record_path(tag))
     try:
-        got = api(f"/repos/{slug}/contents/{path}?ref={pc.DATA_BRANCH}") or {}
-        rec = json.loads(base64.b64decode(got.get("content") or "").decode("utf-8"))
+        rec = json.loads(fetch(slug, pc.DATA_BRANCH, urllib.parse.quote(pc.record_path(tag))))
     except Exception as e:      # noqa: BLE001 -- a 404 is "no record", and so is anything unreadable
         return False, "no playtest record for this tag" + ("" if re.search(r"\b404\b", str(e)) else f": {str(e)[:120]}"), None
     ok, why = pc.record_verdict(rec, tag)
@@ -205,7 +214,7 @@ def run_link(api, slug, branch, since, taken, sleep=time.sleep, tries=6):
     return None
 
 
-def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None):
+def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file):
     """-> (reply text or None, exit code). None: not ours, said on stdout only."""
     issue, comment, repo = event.get("issue") or {}, event.get("comment") or {}, event.get("repository") or {}
     user = comment.get("user") or {}
@@ -252,7 +261,7 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None):
             continue
         rec_url = None
         if cfg.get("playtest_gate"):
-            ok, why, rec_url = playtest_record(api, slug, tag)
+            ok, why, rec_url = playtest_record(slug, tag, fetch)
             if not ok:
                 lines.append(f"- {v}: `{tag}`: not promoted: its carrier playtests are not green ({why})")
                 continue
@@ -458,40 +467,37 @@ def self_check():
     expect("no pre-release was published since this plan opened" in reply and not [x for x in log if x[0] == "POST"],
            f"/promote with nothing new: said, nothing dispatched: {reply}")
     # "playtest_gate": a green carrier-playtest record of exactly the tag, or no promotion
-    import base64
     gcfg = dict(cfg, playtest_gate=True)
     t = "examplemod-1.0.1-mc1.21.8-r2"
 
     def with_record(rec):
         api0, log0 = fake(rel)
 
-        def api(path, method="GET", data=None):
-            if "/contents/playtest/" in path:
-                log0.append((method, path, data))
-                if rec is None:
-                    raise RuntimeError("HTTP Error 404: Not Found")
-                return {"content": base64.b64encode(json.dumps(rec).encode("utf-8")).decode("ascii")}
-            return api0(path, method, data)
-        return api, log0
+        def fetch(slug, branch, path):
+            log0.append(("RAW", f"{slug}/{branch}/{path}", None))
+            if rec is None:
+                raise RuntimeError("HTTP Error 404: Not Found")
+            return json.dumps(rec)
+        return api0, log0, fetch
     for rec, want in [(None, "no playtest record for this tag"),
                       ({"schema": 1, "tag": t, "green": False, "failed": ["real-wish/05m"], "run": "https://r/1"},
                        "failed: real-wish/05m, run https://r/1"),
                       ({"schema": 1, "tag": "examplemod-1.0.0-mc1.21.8", "green": True}, "the record is for")]:
-        api, log = with_record(rec)
-        reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None)
+        api, log, fetch = with_record(rec)
+        reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
         expect(want in reply and "carrier playtests are not green" in reply
                and not [x for x in log if x[1].endswith("/dispatches")],
                f"playtest_gate: {want!r} refuses, nothing dispatched: {reply}")
-    api, log = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
-    reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None)
+    api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
+    reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
     d = [x for x in log if x[1].endswith("/dispatches")]
     expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"].startswith("reviewed carrier playtests, run https://r/2")
-           and "/contents/playtest/examplemod-1.0.1-mc1.21.8-r2.json?ref=gate-data" in
-           [x[1] for x in log if "/contents/" in x[1]][0],
+           and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
            f"playtest_gate: a green record of the tag promotes, the run in the notes: {d} {log}")
     api, log = fake(rel)
-    handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None)
-    expect(not [x for x in log if "/contents/" in x[1]], "without playtest_gate no record is read")
+    handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None,
+           fetch=lambda *a: log.append(("RAW", "/".join(a), None)) or "{}")
+    expect(not [x for x in log if x[0] == "RAW"], "without playtest_gate no record is read")
     for b in bad:
         print("FAIL:", b)
     print(f"plan-promote self-check: {'OK' if not bad else 'FAIL'}")
