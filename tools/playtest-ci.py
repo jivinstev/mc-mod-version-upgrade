@@ -415,6 +415,9 @@ def self_check():
     expect("ref: " + "0" * 40 in wf and "repository: owner/kit" in wf, "the kit is pinned to a commit")
     expect("runs-on: windows-latest" in wf and "gdigrab" not in wf, "legs run on Windows; the recorder is playtest.py's")
     expect("pull_request" not in wf, "no pull request runs it (secrets, and a fork's code)")
+    py_lists = [l for l in wf.splitlines() if "python -c" in l and "print(" in l]
+    expect(py_lists and all("tr -d '\\r'" in l for l in py_lists),
+           "every list a leg prints with Windows' Python has its CR stripped before bash reads it")
     plan = {"versions": [{"mc": "26.3", "mods": [{"source": "o/mod release mod-1.2.3-mc26.3 (pre-release)"}]}]}
     expect(verify_plan(plan, "mod-1.2.3-mc26.3") is None and verify_plan(plan, "mod-1.2.4-mc26.3"),
            "the plan must install the tag's own release")

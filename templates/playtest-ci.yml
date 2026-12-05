@@ -122,8 +122,9 @@ __ENVIRONMENT__
 __SECRETS__
         run: |
           OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
-          python -c "import json,os; print('\n'.join(json.loads(os.environ['PLAYTESTS'])))" > "$OUT/expected.txt"
-          props=(); while IFS= read -r p; do [ -n "$p" ] && props+=(--prop "$p"); done < <(python -c "import json,os; print('\n'.join(json.loads(os.environ['PROPS'])))")
+          # Windows' Python prints CRLF: strip the CR, or every path read below ends in one
+          python -c "import json,os; print('\n'.join(json.loads(os.environ['PLAYTESTS'])))" | tr -d '\r' > "$OUT/expected.txt"
+          props=(); while IFS= read -r p; do [ -n "$p" ] && props+=(--prop "$p"); done < <(python -c "import json,os; print('\n'.join(json.loads(os.environ['PROPS'])))" | tr -d '\r')
           while IFS= read -r p; do
             [ -n "$p" ] || continue
             stem="$(basename "$p" .playtest)"
