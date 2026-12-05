@@ -229,13 +229,22 @@ def tile_delta(a, b):
     return round(sum(abs(x - y) for x, y in zip(a, b)) / len(a), 1)
 
 
-def frame_flags(s):
+# Missing-texture magenta is judged against the known good's frame (compare-gatec-shots.MAGENTA_GAP): a mod's own
+# pink chat text and purple items read as magenta too, at 0.3-0.9% of a frame (measured on a real run), and the known
+# good carries the same share. With no known-good frame, only a share no chat line or icon reaches is flagged.
+MAGENTA_ALONE = 0.02
+
+
+def frame_flags(s, base=None):
     f = []
     if s["mean"] < gshots.DARK_MEAN:
         f.append("dark")
     elif s["spread"] < gshots.FLAT_STDDEV:
         f.append("flat")
-    if s["magenta"] > 0.003:
+    if base is not None:
+        if s["magenta"] - base.get("magenta", 0) > gshots.MAGENTA_GAP:
+            f.append(f"magenta {s['magenta']:.1%} (known good {base.get('magenta', 0):.1%})")
+    elif s["magenta"] > MAGENTA_ALONE:
         f.append(f"magenta {s['magenta']:.1%}")
     if s.get("step_verdict") == "FAIL":
         f.append("its step failed")
@@ -269,7 +278,7 @@ def compare(cols):
                     cells.append({"col": name, "state": "missing", "flags": ["missing on this rung"]
                                   if name != "known good" else []})
                     continue
-                flags = frame_flags(s)
+                flags = frame_flags(s, base if name != "known good" else None)
                 d = None
                 if base is not None and name != "known good":
                     d = tile_delta(base.get("tiles"), s.get("tiles"))
@@ -466,18 +475,20 @@ def self_check():
     sky = lambda x, y: (90, 140, 230) if y < 9 else (70, 120, 60)
     black = lambda x, y: (0, 0, 0)
     pink = lambda x, y: (248, 0, 248) if (x + y) % 2 else (0, 0, 0)
+    chat = lambda x, y: (250, 80, 250) if y == 12 and x < 3 else sky(x, y)   # a pink chat line: 3 of 576 px, 0.5%
     with tempfile.TemporaryDirectory() as td:
         td = pathlib.Path(td)
         kg = pack(_fake_run(td / "a", "examplemod-1.0.0-mc1.21.8", {"1-arrive": [("arrived", sky), ("step-1-end", sky)],
-                                                                   "2-wish": [("made", grey)]}),
+                                                                   "2-wish": [("made", grey)], "4-chat": [("said", chat)]}),
                   "examplemod-1.0.0-mc1.21.8", td / "kg.zip", "https://ci/run/1", workers=1)
-        expect(len(kg["shots"]) == 3 and kg["mod"] == "examplemod", f"pack: 3 frames, the mod: {kg}")
+        expect(len(kg["shots"]) == 4 and kg["mod"] == "examplemod", f"pack: 3 frames, the mod: {kg}")
         s0 = kg["shots"][0]
         expect(s0["key"] == "1-arrive/arrived" and s0["step"] == 1 and s0["step_verdict"] == "PASS"
                and len(s0["tiles"]) == gshots.TILES_X * gshots.TILES_Y, f"a frame's row: {s0}")
         expect(abs(s0["mean"] - (sum(sky(0, 0)) / 3 + sum(sky(0, 17)) / 3) / 2) < 1, "the mean is measured")
         r1 = pack(_fake_run(td / "b", "examplemod-1.0.1-mc1.21.8", {"1-arrive": [("arrived", sky), ("step-1-end", black)],
-                                                                   "2-wish": [("made", pink)]}, fail="2-wish"),
+                                                                   "2-wish": [("made", pink)], "4-chat": [("said", chat)]},
+                                 fail="2-wish"),
                   "examplemod-1.0.1-mc1.21.8", td / "r1.zip", workers=1)
         r2 = pack(_fake_run(td / "c", "examplemod-1.0.1-mc26.3", {"1-arrive": [("arrived", grey)],
                                                                  "3-new": [("first", sky)]}),
@@ -488,6 +499,12 @@ def self_check():
         expect(fl.get(("1-arrive/arrived", "1.21.8")) is None, f"an unchanged frame is not flagged: {fl}")
         expect(any(x.startswith("dark") for x in fl.get(("1-arrive/step-1-end", "1.21.8"), [])), "a black frame: dark")
         expect(any(x.startswith("magenta") for x in fl.get(("2-wish/made", "1.21.8"), [])), "missing texture: magenta")
+        expect(fl.get(("4-chat/said", "1.21.8")) is None, f"pink chat the known good shows too is not magenta: {fl}")
+        alone = build(td / "page-alone", [("1.21.8", td / "r1.zip")])
+        fa = {(f["key"], c["col"]): c["flags"] for f in alone["flagged"] for c in f["cells"]}
+        expect(fa.get(("4-chat/said", "1.21.8")) is None, f"no known good: a pink chat line is not magenta: {fa}")
+        expect(any(x.startswith("magenta") for x in fa.get(("2-wish/made", "1.21.8"), [])),
+               f"no known good: a missing texture still is: {fa}")
         expect("its step failed" in fl.get(("2-wish/made", "1.21.8"), []), "a failed step is flagged")
         expect(any(x.startswith("changed") for x in fl.get(("1-arrive/arrived", "26.3"), [])), "a changed frame")
         expect("missing on this rung" in fl.get(("1-arrive/step-1-end", "26.3"), []), "a frame a rung did not shoot")
@@ -506,7 +523,7 @@ def self_check():
         expect(plain["shots"][0]["file"].endswith(".png") and plain["shots"][0]["tiles"] == kg["shots"][0]["tiles"],
                "without Pillow: the PNG kept, the same measures")
         rev0 = build(td / "page0", [("1.21.8", td / "r1.zip")])
-        expect(rev0["shots"] == 3 and not any("new: no known-good frame" in c["flags"] for f in rev0["flagged"]
+        expect(rev0["shots"] == 4 and not any("new: no known-good frame" in c["flags"] for f in rev0["flagged"]
                                               for c in f["cells"]), "no known good at all: nothing is called new")
     print("\n".join(bad) or "self-check: OK")
     return 1 if bad else 0
