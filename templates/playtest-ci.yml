@@ -7,7 +7,9 @@
 # folds every shard into one record, playtest/<tag>.json on the data-only gate-data branch, which promotion reads.
 # The config and the playtest scripts are read from the commit the workflow runs on (the tag's, for a release; the
 # dispatched branch's by hand), so a pre-release cut before a playtest existed can still be played with it; the jar
-# is always the tag's own release.
+# is always the tag's own release. The record job also packs every `@shot` frame into playtest-shots-<mc>.zip
+# (tools/promotion-review.py pack) and uploads it to the tag's release, for the promotion review page; a run
+# dispatched with known_good that comes back green makes its tag the mod's known good (playtest/known-good/<mod>.json).
 name: playtest-ci
 
 on:
@@ -18,6 +20,10 @@ on:
       tag:
         description: "the pre-release tag to playtest (…-mc<version>)"
         required: true
+      known_good:
+        description: "if it comes back green, make this run's screenshots the mod's known good"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -183,9 +189,21 @@ __SECRETS__
         with:
           pattern: playtest-*
           path: ${{ runner.temp }}/shards
+      - name: The screenshots, on the ${{ env.TAG }} release (playtest-shots-<mc>.zip)
+        continue-on-error: true   # the review page's, never the verdict's: the record below is stored either way
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install -q pillow || true   # small JPEGs; without it the PNGs go as they are
+          RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MCV="${TAG##*-mc}"; MCV="${MCV%%-r*}"
+          Z="$RUNNER_TEMP/playtest-shots-$MCV.zip"
+          python3 kit/tools/promotion-review.py pack --shards "$RUNNER_TEMP/shards" --tag "$TAG" --out "$Z" --run-url "$RUN"
+          gh release upload "$TAG" "$Z" --clobber --repo "${{ github.repository }}"
       - name: One record for ${{ env.TAG }}, on the gate-data branch
         env:
           GH_TOKEN: ${{ github.token }}
+          KNOWN_GOOD: ${{ inputs.known_good || false }}
         run: |
           RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           python3 kit/tools/playtest-ci.py record --tag "$TAG" --shards "$RUNNER_TEMP/shards" \
@@ -204,6 +222,11 @@ __SECRETS__
               else git checkout -q --orphan gate-data; git rm -rq --cached . 2>/dev/null || true; fi
               mkdir -p playtest && cp "$RUNNER_TEMP/record.json" "playtest/$TAG.json"
               git add "playtest/$TAG.json"
+              # a known_good run that came back green: its tag is the mod's known good for the review page
+              if [ "$KNOWN_GOOD" = "true" ] && python3 "$GITHUB_WORKSPACE/kit/tools/playtest-ci.py" known-good \
+                  --record "$RUNNER_TEMP/record.json" --tag "$TAG" --data-dir .; then
+                git add playtest/known-good
+              fi
               git diff --cached --quiet || git commit -q -m "playtest: $TAG"
               git push -q origin gate-data && break
               sleep $((i * 5))

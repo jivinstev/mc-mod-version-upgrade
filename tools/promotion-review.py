@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Playtest screenshots as the last smoke pass before promotion: one known good, every rung beside it.
+
+    python3 tools/promotion-review.py pack  --shards DIR --tag TAG --out ZIP [--run-url URL]
+    python3 tools/promotion-review.py build --out DIR (--repo OWNER/REPO --tag TAG ... | --zip ZIP ...)
+                                            [--known-good TAG|ZIP] [--notes FILE]
+    python3 tools/promotion-review.py --self-check
+
+`pack` runs in playtest-ci's record job (templates/playtest-ci.yml). It reads the shards a run downloaded (each a
+folder holding shard.json and, per playtest, <playtest>/<mc>/frames/ with the runner's playtest-result.json and the
+`@shot` frames) and writes playtest-shots-<mc>.zip: every frame (a JPEG when Pillow is importable, else the PNG as it
+is) and shots.json, which says per frame its playtest, step, verdicts and what it measured once, here, so a review
+never decodes an image: mean brightness, spread, the share of missing-texture magenta and a 32x18 grid of tile
+brightness (the measures and thresholds of tools/compare-gatec-shots.py). The record job uploads the zip as an asset
+of the pre-release it played, so the screenshots travel with the build, through GitHub's release-asset downloads
+(no Actions artifact store), and go when the pre-release goes.
+
+`build` writes one static review page (index.html, the images beside it, and review.json for the agent): per
+playtest a row per shot, the KNOWN GOOD on the left and a column per rung. The known good is one run per mod, not
+per version: the tag in gate-data's playtest/known-good/<mod>.json (a playtest-ci run dispatched with
+`known_good: true` that came back green writes it), or --known-good. Flags are triage for a person, never a
+verdict: a shot missing on a rung, a dark or flat frame, missing-texture magenta, a large tile difference from the
+known good (it is a number to look at: weather, mobs and anything a model made move between runs), and a playtest
+that failed. --notes FILE ({"<playtest>/<shot>": "note", ...}) adds the reviewer's words under a row.
+
+Standard library only; Pillow is used when importable (in CI) to make the frames small JPEGs and to measure them fast.
+"""
+import argparse, concurrent.futures, datetime, hashlib, html, importlib.util, io, json, os, pathlib, re, shutil
+import subprocess, sys, tempfile, zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+_s = importlib.util.spec_from_file_location("gatec_shots", ROOT / "tools" / "compare-gatec-shots.py")
+gshots = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(gshots)
+
+SCHEMA = 1
+TAG_RE = re.compile(r"^(?P<mod>.+?)-(?P<ver>\d[^-]*)-mc(?P<mc>\d+\.\d+(?:\.\d+)?)(?:-r\d+)?$")
+SHOT_RE = re.compile(r"^(?P<n>\d+)-(?P<label>.+)\.png$")
+CHANGED_TILE_DELTA = 25.0   # mean per-tile brightness difference (0-255) worth a look; triage, not a verdict
+JPEG_WIDTH = 960
+
+
+class Bad(Exception):
+    pass
+
+
+def tag_parts(tag):
+    """'mod-1.2.3-mc1.21.8' -> ('mod', '1.2.3', '1.21.8')."""
+    m = TAG_RE.match(tag or "")
+    if not m:
+        raise Bad(f"not a release tag (<mod>-<version>-mc<minecraft>): {tag!r}")
+    return m.group("mod"), m.group("ver"), m.group("mc")
+
+
+def known_good_path(mod):
+    return f"playtest/known-good/{mod}.json"
+
+
+# ── measuring a frame ────────────────────────────────────────────────────────────────────────────────────────────
+def _stats(w, h, ch, px):
+    """compare-gatec-shots.Frame's measures over raw pixels: mean, spread, magenta share, 32x18 tile means."""
+    tx, ty_n = gshots.TILES_X, gshots.TILES_Y
+    tiles, counts = [0.0] * (tx * ty_n), [0] * (tx * ty_n)
+    total = total_sq = 0.0
+    magenta = 0
+    for y in range(h):
+        ty = y * ty_n // h
+        row = y * w * ch
+        for x in range(w):
+            i = row + x * ch
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            lum = (r + g + b) / 3.0
+            total += lum
+            total_sq += lum * lum
+            if r >= gshots.MAGENTA_MIN_R and b >= gshots.MAGENTA_MIN_B and g <= gshots.MAGENTA_MAX_G:
+                magenta += 1
+            t = ty * tx + (x * tx // w)
+            tiles[t] += lum
+            counts[t] += 1
+    n = w * h
+    mean = total / n
+    return {"mean": round(mean, 1), "spread": round(max(0.0, total_sq / n - mean * mean) ** 0.5, 1),
+            "magenta": round(magenta / n, 5),
+            "tiles": [int(round(tiles[i] / counts[i])) if counts[i] else 0 for i in range(len(tiles))]}
+
+
+def measure(png):
+    """(stats, image bytes, extension). With Pillow: measured on a 480 px copy, the frame a JPEG; without: the PNG
+    decoded by the standard library, kept as it is."""
+    Image = None
+    if not os.environ.get("PROMOTION_REVIEW_NO_PIL"):
+        try:
+            from PIL import Image  # optional: present in CI
+        except ImportError:
+            Image = None
+    if Image is not None:
+        im = Image.open(png).convert("RGB")
+        w, h = im.size
+        small = im.resize((480, max(1, h * 480 // w))) if w > 480 else im
+        st = _stats(small.size[0], small.size[1], 3, small.tobytes())
+        if w > JPEG_WIDTH:
+            im = im.resize((JPEG_WIDTH, h * JPEG_WIDTH // w))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=80)
+        st.update(w=w, h=h)
+        return st, buf.getvalue(), "jpg"
+    w, h, ch, px = gshots.read_png(str(png))
+    st = _stats(w, h, ch, px)
+    st.update(w=w, h=h)
+    return st, pathlib.Path(png).read_bytes(), "png"
+
+
+def _measure_job(p):
+    return measure(p)
+
+
+def sha256(p):
+    return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+
+
+# ── pack (CI) ────────────────────────────────────────────────────────────────────────────────────────────────────
+def collect(shards):
+    """Every frame of every shard: (dict without measures, png path), in playtest and shot order."""
+    rows = []
+    for sj in sorted(pathlib.Path(shards).rglob("shard.json")):
+        shard = json.loads(sj.read_text(encoding="utf-8"))
+        base = sj.parent
+        for name, pt in sorted((shard.get("playtests") or {}).items()):
+            for v in pt.get("versions") or []:
+                fd = base / name / v["mc"] / "frames"
+                if not fd.is_dir():
+                    continue
+                res = fd / "playtest-result.json"
+                steps = json.loads(res.read_text(encoding="utf-8")).get("steps") or [] if res.is_file() else []
+                where = {}
+                for s in steps:
+                    for f in s.get("shots") or []:
+                        where.setdefault(f, s)
+                seen = {}
+                for png in sorted(fd.glob("*.png")):
+                    m = SHOT_RE.match(png.name)
+                    if not m:
+                        continue
+                    label = m.group("label")
+                    seen[label] = seen.get(label, 0) + 1
+                    if seen[label] > 1:
+                        label = f"{label}#{seen[label]}"
+                    s = where.get(png.name) or {}
+                    rows.append(({"leg": shard.get("leg"), "playtest": name, "script": pt.get("script"),
+                                  "playtest_verdict": pt.get("verdict"), "mc": v["mc"],
+                                  "step": s.get("n"), "step_name": s.get("name"), "step_verdict": s.get("verdict"),
+                                  "order": int(m.group("n")), "label": label, "key": f"{name}/{label}",
+                                  "sha256": sha256(png)}, png))
+    return rows
+
+
+def pack(shards, tag, out, run_url=None, now=None, workers=None):
+    mod, ver, mc = tag_parts(tag)
+    rows = collect(shards)
+    pngs = [p for _, p in rows]
+    if workers == 1 or len(pngs) < 4:
+        measured = [measure(p) for p in pngs]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            measured = list(ex.map(_measure_job, pngs, chunksize=4))
+    shots = []
+    out = pathlib.Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for (row, _png), (st, data, ext) in zip(rows, measured):
+            fname = f"img/{row['playtest']}/{row['order']:02d}-{re.sub(r'[^A-Za-z0-9_.#-]', '_', row['label'])}.{ext}"
+            z.writestr(fname, data)
+            shots.append(dict(row, file=fname, **st))
+        meta = {"schema": SCHEMA, "tag": tag, "mod": mod, "version": ver, "mc": mc, "run": run_url,
+                "at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "shots": shots}
+        z.writestr("shots.json", json.dumps(meta, indent=1) + "\n")
+    return meta
+
+
+def cmd_pack(a):
+    meta = pack(a.shards, a.tag, a.out, a.run_url)
+    n = len(meta["shots"])
+    print(f"promotion-review: {a.tag}: {n} frame(s) from {len({s['playtest'] for s in meta['shots']})} playtest(s)"
+          f" -> {a.out} ({pathlib.Path(a.out).stat().st_size // 1024} KiB)")
+    return 0
+
+
+# ── build (the review page) ──────────────────────────────────────────────────────────────────────────────────────
+def gh(*args, binary=False):
+    r = subprocess.run(["gh", *args], capture_output=True)
+    if r.returncode != 0:
+        raise Bad(f"gh {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    return r.stdout if binary else r.stdout.decode("utf-8")
+
+
+def fetch_zip(repo, tag, dest):
+    """The playtest-shots asset of the release `tag`, through GitHub's release-asset download."""
+    assets = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}", "--jq", ".assets"))
+    a = next((x for x in assets if x["name"].startswith("playtest-shots-") and x["name"].endswith(".zip")), None)
+    if a is None:
+        return None
+    p = pathlib.Path(dest) / f"{tag}.zip"
+    p.write_bytes(gh("api", "-H", "Accept: application/octet-stream", a["url"], binary=True))
+    return p
+
+
+def known_good_tag(repo, mod):
+    try:
+        out = gh("api", "-H", "Accept: application/vnd.github.raw+json",
+                 f"repos/{repo}/contents/{known_good_path(mod)}?ref=gate-data")
+    except Bad:
+        return None
+    return json.loads(out).get("tag")
+
+
+def load_zip(p):
+    z = zipfile.ZipFile(p)
+    meta = json.loads(z.read("shots.json").decode("utf-8"))
+    if meta.get("schema") != SCHEMA:
+        raise Bad(f"{p}: shots.json schema {meta.get('schema')!r}, expected {SCHEMA}")
+    return z, meta
+
+
+def tile_delta(a, b):
+    if not a or not b or len(a) != len(b):
+        return None
+    return round(sum(abs(x - y) for x, y in zip(a, b)) / len(a), 1)
+
+
+# Missing-texture magenta is judged against the known good's frame (compare-gatec-shots.MAGENTA_GAP): a mod's own
+# pink chat text and purple items read as magenta too, at 0.3-0.9% of a frame (measured on a real run), and the known
+# good carries the same share. With no known-good frame, only a share no chat line or icon reaches is flagged.
+MAGENTA_ALONE = 0.02
+
+
+def frame_flags(s, base=None):
+    f = []
+    if s["mean"] < gshots.DARK_MEAN:
+        f.append("dark")
+    elif s["spread"] < gshots.FLAT_STDDEV:
+        f.append("flat")
+    if base is not None:
+        if s["magenta"] - base.get("magenta", 0) > gshots.MAGENTA_GAP:
+            f.append(f"magenta {s['magenta']:.1%} (known good {base.get('magenta', 0):.1%})")
+    elif s["magenta"] > MAGENTA_ALONE:
+        f.append(f"magenta {s['magenta']:.1%}")
+    if s.get("step_verdict") == "FAIL":
+        f.append("its step failed")
+    return f
+
+
+def compare(cols):
+    """cols: [(name, meta)] with the known good first (or None). -> rows grouped by playtest, flags per cell."""
+    kg = cols[0][1] if cols and cols[0][0] == "known good" else None
+    keys = {}
+    for _name, meta in cols:
+        if meta is None:
+            continue
+        for s in meta["shots"]:
+            keys.setdefault(s["playtest"], {}).setdefault(s["label"], s["order"])
+    by = {n: ({s["key"]: s for s in m["shots"]} if m else None) for n, m in cols}
+    out = []
+    for pt in sorted(keys):
+        rows = []
+        for label in sorted(keys[pt], key=lambda l: (keys[pt][l], l)):
+            key = f"{pt}/{label}"
+            base = by.get("known good", {}).get(key) if kg else None
+            cells = []
+            for name, _meta in cols:
+                shots = by[name]
+                if shots is None:
+                    cells.append({"col": name, "state": "no shots"})
+                    continue
+                s = shots.get(key)
+                if s is None:
+                    cells.append({"col": name, "state": "missing", "flags": ["missing on this rung"]
+                                  if name != "known good" else []})
+                    continue
+                flags = frame_flags(s, base if name != "known good" else None)
+                d = None
+                if base is not None and name != "known good":
+                    d = tile_delta(base.get("tiles"), s.get("tiles"))
+                    if d is not None and d > CHANGED_TILE_DELTA:
+                        flags.append(f"changed (tile Δ {d})")
+                if base is None and kg is not None and name != "known good":
+                    flags.append("new: no known-good frame")
+                cells.append({"col": name, "state": "shot", "shot": s, "delta": d, "flags": flags})
+            rows.append({"key": key, "label": label, "cells": cells})
+        out.append({"playtest": pt, "rows": rows})
+    return out
+
+
+CSS = """:root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--card:#f5f5f7;--warn:#b25000;--bad:#c4302b;--ok:#1d7d3a}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--muted:#98989f;--line:#38383a;--card:#2c2c2e;--warn:#ff9f0a;--bad:#ff6961;--ok:#4cd964}}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;margin:0;padding:20px 14px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}.muted{color:var(--muted)}
+table.sum{border-collapse:collapse;margin:12px 0;font-size:14px}table.sum td,table.sum th{border-bottom:1px solid var(--line);padding:4px 10px;text-align:left}
+.row{margin:14px 0 22px}.row h3{font-size:14px;margin:0 0 6px;font-weight:600}
+.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;scroll-snap-type:x proximity}
+.cell{flex:0 0 min(78vw,360px);background:var(--card);border-radius:8px;padding:6px;scroll-snap-align:start}
+.cell img{width:100%;border-radius:5px;display:block}.cell .h{font-size:12px;font-weight:600;margin-bottom:4px}
+.cell.kg{outline:2px solid var(--ok)}.flag{color:var(--warn);font-size:12px}.flag.bad{color:var(--bad)}
+.note{background:var(--card);border-left:3px solid var(--warn);padding:6px 10px;margin:6px 0;font-size:14px}
+.missing{height:120px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px}
+.v-PASS{color:var(--ok)}.v-FAIL{color:var(--bad)}"""
+
+
+def page(title, cols, groups, notes):
+    e = html.escape
+    flagged = [(g["playtest"], r) for g in groups for r in g["rows"]
+               if any(c.get("flags") for c in r["cells"])]
+    head = ["<table class='sum'><tr><th>column</th><th>tag</th><th>frames</th><th>playtests failed</th></tr>"]
+    for name, meta in cols:
+        if meta is None:
+            head.append(f"<tr><td>{e(name)}</td><td colspan=3 class='muted'>no screenshots for this rung</td></tr>")
+            continue
+        failed = sorted({s["playtest"] for s in meta["shots"] if s.get("playtest_verdict") != "PASS"})
+        run = f" · <a href='{e(meta['run'])}'>run</a>" if meta.get("run") else ""
+        head.append(f"<tr><td>{e(name)}</td><td>{e(meta['tag'])}{run}</td><td>{len(meta['shots'])}</td>"
+                    f"<td class='{'v-FAIL' if failed else 'v-PASS'}'>{e(', '.join(failed) or 'none')}</td></tr>")
+    head.append("</table>")
+    body = [f"<h1>{e(title)}</h1>",
+            "<p class='muted'>Playtest screenshots before promotion: the known good on the left (green outline), each "
+            "rung to its right; scroll a row sideways. Flags are for a person to look at, never a verdict: a tile Δ "
+            "is how far the frame's brightness moved from the known good, and mobs, weather and anything a model made "
+            "move between runs.</p>", "".join(head),
+            f"<p><b>{len(flagged)}</b> of {sum(len(g['rows']) for g in groups)} shot(s) flagged.</p>"]
+    for g in groups:
+        body.append(f"<h2>{e(g['playtest'])}</h2>")
+        for r in g["rows"]:
+            body.append(f"<div class='row' id='{e(r['key'])}'><h3>{e(r['label'])}</h3>")
+            if notes.get(r["key"]):
+                body.append(f"<div class='note'>{e(notes[r['key']])}</div>")
+            body.append("<div class='strip'>")
+            for c in r["cells"]:
+                kgc = " kg" if c["col"] == "known good" else ""
+                if c["state"] != "shot":
+                    body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])}</div>"
+                                f"<div class='missing'>{e(c['state'])}</div></div>")
+                    continue
+                s = c["shot"]
+                step = f"step {s['step']} {s.get('step_name') or ''}" if s.get("step") else ""
+                fl = "".join(f"<div class='flag{' bad' if f.startswith(('dark', 'flat', 'magenta', 'missing', 'its step')) else ''}'>⚑ {e(f)}</div>"
+                             for f in c.get("flags") or [])
+                d = f" · Δ {c['delta']}" if c.get("delta") is not None else ""
+                body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])} <span class='muted'>"
+                            f"{e(step)}{d}</span></div><a href='{e(c['src'])}'><img loading='lazy' src='{e(c['src'])}'"
+                            f" alt='{e(r['key'])} on {e(c['col'])}'></a>{fl}</div>")
+            body.append("</div></div>")
+    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
+            f"content='width=device-width,initial-scale=1'><title>{e(title)}</title><style>{CSS}</style></head>"
+            f"<body>{''.join(body)}</body></html>\n")
+
+
+def build(out, cols_zips, notes=None, title=None):
+    """cols_zips: [(column name, zip path or None)], the known good first when there is one."""
+    out = pathlib.Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    cols, zips = [], {}
+    for name, p in cols_zips:
+        if p is None:
+            cols.append((name, None))
+            continue
+        z, meta = load_zip(p)
+        zips[name] = z
+        cols.append((name, meta))
+    groups = compare(cols)
+    for g in groups:
+        for r in g["rows"]:
+            for c in r["cells"]:
+                if c["state"] != "shot":
+                    continue
+                safe = re.sub(r"[^A-Za-z0-9_.-]", "_", c["col"])
+                dest = f"img/{safe}/{c['shot']['file'][4:]}"
+                (out / dest).parent.mkdir(parents=True, exist_ok=True)
+                (out / dest).write_bytes(zips[c["col"]].read(c["shot"]["file"]))
+                c["src"] = dest
+    notes = notes or {}
+    mods = sorted({m["mod"] for _, m in cols if m})
+    title = title or f"Promotion review: {', '.join(mods)}"
+    (out / "index.html").write_text(page(title, cols, groups, notes), encoding="utf-8")
+    review = {"schema": SCHEMA, "title": title,
+              "columns": [{"name": n, "tag": m["tag"] if m else None, "run": m.get("run") if m else None}
+                          for n, m in cols],
+              "flagged": [{"key": r["key"], "cells": [{"col": c["col"], "flags": c["flags"], "src": c.get("src")}
+                                                      for c in r["cells"] if c.get("flags")]}
+                          for g in groups for r in g["rows"] if any(c.get("flags") for c in r["cells"])],
+              "shots": sum(len(g["rows"]) for g in groups)}
+    (out / "review.json").write_text(json.dumps(review, indent=1) + "\n", encoding="utf-8")
+    return review
+
+
+def cmd_build(a):
+    notes = json.loads(pathlib.Path(a.notes).read_text(encoding="utf-8")) if a.notes else {}
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="promotion-review-"))
+    cols = []
+    try:
+        if a.zip:
+            if a.known_good:
+                cols.append(("known good", pathlib.Path(a.known_good)))
+            for p in a.zip:
+                with zipfile.ZipFile(p) as z:
+                    cols.append((json.loads(z.read("shots.json").decode("utf-8"))["mc"], pathlib.Path(p)))
+        else:
+            if not a.repo or not a.tag:
+                raise Bad("give --repo with --tag (one per rung), or --zip")
+            mod = tag_parts(a.tag[0])[0]
+            kg = a.known_good or known_good_tag(a.repo, mod)
+            if kg:
+                p = fetch_zip(a.repo, kg, tmp)
+                cols.append(("known good", p))
+                print(f"promotion-review: known good {kg}" + ("" if p else " (it has no screenshots)"))
+            else:
+                print(f"promotion-review: no known good for {mod} yet (gate-data {known_good_path(mod)}): "
+                      f"every frame shows as new")
+            for t in a.tag:
+                cols.append((tag_parts(t)[2], fetch_zip(a.repo, t, tmp)))
+        review = build(a.out, cols, notes, a.title)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"promotion-review: {a.out}/index.html: {review['shots']} shot(s), {len(review['flagged'])} flagged"
+          f" (review.json lists them)")
+    return 0
+
+
+# ── self-check ───────────────────────────────────────────────────────────────────────────────────────────────────
+def _png(path, w, h, rgb):
+    import struct, zlib
+    raw = b"".join(b"\x00" + b"".join(bytes(rgb(x, y)) for x in range(w)) for y in range(h))
+    def chunk(k, d):
+        return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d) & 0xffffffff)
+    pathlib.Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                                   + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def _fake_run(root, tag, frames, fail=None):
+    """A downloaded shard as playtest-ci's record job sees it: frames = {playtest: [(label, rgb fn)]}."""
+    mc = tag_parts(tag)[2]
+    sh = pathlib.Path(root) / "playtest-leg-1"
+    pts = {}
+    for pt, shots in frames.items():
+        fd = sh / pt / mc / "frames"
+        fd.mkdir(parents=True)
+        names = []
+        for i, (label, rgb) in enumerate(shots, 1):
+            n = f"{i:02d}-{label}.png"
+            _png(fd / n, 32, 18, rgb)
+            names.append(n)
+        verdict = "FAIL" if pt == fail else "PASS"
+        (fd / "playtest-result.json").write_text(json.dumps({"steps": [
+            {"n": 1, "name": "the step", "verdict": verdict, "shots": names}]}), encoding="utf-8")
+        pts[pt] = {"script": f"p/{pt}.playtest", "verdict": verdict, "versions": [{"mc": mc, "verdict": verdict}]}
+    (sh / "shard.json").write_text(json.dumps({"tag": tag, "leg": "leg", "shard": 1, "playtests": pts}),
+                                   encoding="utf-8")
+    return root
+
+
+def self_check():
+    bad = []
+
+    def expect(c, msg):
+        if not c:
+            bad.append("FAIL: " + msg)
+
+    expect(tag_parts("examplemod-1.0.24-mc1.21.8") == ("examplemod", "1.0.24", "1.21.8"), "a tag's parts")
+    expect(tag_parts("world-a-0.1.9-mc26.3-r2") == ("world-a", "0.1.9", "26.3"), "a hyphenated mod, a -rN tag")
+    try:
+        tag_parts("nightly")
+        expect(False, "a tag with no version is refused")
+    except Bad:
+        pass
+    grey = lambda x, y: (120, 130, 110)
+    sky = lambda x, y: (90, 140, 230) if y < 9 else (70, 120, 60)
+    black = lambda x, y: (0, 0, 0)
+    pink = lambda x, y: (248, 0, 248) if (x + y) % 2 else (0, 0, 0)
+    chat = lambda x, y: (250, 80, 250) if y == 12 and x < 3 else sky(x, y)   # a pink chat line: 3 of 576 px, 0.5%
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        kg = pack(_fake_run(td / "a", "examplemod-1.0.0-mc1.21.8", {"1-arrive": [("arrived", sky), ("step-1-end", sky)],
+                                                                   "2-wish": [("made", grey)], "4-chat": [("said", chat)]}),
+                  "examplemod-1.0.0-mc1.21.8", td / "kg.zip", "https://ci/run/1", workers=1)
+        expect(len(kg["shots"]) == 4 and kg["mod"] == "examplemod", f"pack: 3 frames, the mod: {kg}")
+        s0 = kg["shots"][0]
+        expect(s0["key"] == "1-arrive/arrived" and s0["step"] == 1 and s0["step_verdict"] == "PASS"
+               and len(s0["tiles"]) == gshots.TILES_X * gshots.TILES_Y, f"a frame's row: {s0}")
+        expect(abs(s0["mean"] - (sum(sky(0, 0)) / 3 + sum(sky(0, 17)) / 3) / 2) < 1, "the mean is measured")
+        r1 = pack(_fake_run(td / "b", "examplemod-1.0.1-mc1.21.8", {"1-arrive": [("arrived", sky), ("step-1-end", black)],
+                                                                   "2-wish": [("made", pink)], "4-chat": [("said", chat)]},
+                                 fail="2-wish"),
+                  "examplemod-1.0.1-mc1.21.8", td / "r1.zip", workers=1)
+        r2 = pack(_fake_run(td / "c", "examplemod-1.0.1-mc26.3", {"1-arrive": [("arrived", grey)],
+                                                                 "3-new": [("first", sky)]}),
+                  "examplemod-1.0.1-mc26.3", td / "r2.zip", workers=1)
+        rev = build(td / "page", [("known good", td / "kg.zip"), ("1.21.8", td / "r1.zip"), ("26.3", td / "r2.zip"),
+                                  ("1.21.10", None)], {"1-arrive/arrived": "a cow moved; fine"})
+        fl = {(f["key"], c["col"]): c["flags"] for f in rev["flagged"] for c in f["cells"]}
+        expect(fl.get(("1-arrive/arrived", "1.21.8")) is None, f"an unchanged frame is not flagged: {fl}")
+        expect(any(x.startswith("dark") for x in fl.get(("1-arrive/step-1-end", "1.21.8"), [])), "a black frame: dark")
+        expect(any(x.startswith("magenta") for x in fl.get(("2-wish/made", "1.21.8"), [])), "missing texture: magenta")
+        expect(fl.get(("4-chat/said", "1.21.8")) is None, f"pink chat the known good shows too is not magenta: {fl}")
+        alone = build(td / "page-alone", [("1.21.8", td / "r1.zip")])
+        fa = {(f["key"], c["col"]): c["flags"] for f in alone["flagged"] for c in f["cells"]}
+        expect(fa.get(("4-chat/said", "1.21.8")) is None, f"no known good: a pink chat line is not magenta: {fa}")
+        expect(any(x.startswith("magenta") for x in fa.get(("2-wish/made", "1.21.8"), [])),
+               f"no known good: a missing texture still is: {fa}")
+        expect("its step failed" in fl.get(("2-wish/made", "1.21.8"), []), "a failed step is flagged")
+        expect(any(x.startswith("changed") for x in fl.get(("1-arrive/arrived", "26.3"), [])), "a changed frame")
+        expect("missing on this rung" in fl.get(("1-arrive/step-1-end", "26.3"), []), "a frame a rung did not shoot")
+        expect("new: no known-good frame" in fl.get(("3-new/first", "26.3"), []), "a frame with no known good")
+        h = (td / "page" / "index.html").read_text(encoding="utf-8")
+        expect("a cow moved; fine" in h and "no screenshots for this rung" in h and "known good" in h
+               and "prefers-color-scheme" in h and "viewport" in h, "the page: notes, an empty rung, dark mode, phone")
+        expect(all((td / "page" / c["src"]).is_file() for f in rev["flagged"] for c in f["cells"] if c.get("src")),
+               "every flagged cell's image is on disk beside the page")
+        os.environ["PROMOTION_REVIEW_NO_PIL"] = "1"
+        try:
+            plain = pack(_fake_run(td / "d", "examplemod-1.0.0-mc1.21.8", {"1-arrive": [("arrived", sky)]}),
+                         "examplemod-1.0.0-mc1.21.8", td / "plain.zip", workers=1)
+        finally:
+            del os.environ["PROMOTION_REVIEW_NO_PIL"]
+        expect(plain["shots"][0]["file"].endswith(".png") and plain["shots"][0]["tiles"] == kg["shots"][0]["tiles"],
+               "without Pillow: the PNG kept, the same measures")
+        rev0 = build(td / "page0", [("1.21.8", td / "r1.zip")])
+        expect(rev0["shots"] == 4 and not any("new: no known-good frame" in c["flags"] for f in rev0["flagged"]
+                                              for c in f["cells"]), "no known good at all: nothing is called new")
+    print("\n".join(bad) or "self-check: OK")
+    return 1 if bad else 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--self-check"]:
+        return self_check()
+    ap = argparse.ArgumentParser(prog="promotion-review", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("pack", help="a run's frames and measures -> playtest-shots-<mc>.zip (CI)")
+    s.add_argument("--shards", required=True)
+    s.add_argument("--tag", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--run-url")
+    s = sub.add_parser("build", help="the review page: the known good, then a column per rung")
+    s.add_argument("--out", required=True)
+    s.add_argument("--repo", help="owner/repo whose releases carry the zips")
+    s.add_argument("--tag", action="append", help="a rung's release tag, in ladder order (repeat)")
+    s.add_argument("--zip", action="append", help="a rung's zip on disk instead (repeat)")
+    s.add_argument("--known-good", help="the known good's tag (or zip, with --zip); default: gate-data's pointer")
+    s.add_argument("--notes", help='JSON {"<playtest>/<shot>": "note"}: the reviewer\'s words under a row')
+    s.add_argument("--title")
+    a = ap.parse_args(argv)
+    try:
+        return {"pack": cmd_pack, "build": cmd_build}[a.cmd](a)
+    except Bad as e:
+        print(f"promotion-review: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

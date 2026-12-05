@@ -10,6 +10,7 @@
     python3 tools/playtest-ci.py record  --tag TAG --shards DIR [--run-url URL] [--out FILE]      # one record per tag
     python3 tools/playtest-ci.py storable --record FILE                              # exit 0 every leg ran, 1 not
     python3 tools/playtest-ci.py verdict --record FILE                               # exit 0 green, 1 not
+    python3 tools/playtest-ci.py known-good --record FILE --tag TAG --data-dir DIR   # green: DIR/playtest/known-good/<mod>.json
     python3 tools/playtest-ci.py --self-check
 
 A repository opts in with `.github/playtest-ci.json` (nothing changes for one without it):
@@ -339,6 +340,23 @@ def record_path(tag):
     return f"{RECORD_DIR}/{tag}.json"
 
 
+KG_TAG_RE = re.compile(rf"^(?P<mod>.+?)-\d[^-]*-mc{MC}(?:-r\d+)?$")
+
+
+def known_good(rec, tag, now=None):
+    """The known-good pointer for the tag's mod (one per mod, not per version: tools/promotion-review.py compares every
+    rung with it), or raise Bad when the record is not green for the tag."""
+    ok, why = record_verdict(rec, tag)
+    if not ok:
+        raise Bad(f"{tag} is not a known good: {why}")
+    m = KG_TAG_RE.match(tag)
+    if not m:
+        raise Bad(f"not a release tag (<mod>-<version>-mc<minecraft>): {tag!r}")
+    return f"{RECORD_DIR}/known-good/{m.group('mod')}.json", {
+        "schema": 1, "tag": tag, "mod": m.group("mod"), "mc": tag_mc(tag), "run": rec.get("run"),
+        "at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
 # ── commands ─────────────────────────────────────────────────────────────────────────────────────────────────────
 def out_lines(path, pairs):
     text = "".join(f"{k}={v}\n" for k, v in pairs)
@@ -396,6 +414,17 @@ def cmd_storable(a):
     print("playtest-ci: store the record" if ok else
           f"playtest-ci: an incomplete run ({why}): the stored record is left as it is")
     return 0 if ok else 1
+
+
+def cmd_known_good(a):
+    rec = json.loads(pathlib.Path(a.record).read_text(encoding="utf-8"))
+    rel, ptr = known_good(rec, a.tag)
+    p = pathlib.Path(a.data_dir) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(ptr, indent=2) + "\n")
+    print(f"playtest-ci: {a.tag} is now {ptr['mod']}'s known good ({rel})")
+    return 0
 
 
 def cmd_verdict(a):
@@ -521,6 +550,23 @@ def self_check():
             expect(False, "a shard of another tag is refused")
         except Bad:
             pass
+        s3["playtests"]["05m"]["verdict"] = "PASS"
+        g = merge_record("mod-1.2.3-mc26.3", [s1, s2, s3], cfg, "https://x/run", now)
+        rel, ptr = known_good(g, "mod-1.2.3-mc26.3", now)
+        expect(rel == "playtest/known-good/mod.json" and ptr["tag"] == "mod-1.2.3-mc26.3" and ptr["mc"] == "26.3",
+               f"a green run's known good is one file per mod: {rel} {ptr}")
+        expect(known_good(dict(g, tag="world-a-0.1.9-mc1.21.8"), "world-a-0.1.9-mc1.21.8", now)[0]
+               == "playtest/known-good/world-a.json", "a hyphenated mod's known good")
+        for rec, tag, what in ((r, "mod-1.2.3-mc26.3", "a red run"), (g, "mod-1.2.4-mc26.3", "another tag's record")):
+            try:
+                known_good(rec, tag, now)
+                expect(False, f"{what} is never a known good")
+            except Bad:
+                pass
+    tpl = TEMPLATE.read_text(encoding="utf-8")
+    expect("known_good:" in tpl and "promotion-review.py pack" in tpl and "gh release upload \"$TAG\"" in tpl
+           and "playtest-ci.py\" known-good" in tpl and "continue-on-error: true" in tpl,
+           "the workflow packs the screenshots onto the release and writes a green known_good run's pointer")
     print("\n".join(bad) or "self-check: OK")
     return 1 if bad else 0
 
@@ -559,6 +605,10 @@ def main(argv=None):
     s.add_argument("--out")
     s = sub.add_parser("storable")
     s.add_argument("--record", required=True)
+    s = sub.add_parser("known-good")
+    s.add_argument("--record", required=True)
+    s.add_argument("--tag", required=True)
+    s.add_argument("--data-dir", required=True)
     s = sub.add_parser("verdict")
     s.add_argument("--record", required=True)
     s.add_argument("--tag")
@@ -566,7 +616,7 @@ def main(argv=None):
     try:
         return {"install": cmd_install, "check": cmd_check, "matrix": cmd_matrix, "verify-plan": cmd_verify_plan,
                 "shard": cmd_shard, "record": cmd_record, "storable": cmd_storable,
-                "verdict": cmd_verdict}[a.cmd](a)
+                "verdict": cmd_verdict, "known-good": cmd_known_good}[a.cmd](a)
     except Bad as e:
         print(f"playtest-ci: {e}", file=sys.stderr)
         return 2
