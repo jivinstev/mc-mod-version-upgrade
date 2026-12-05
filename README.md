@@ -366,9 +366,11 @@ A command that fails fails its step. The directives are:
 
 - `@intent` and `@step <name>`;
 - checks: `@assert <command>`, and `@expect sound|subtitle|chat|title|actionbar|bossbar|screen|error <match> [gone]
-  [within 10s]`;
+  [within 10s]` (a chat line counts from the step's start; in the first step, from the moment he joined, so a mod's
+  arrival words are seen even when they come before the script's first step starts);
 - player inputs: `@aim entity|pos|look`, `@key <key mapping> [hold 5t]`, `@click slot N | button "text" | item "name"`
-  (a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the
+  (a button's or item's text may be `/regex/`: the first that matches is clicked, so a script takes whichever of
+  several choices a page offers; a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the
   stack across, so a script crafts in a crafting grid and empties a chest the way a player does);
 - travel and loops: `@goto structure <id>`, and bounded `@repeat … @end-repeat` blocks (also once per entity, `{it}`);
 - fights: `@fight <selector or {it}> within 60s [inside <x0> <z0> <x1> <z1>]` beats every entity it matches with
@@ -446,7 +448,9 @@ a pre-release, and by hand with a tag. Every shard runs on `windows-latest`:
 - it runs each playtest with `--video`, and uploads the reports, frames and recordings.
 
 The last job folds the shards into one record per tag: every playtest's verdict, every key frame's sha256 and the
-run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. With
+run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. A run in
+which a leg never started (its environment refused the run, a job was cancelled) pushes nothing and fails, so the
+tag's last stored record stands. With
 `"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`), `/promote` promotes a version only when its tag's record is
 green, and records "reviewed carrier playtests, run <url>" as the release's notes.
 
