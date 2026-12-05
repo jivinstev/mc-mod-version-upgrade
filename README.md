@@ -427,6 +427,29 @@ Before the first game starts, `playtest.py run --video` takes one silent test st
 names the app to allow (the outermost `.app` above the process, such as `Claude.app` or `Terminal.app`) and carries on
 with key frames only. Each version's report notes the same.
 
+**Recording video on Windows and Linux.** `--video` records the screen with `ffmpeg` (it must be on `PATH`): the
+desktop through `gdigrab` on Windows, the X display named by `DISPLAY` (an Xvfb's, on a server) through `x11grab` on
+Linux, as an H.264 `.mp4` 1280 pixels wide. It records the whole screen, not the game's window; on a CI runner the game
+is all there is on it. Without `ffmpeg`, or on Linux with no `DISPLAY`, the report says so and the run keeps its key
+frames.
+
+**Carrier playtests in a repository's CI (Windows).** `python3 tools/playtest-ci.py install --repo DIR` installs the workflow
+`playtest-ci.yml`, under the repository's `.github` folder (from `templates/playtest-ci.yml`, pinned to this repository's commit) into a
+repository that has a `playtest-ci.json` in its `.github` folder; `playtest-ci.py check --repo DIR` reads that config back. The config
+names the forks to install, and the playtests in "legs" (each leg its own job, split into shards). A leg may run on
+some Minecraft versions only, and may name an Actions environment and the secrets from it that its playtests get (a
+model's API key for real wishes, say). A leg without one never sees a secret. The workflow runs when Port CI publishes
+a pre-release, and by hand with a tag. Every shard runs on `windows-latest`:
+- it installs that tag's pre-release the way a player's launcher would (`real-install.py install --prerelease
+  --with-carrier`), refusing a plan that installs any other release;
+- it puts Mesa's llvmpipe beside the game's `java.exe`;
+- it runs each playtest with `--video`, and uploads the reports, frames and recordings.
+
+The last job folds the shards into one record per tag: every playtest's verdict, every key frame's sha256 and the
+run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. With
+`"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`), `/promote` promotes a version only when its tag's record is
+green, and records "reviewed carrier playtests, run <url>" as the release's notes.
+
 ## Skills: in Claude Code, or from the command line
 
 Each job is a Claude Code skill, so inside `claude` (started in this folder) you can either ask in plain words

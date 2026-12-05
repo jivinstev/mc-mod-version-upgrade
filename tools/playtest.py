@@ -11,6 +11,7 @@ Minecraft version, grade every step, and write a report with key frames (and, op
                                                               # items, sounds, subtitles and other lang keys, data files
     python3 tools/playtest.py explain RUN_DIR [--mc MC]       # one failed run, compact, for playtest-debug
     python3 tools/playtest.py --self-check
+    python3 tools/playtest.py --video-check [OUT]               # record the screen 3 s with the recorder --video uses
 
 The engine is the Gate C carrier (templates/smoke-harness, mod id smokeharness, built per version by
 .github/workflows/gatec-carrier.yml) in its `playtest` mode: `-Dsmokeharness.testmode=playtest
@@ -25,7 +26,8 @@ Minecraft commands, one per line, plus @intent @step @assert @wait @aim @key @cl
 Output per version: <report>/<mc>/ with stdout/stderr/latest.log, playtest-result.json and the frames; then
 <report>/report.md and report.html (frames embedded by relative path) for the run. Standard library only; macOS
 recordings are of the game window (tools/window-record.swift, compiled once with swiftc; works behind a locked
-screen), else the system's `screencapture`.
+screen), else the system's `screencapture`; Windows and Linux recordings are ffmpeg's (gdigrab of the desktop, x11grab
+of DISPLAY), an .mp4.
 """
 import argparse, datetime, html, importlib.util, json, os, pathlib, re, shutil, signal, subprocess, sys, time
 
@@ -223,14 +225,26 @@ class Recorder:
     and the recording holds nothing but the game). Fallback: the whole screen with macOS's `screencapture -v`. Both
     are stopped with SIGINT so the file is finalised. Anywhere else, or when macOS refuses (Screen Recording not
     granted), it says so and the run goes on with the key frames alone."""
-    def __init__(self, path, plat, wait=900, window=None):
+    def __init__(self, path, plat, wait=900, window=None, env=None):
         self.path, self.proc, self.note, self.wait, self.window = pathlib.Path(path), None, None, wait, window
         self.kind = "window" if window else "screen"
-        if not window and (plat.os_name != "osx" or not shutil.which("screencapture")):
-            self.note = "no recording: only macOS is supported (key frames are still taken)"
+        self.ffmpeg = None
+        if plat.os_name in ("windows", "linux"):
+            self.path = self.path.with_suffix(".mp4")
+            self.ffmpeg = ffmpeg_argv(plat.os_name, self.path, os.environ if env is None else env)
+            if not self.ffmpeg:
+                self.note = ("no recording: ffmpeg is not on PATH" if not shutil.which("ffmpeg")
+                             else "no recording: no X display (DISPLAY is not set)") + " (key frames are still taken)"
+        elif not window and (plat.os_name != "osx" or not shutil.which("screencapture")):
+            self.note = "no recording: only macOS, Windows and Linux are supported (key frames are still taken)"
 
     def __enter__(self):
         if self.note is None:
+            if self.ffmpeg:
+                # stdin is how ffmpeg is told to stop ("q"), on Windows as elsewhere: a console child gets no SIGINT
+                self.proc = subprocess.Popen(self.ffmpeg, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.PIPE)
+                return self
             argv = ([str(self.window), "--out", str(self.path), "--wait", str(int(self.wait))] if self.window
                     else ["screencapture", "-v", "-C", str(self.path)])
             self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -240,12 +254,24 @@ class Recorder:
         if self.proc is None:
             return False
         if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
+            if self.ffmpeg:
+                try:
+                    self.proc.stdin.write(b"q")
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                self.proc.send_signal(signal.SIGINT)
             try:
                 self.proc.wait(30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait(10)
         err = (self.proc.stderr.read() or b"").decode("utf-8", "replace") if self.proc.stderr else ""
+        if self.ffmpeg:
+            if not self.path.is_file() or self.path.stat().st_size == 0:
+                self.note = f"no recording: ffmpeg wrote nothing (exit {self.proc.returncode}: {err.strip()[-200:]})"
+            return False
         if not self.path.is_file() or self.path.stat().st_size == 0:
             why = WINDOW_RC.get(self.proc.returncode) if self.window else None
             if why and self.proc.returncode != 4:
@@ -253,6 +279,32 @@ class Recorder:
             else:
                 self.note = ("no recording: " + video_help(responsible_app()) + (f" ({err.strip()[-160:]})" if err.strip() else ""))
         return False
+
+
+VIDEO_FPS = 15
+VIDEO_WIDTH = 1280
+
+
+def ffmpeg_argv(os_name, path, env):
+    """The ffmpeg command that records the screen to `path` (H.264, VIDEO_WIDTH wide, VIDEO_FPS): Windows' desktop
+    through gdigrab, Linux's X display (DISPLAY, e.g. an Xvfb's) through x11grab. The whole screen, not the game's
+    window: the window does not exist yet when recording starts, its title changes per version, and on a CI runner
+    the game is all that is on the screen. None when ffmpeg is not on PATH, or on Linux with no DISPLAY."""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    if os_name == "windows":
+        src = ["-f", "gdigrab", "-draw_mouse", "0", "-framerate", str(VIDEO_FPS), "-i", "desktop"]
+    elif os_name == "linux":
+        display = (env or {}).get("DISPLAY")
+        if not display:
+            return None
+        src = ["-f", "x11grab", "-draw_mouse", "0", "-framerate", str(VIDEO_FPS), "-i", display]
+    else:
+        return None
+    return ([ff, "-hide_banner", "-loglevel", "error", "-y"] + src
+            + ["-vf", f"scale={VIDEO_WIDTH}:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+               "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)])
 
 
 def responsible_app():
@@ -616,6 +668,19 @@ def self_check():
         f = forbidden(parse("@intent x\nsummon examplemod:test_entity\nsummon examplemod:test_entity_two\n"),
                       ["examplemod:test_entity"])
         expect([n for n, _m in f] == [2], f"--forbid matches the whole id only: {f}")
+    class P:
+        def __init__(self, n):
+            self.os_name = n
+    if shutil.which("ffmpeg"):
+        w = ffmpeg_argv("windows", "o.mp4", {})
+        expect(w and "gdigrab" in w and w[w.index("-i") + 1] == "desktop" and w[-1] == "o.mp4",
+               f"Windows records the desktop with gdigrab: {w}")
+        x = ffmpeg_argv("linux", "o.mp4", {"DISPLAY": ":99"})
+        expect(x and "x11grab" in x and x[x.index("-i") + 1] == ":99", f"Linux records DISPLAY with x11grab: {x}")
+        expect(ffmpeg_argv("linux", "o.mp4", {}) is None, "Linux with no DISPLAY records nothing")
+        r = Recorder("v/playtest-1.21.8.mov", P("linux"), env={})
+        expect(r.note and "DISPLAY" in r.note and r.path.suffix == ".mp4", f"no display is said, not failed: {r.note}")
+    expect(ffmpeg_argv("osx", "o.mp4", {"DISPLAY": ":0"}) is None, "macOS keeps its own recorder")
     h = video_help("Terminal.app")
     expect("Screen & System Audio Recording" in h and "quit and reopen Terminal.app" in h,
            f"--video's refusal names the app to allow and the restart: {h}")
@@ -623,18 +688,33 @@ def self_check():
     return 1 if bad else 0
 
 
+def video_check(out, seconds=3):
+    """--video-check [OUT]: record this machine's screen for a few seconds with the recorder a run would use, and
+    say what came out (CI proves the Windows and Linux recorders with it). Exit 0 when a non-empty file was written."""
+    R = ri()
+    plat = R.Plat.host()
+    rec = Recorder(pathlib.Path(out).resolve(), plat, wait=seconds + 30, window=window_recorder(plat))
+    with rec:
+        time.sleep(seconds)
+    size = rec.path.stat().st_size if rec.path.is_file() else 0
+    print(f"video-check: {rec.path} {size} bytes" + (f" -- {rec.note}" if rec.note else ""))
+    return 0 if size > 0 and not rec.note else 1
+
+
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
     if argv[:1] == ["--self-check"]:
         return self_check()
+    if argv[:1] == ["--video-check"]:
+        return video_check(argv[1] if len(argv) > 1 else "video-check.mp4")
     ap = argparse.ArgumentParser(prog="playtest", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a playtest on each installed version")
     r.add_argument("script")
     r.add_argument("--plan", help="real-install.py's plan.json (default: the only one under ~/.mmvu/real-install)")
     r.add_argument("--mc", action="append", help="only these Minecraft versions (repeat)")
-    r.add_argument("--video", action="store_true", help="record the screen while each version runs (macOS)")
+    r.add_argument("--video", action="store_true", help="record the screen while each version runs (macOS: the game window; Windows and Linux: ffmpeg)")
     r.add_argument("--prop", action="append", metavar="K=V", help="an extra -D system property for the game (repeat), "
                    "e.g. the mod's own home folder so a run never touches the player's")
     r.add_argument("--report", help="the report folder (default: next to the plan, under playtests/)")
