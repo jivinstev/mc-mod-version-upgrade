@@ -107,7 +107,7 @@ simulation failing: the plan of the head as it is, with `head_merge.error`. With
 Exit codes: 0 ok; 1 a red branch (cascade); 18 not done (check-done); 2 bad input.
 Standard library only.
 """
-import argparse, collections, collections.abc, datetime, hashlib, importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import argparse, collections, collections.abc, datetime, hashlib, importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TPL = ROOT / "templates/fork-branches/branch.gradle"
@@ -5491,8 +5491,9 @@ def remap_ci_args(args, p, modid, kit_version=None):
             m = PIN_URL.match(pin.split()[0]) if pin and subst else None
             if m:
                 head, coord = spec.rsplit("=", 1)
-                remap[(head.split("@", 1)[0], coord)] = (m.group(1), m.group(2), m.group(3), subst, head.rsplit("/", 1)[1])
-                out += ["--dep-jar", f"{m.group(1)}@{m.group(2)}/{m.group(3)}={subst}"]
+                name = urllib.parse.unquote(m.group(3))   # the API's download URL spells `+` as %2B; the asset is named `+`
+                remap[(head.split("@", 1)[0], coord)] = (m.group(1), m.group(2), name, subst, head.rsplit("/", 1)[1])
+                out += ["--dep-jar", f"{m.group(1)}@{m.group(2)}/{name}={subst}"]
             else:
                 out += ["--dep-jar", spec]
             i += 2; continue
@@ -8250,6 +8251,13 @@ def self_check():
         expect(False, "ci: a variant with no matching asset in the re-pinned release is refused")
     except ValueError:
         pass
+    # a pin URL as the GitHub API writes it (browser_download_url: `+` as %2B) names the asset by its real name, `+`
+    plus = remap_ci_args(["--dep-jar", "owner/lib@lib-1.0-mc1.21.1/lib-1.0+mc1.21.1.jar=com.example:lib:1.0"],
+                         {"port_jar.com.example:lib": "https://github.com/owner/lib/releases/download/lib-1.1-mc1.21.4/"
+                                                       "lib-1.1%2Bmc1.21.4.jar " + "b" * 64,
+                          "substitute.com.example:lib": "com.example:lib:1.1-mc1.21.4"}, "examplemod")
+    expect(plus == ["--dep-jar", "owner/lib@lib-1.1-mc1.21.4/lib-1.1+mc1.21.4.jar=com.example:lib:1.1-mc1.21.4"],
+           f"ci: a %2B in the pin URL is the asset's `+`, never written into the workflow encoded: {plus}")
     unpinned = remap_ci_args(port_args, {}, "examplemod")
     expect(unpinned[:6] == port_args[:6], f"ci: with no version pin the --dep-jar and its variant stay as they are: {unpinned}")
     # the moves stage (weekly-round dry run, 2026-10-18: it rewrote javadoc package names in a hand-changed file at 26.3):
