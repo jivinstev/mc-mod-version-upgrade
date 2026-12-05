@@ -909,8 +909,9 @@ final class PlaytestRunner {
             Screen screen = mc.screen;
             if (screen == null) return fail("no screen is open");
             if (slot == -2) {
-                // @click item "<name>": the open menu's slot whose item's name contains the text (the container's own
-                // slots first, the player's inventory after), so a page whose size moves its tiles needs no slot math.
+                // @click item "<name>" | /regex/: the open menu's first slot whose item's name contains the text or matches
+                // the regex (the container's own slots first, the player's inventory after), so a page whose size moves
+                // its tiles needs no slot math, and a script can take whichever of several choices the page offers.
                 var menu = mc.player.containerMenu;
                 int found = -1;
                 List<String> names = new ArrayList<>();
@@ -919,9 +920,9 @@ final class PlaytestRunner {
                     if (st.isEmpty()) continue;
                     String nm = st.getHoverName().getString();
                     if (names.size() < 60) names.add("\"" + nm + "\"");
-                    if (found < 0 && nm.toLowerCase(Locale.ROOT).contains(button.toLowerCase(Locale.ROOT))) found = i;
+                    if (found < 0 && matches(button, List.of(nm))) found = i;
                 }
-                if (found < 0) return fail("no slot whose item name contains \"" + button + "\" in " + screen.getClass().getSimpleName() + " (items: " + names + ")");
+                if (found < 0) return fail("no slot whose item name matches \"" + button + "\" in " + screen.getClass().getSimpleName() + " (items: " + names + ")");
                 Method m = R.method(mc.gameMode.getClass(), "handleInventoryMouseClick", 5);
                 if (m == null) m = R.method(mc.gameMode.getClass(), "handleContainerInput", 5);
                 if (m == null) return fail("no MultiPlayerGameMode slot-click method on this version");
@@ -953,9 +954,9 @@ final class PlaytestRunner {
                 if (!(l instanceof AbstractWidget w)) continue;
                 String msg = w.getMessage().getString();
                 if (seen.size() < 60) seen.add("\"" + msg + "\"");
-                if (hit == null && w.visible && w.active && msg.toLowerCase(Locale.ROOT).contains(button.toLowerCase(Locale.ROOT))) hit = w;
+                if (hit == null && w.visible && w.active && matches(button, List.of(msg))) hit = w;
             }
-            if (hit == null) return fail("no active widget whose message contains \"" + button + "\" on " + screen.getClass().getSimpleName() + " (widgets: " + seen + ")");
+            if (hit == null) return fail("no active widget whose message matches \"" + button + "\" on " + screen.getClass().getSimpleName() + " (widgets: " + seen + ")");
             double x = hit.getX() + hit.getWidth() / 2.0, y = hit.getY() + hit.getHeight() / 2.0;
             String how = Input.clickScreen(screen, x, y);
             return pass("clicked \"" + hit.getMessage().getString() + "\" at " + (int) x + "," + (int) y + " (" + how + ")");
