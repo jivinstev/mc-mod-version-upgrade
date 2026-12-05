@@ -458,6 +458,17 @@ tag's last stored record stands. With
 `"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`), `/promote` promotes a version only when its tag's record is
 green, and records "reviewed carrier playtests, run <url>" as the release's notes.
 
+**The screenshots, for the person who promotes.** The same last job packs every `@shot` frame into
+`playtest-shots-<mc>.zip` (`tools/promotion-review.py pack`: each frame, with its playtest, step and verdict, and what
+it measured once: brightness, spread, missing-texture magenta and a 32x18 grid of tile brightness) and uploads it to the
+tag's release. Release assets download through GitHub's release-asset host, so a reviewer who cannot reach the Actions
+artifact store can still see the run. A run dispatched by hand with `known_good` that comes back green makes its tag
+the mod's KNOWN GOOD (`playtest/known-good/<mod>.json` on `gate-data`): one per mod, not per version.
+`python3 tools/promotion-review.py build --repo OWNER/REPO --tag TAG [--tag TAG ...] --out DIR` writes a static review
+page: per playtest a row per shot, the known good on the left and a column per rung, with flags for a person to look
+at (a shot missing on a rung, a dark or flat frame, missing-texture magenta, a large difference from the known good, a
+failed step) and a reviewer's notes (`--notes`). Flags are triage, never a verdict: `/promote` stays the only gate.
+
 ## Skills: in Claude Code, or from the command line
 
 Each job is a Claude Code skill, so inside `claude` (started in this folder) you can either ask in plain words
