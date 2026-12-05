@@ -16,12 +16,15 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
     @key <mapping name> [hold <duration>]   a key mapping by name (key.attack, key.hotbar.1, a mod's own), or a raw
                                    key by its name (key.keyboard.escape, key.mouse.left); default hold 2t
     @click slot <N> | @click button "<text>" | @click item "<name>"   (item: the open menu's slot whose item's name
-                                   contains the text, case-insensitive: no slot numbers when a page's size moves its tiles)
+                                   contains the text, case-insensitive: no slot numbers when a page's size moves its tiles;
+                                   a button's or an item's text may be /regex/, the first that matches is clicked, so a
+                                   script can take whichever of several choices a page offers: /Use my Claude|Use API keys/)
                                    a slot or item click may end in `right` (the right mouse button: carrying a stack it
                                    puts ONE down, on a stack it picks up half) or `shift` (a shift-click: the stack moves)
     @type "<text>"                 the open screen's text box (the focused one, else the first) is set to the text
     @expect <kind> [<match>] [gone] [within <duration>]   kinds: sound subtitle chat title actionbar bossbar screen error;
-                                   match = case-insensitive substring of the text or of a translation key, or /regex/
+                                   match = case-insensitive substring of the text or of a translation key, or /regex/;
+                                   chat counts from the step's start (the first step's: from the join)
     @shot <name>                   a screenshot <out>/<NN>-<name>.png
     @goto structure <id | #tag> [in <dimension>]   travel to the nearest naturally generated one (/locate), inside its start piece
     @fight <selector | UUID> within <duration> [inside <x0> <z0> <x1> <z1>]   (block columns; ~ relative to him at
@@ -167,6 +170,10 @@ def lint(text):
                 rest = re.sub(r"\s+(right|shift)$", "", rest)
             if not ((k == "slot" and re.fullmatch(r"\d+", rest)) or (k in ("button", "item") and rest)):
                 probs.append((no, '@click slot <N> [right|shift] | @click button "<text>" | @click item "<name>" [right|shift]'))
+            elif k in ("button", "item") and len(rest) >= 2 and rest.startswith("/") and rest.endswith("/"):
+                bad = _regex(rest[1:-1])
+                if bad:
+                    probs.append((no, f"@click {k}: bad regex: {bad}"))
         elif d == "@type":
             if not arg.strip().strip('"'):
                 probs.append((no, '@type "<text>"'))
@@ -227,12 +234,12 @@ def self_check():
         "@step one", "/say hi", "@expect chat hi within 5s", "@wait 10t", "@wait 1.5s",
         "@aim entity minecraft:zombie", "@aim entity @e[type=zombie,limit=1]", "@aim entity minecraft:zombie if-present", "@goto structure #minecraft:village", "@goto structure minecraft:fortress in minecraft:the_nether",
         "@repeat each @e[tag=t] max 5 until execute unless entity {it}", "@aim entity {it}", "@fight {it} within 20s", "@end-repeat", "@aim pos ~ ~1 10", "@aim look 90 -10",
-        "@key key.attack", "@key key.forward hold 20t", "@click slot 36", "@click slot 1 right", "@click slot 0 shift", '@click button "Done"', '@click item "Done"', '@click item "Oak Planks" shift', '@type "a red apple"',
+        "@key key.attack", "@key key.forward hold 20t", "@click slot 36", "@click slot 1 right", "@click slot 0 shift", '@click button "Done"', '@click item "Done"', '@click item "Oak Planks" shift', '@click item /Use my Claude|Use API keys/', '@click button /^Done$/', '@type "a red apple"',
         "@expect sound entity.zombie.* gone within 2s", "@expect subtitle /zombie (hurts|groans)/", "@expect error gone",
         "@expect screen none", "@fight @e[tag=wave] within 60s", "@fight @e[type=zombie] within 30s inside -15 -15 15 15", "@fight @e[tag=w] within 30s inside ~-10 ~-10 ~10 ~10", "@shot after-fight", "@assert execute if entity @s", "@step two", "@allow error Foo.*", "@end",
         "@not-a-directive after end is ignored"])
     p, s = lint(good)
-    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 31, f"a script using every directive is clean: {p} {s}")
+    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 33, f"a script using every directive is clean: {p} {s}")
     for src, want in [("@step a\n@repeat each @e[tag=t] until execute unless entity {it}\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat until execute if entity @s\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat 3\n@wait 1t", "without @end-repeat"), ("@step a\n@end-repeat", "without @repeat"),
@@ -242,7 +249,7 @@ def self_check():
     for bad, want in (("@step a\n@wait 10", "a duration"), ("@step a\n@expect smell roses", "unknown @expect kind"),
                       ("@step a\n@aim at zombie", "@aim entity|pos|look"), ("@step a\n@key key.use hold", "@key <key"),
                       ("@step a\n@click 3", "@click slot"), ("@step a\n@click slot 3 middle", "@click slot"), ("@step a\n@type", "@type"), ("@step a\n@world flat", "header"),
-                      ("@step a\n@expect chat", "needs a match"), ("@step a\n@expect chat /(/", "bad /regex/"),
+                      ("@step a\n@expect chat", "needs a match"), ("@step a\n@click item /(/", "bad regex"), ("@step a\n@expect chat /(/", "bad /regex/"),
                       ("@step a\n@shot bad name", "@shot <name>"), ("@step a\n@frobnicate", "unknown directive"),
                       ("@world tilted", "@world takes"), ("# nothing", "no steps"), ("@step a\n@allow warn x", "@allow error"),
                       ("@step a\n@expect title x within soon", "within takes a duration"),
