@@ -885,6 +885,24 @@ def blank_comments(text):
     return "".join(out)
 
 
+def mixin_declarations(repo):
+    """Where a mod declares mixins: a mixin config (`*mixins*.json` under src/*/resources, or a `[[mixins]]` table in a
+    mods.toml) or a Java source naming `@Mixin` (or its qualified name), anywhere in its tree outside build/. Empty means the mod ships no mixin,
+    so the mixin audit has nothing to check and is skipped (the event-listener audit still runs). One that declares any
+    and still matches no target stays a stop: that is a wrong scope (CATALOG X27), never "no mixins"."""
+    found = []
+    for p in sorted(repo.glob("src/*/resources/**/*mixins*.json")):
+        found.append(str(p.relative_to(repo)))
+    for p in sorted(repo.glob("src/*/resources/META-INF/*mods.toml")):
+        if re.search(r"^\s*\[\[\s*mixins\s*\]\]", p.read_text(encoding="utf-8", errors="replace"), re.M):
+            found.append(str(p.relative_to(repo)))
+    for p in sorted(repo.glob("src/**/*.java")):
+        if re.search(r"@(?:[\w.]+\.)?Mixin\b", p.read_text(encoding="utf-8", errors="replace")):   # @Mixin or qualified
+            found.append(str(p.relative_to(repo)))
+            break
+    return found
+
+
 def client_refs_in_common(repo, prepared):
     """From 1.21.6 strip_onlyin removes @OnlyIn, so a former @OnlyIn(CLIENT) method of a COMMON class is verified on a
     dedicated server, and `Player p = Minecraft.getInstance().player;` there loads LocalPlayer: NoClassDefFoundError in
@@ -2450,9 +2468,13 @@ class Run:
         if not jars:
             return {"stop": "no staged sources jar to audit against", "code": 13, "choices": ["stage Minecraft first"]}
         prepared = base / "src/main/java"
-        r = self.sh([self.py, str(ROOT / "tools/audit-mixin-targets.py"), str(base), str(jars[0]), f"--sources={prepared}"])
-        lines = (r.stdout or "").strip().splitlines()
-        if r.returncode == 0:
+        declared = mixin_declarations(base)
+        if declared:
+            r = self.sh([self.py, str(ROOT / "tools/audit-mixin-targets.py"), str(base), str(jars[0]), f"--sources={prepared}"])
+            lines, rc = (r.stdout or "").strip().splitlines(), r.returncode
+        else:     # nothing to audit: the mod declares no mixin anywhere, so the empty-scope guard (X27) cannot apply
+            lines, rc = ["no mixins: no mixin config and no @Mixin class in the tree, so the mixin audit is skipped"], 0
+        if rc == 0:
             if self.props().get("strip_onlyin") == "true":
                 hits = client_refs_in_common(base, prepared)
                 if hits:
@@ -2473,7 +2495,7 @@ class Run:
                 done["done"] += (f"; {len(handled)} 0-use tier(s) handled by a ModifyDefaultComponentsEvent handler "
                                  f"(verify it covers these items): {', '.join(handled[:2])}")
             return done
-        if r.returncode == 2 or any("NO TARGETS CHECKED" in l for l in lines):
+        if rc == 2 or any("NO TARGETS CHECKED" in l for l in lines):
             return {"stop": "the mixin audit checked no targets (wrong jar or tree?) -- not a pass", "code": 13,
                     "audit": lines[:8], "detail": lines[:4], "choices": ["fix the audit's inputs and resume with --from-stage audit"]}
         bad = [l for l in lines if l.strip() and not l.strip().startswith(("ok ", "checked ")) and "all targets" not in l] or lines
@@ -3122,6 +3144,8 @@ def self_check():
         with tempfile.TemporaryDirectory() as d:
             repo = pathlib.Path(d)
             (repo / ".port/1.21.4").mkdir(parents=True)
+            (repo / "src/main/java/m/mixin").mkdir(parents=True)          # a tree that ships a mixin
+            (repo / "src/main/java/m/mixin/M.java").write_text("@Mixin(Object.class) class M {}\n", encoding="utf-8")
             a_ = argparse.Namespace(repo=str(repo), target="1.21.4", json=None, budget=1.0, gates="ab", modid="m",
                                     base="x", direct=False, from_stage=stage, max_errors=None, confirm_spend=False)
             run = Run(a_)
@@ -3931,6 +3955,8 @@ def self_check_mods():
             w(f"{m}/gradle.properties", f"mod_id=example{m}\nmod_version=0.1.0\nminecraft_version={t}\n")
             w(f"{m}/settings.gradle", f"rootProject.name = '{m}'\n")
             w(f"{m}/src/main/java/com/example/{m}/Mod.java", f"package com.example.{m};\npublic class Mod {{}}\n")
+        w("alpha/src/main/java/com/example/alpha/mixin/AMixin.java",       # alpha ships a mixin, zeta ships none
+          "package com.example.alpha.mixin;\n@org.spongepowered.asm.mixin.Mixin(Object.class)\npublic class AMixin {}\n")
         w(f".port/{t}/branch.properties", f"minecraft_version={t}\nbranch=neoforge-{t}\n")
         g("add", "-A"); g("commit", "-qm", "two mods"); g("checkout", "-q", "-b", f"neoforge-{t}")
         expect(fb.mod_dirs(repo) == ["alpha", "zeta"] and fb.mod_dirs(repo, "HEAD") == ["alpha", "zeta"],
@@ -3991,8 +4017,10 @@ def self_check_mods():
                f"the compile runs the root gradlew from each mod folder, never the root: {stub}")
         expect(("ci-gates", "alpha", "examplealpha", False) in calls and ("ci-gates", "zeta", "examplezeta", False) in calls,
                f"ci-gates.py once per mod folder with its own mod_id: {calls}")
-        expect({("audit-mixin-targets.py", "alpha"), ("audit-mixin-targets.py", "zeta")} <= set(calls),
-               f"the audit runs in each mod folder: {calls}")
+        expect(("audit-mixin-targets.py", "alpha") in calls and ("audit-mixin-targets.py", "zeta") not in calls
+               and {("audit-event-listeners.py", "alpha"), ("audit-event-listeners.py", "zeta")} <= set(calls),
+               f"the mixin audit runs in the mod folder that ships a mixin and is skipped in the one that ships none; "
+               f"the event-listener audit runs in both: {calls}")
         expect(all((repo / m / "build/libs" / f"{m}-1.0.jar").is_file() for m in ("alpha", "zeta")),
                "each mod's jar lands in its own folder")
         expect(rc in (0, UNDONE_EXIT) and (tdir / "alpha/GATES.md").is_file() and (tdir / "zeta/GATES.md").is_file()
@@ -4560,6 +4588,26 @@ def self_check_freeze():
         got = drop_reported_items(inv, not_ok_items(text))
         expect(got == inv[1:], f"an item the reviewer marked not-ok is reported once, with its note: {got}")
     run_case("gap 7 review rows", gap7)
+
+    def no_mixins():
+        # a mod that ships no mixin skips the mixin audit (a content-only mod stopped a round on "no targets checked");
+        # one that declares any, by config, mods.toml or @Mixin, is audited, so a wrong scope still stops (X27)
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            w(repo / "src/main/java/com/example/mod/Mod.java", "package com.example.mod;\npublic class Mod {}\n")
+            w(repo / "src/main/resources/META-INF/neoforge.mods.toml", 'modLoader="javafml"\n[[mods]]\nmodId="examplemod"\n')
+            w(repo / "build/generated/X.java", "@Mixin(Object.class) class X {}\n")     # build output is not the mod
+            expect(mixin_declarations(repo) == [], f"no mixin anywhere: nothing to audit: {mixin_declarations(repo)}")
+            w(repo / "src/main/resources/META-INF/neoforge.mods.toml",
+              'modLoader="javafml"\n[[mods]]\nmodId="examplemod"\n[[mixins]]\nconfig="examplemod.mixins.json"\n')
+            expect(mixin_declarations(repo) == ["src/main/resources/META-INF/neoforge.mods.toml"],
+                   f"a [[mixins]] table declares mixins: {mixin_declarations(repo)}")
+        for rel, text in (("src/main/resources/examplemod.mixins.json", "{}"),
+                          ("src/main/java/com/example/mod/mixin/M.java", "@Mixin(Object.class) class M {}\n")):
+            with tempfile.TemporaryDirectory() as d:
+                repo = pathlib.Path(d); w(repo / rel, text)
+                expect(mixin_declarations(repo) == [rel], f"{rel} declares mixins: {mixin_declarations(repo)}")
+    run_case("a mod with no mixins", no_mixins)
     return ok
 
 
