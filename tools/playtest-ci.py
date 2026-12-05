@@ -23,7 +23,8 @@ A repository opts in with `.github/playtest-ci.json` (nothing changes for one wi
                  "versions": ["1.21.8", "26.3"],  # only these Minecraft versions run this leg (default: every one)
                  "environment": "real-wishes",    # an Actions environment (its secrets) for this leg only
                  "secrets": ["SOME_API_KEY"],     # the environment's secrets the game's environment gets
-                 "setup": "tools/x.ps1"}}}        # run before the playtests (.ps1 with pwsh, else bash)
+                 "setup": "tools/x.ps1",          # run before the playtests (.ps1 with pwsh, else bash)
+                 "forks": ["owner/Mod"]}}}        # this leg installs these instead (a companion only some versions have)
 
 `install` renders templates/playtest-ci.yml into the repository, pinned to this checkout's commit (--kit-ref), with
 one job per leg: every job is windows-latest with Mesa's llvmpipe beside the game's java.exe (the pin windows.yml's
@@ -117,7 +118,12 @@ def load_config(text, repo_slug=None):
         if setup is not None and not (isinstance(setup, str) and REL_RE.match(setup)
                                       and setup.endswith((".ps1", ".sh"))):
             raise Bad(f'{CONFIG}: leg {name}: "setup" is a relative .ps1 or .sh path: {setup!r}')
-        out[name] = {"shards": shards, "versions": versions, "environment": env, "secrets": secrets, "setup": setup}
+        lforks = leg.get("forks")
+        if lforks is not None and not (isinstance(lforks, list) and lforks
+                                       and all(isinstance(f, str) and FORK_RE.match(f) for f in lforks)):
+            raise Bad(f'{CONFIG}: leg {name}: "forks" must list owner/repo: {lforks!r}')
+        out[name] = {"shards": shards, "versions": versions, "environment": env, "secrets": secrets, "setup": setup,
+                     "forks": lforks}
     return {"forks": forks, "label": label, "timeout": timeout, "props": props, "legs": out}
 
 
@@ -132,12 +138,14 @@ def legs_for(cfg, mc):
 
 
 def matrix(cfg, tag):
-    """{leg: [{"shard": i, "playtests": [...]}]} for every leg, [] where the leg does not run for this version."""
+    """{leg: [{"shard": i, "playtests": [...], "forks": "a/b c/d"}]} for every leg, [] where the leg does not run for
+    this version; a leg's own "forks", else the config's."""
     mc = tag_mc(tag)
     if not mc:
         raise Bad(f"{tag!r} is not a release tag ending -mc<version> (or -mc<version>-rN)")
     run = set(legs_for(cfg, mc))
-    return mc, {n: ([{"shard": i + 1, "playtests": s} for i, s in enumerate(leg["shards"])] if n in run else [])
+    return mc, {n: ([{"shard": i + 1, "playtests": s, "forks": " ".join(leg["forks"] or cfg["forks"])}
+                     for i, s in enumerate(leg["shards"])] if n in run else [])
                 for n, leg in cfg["legs"].items()}
 
 
@@ -314,7 +322,7 @@ def out_lines(path, pairs):
 def cmd_matrix(a):
     cfg = load_config(pathlib.Path(a.config).read_text(encoding="utf-8"), a.slug)
     mc, m = matrix(cfg, a.tag)
-    pairs = [("mc", mc), ("forks", " ".join(cfg["forks"])), ("label", cfg["label"]), ("timeout", cfg["timeout"]),
+    pairs = [("mc", mc), ("label", cfg["label"]), ("timeout", cfg["timeout"]),
              ("props", json.dumps(cfg["props"]))]
     for n, rows in m.items():
         pairs.append((f"{n}", json.dumps({"include": rows})))
@@ -372,6 +380,8 @@ def self_check():
 
     good = {"schema": 1, "forks": ["o/lib", "o/mod"],
             "legs": {"model-free": {"shards": [["p/01.playtest", "p/02.playtest"], ["p/06.playtest"]]},
+                     "companions": {"playtests": ["p/06.playtest"], "versions": ["1.21.8"],
+                                    "forks": ["o/companion", "o/mod"]},
                      "real-wish": {"playtests": ["p/05m.playtest"], "versions": ["1.21.8", "26.3"],
                                    "environment": "real-wishes", "secrets": ["SOME_API_KEY"], "setup": "p/setup.ps1"}}}
     cfg = load_config(json.dumps(good))
@@ -381,6 +391,9 @@ def self_check():
     mc, m = matrix(cfg, "mod-1.2.3-mc1.21.10-r2")
     expect(mc == "1.21.10" and m["real-wish"] == [] and m["model-free"][1]["playtests"] == ["p/06.playtest"],
            f"a middle rung runs the model-free leg only: {m}")
+    mc, m = matrix(cfg, "mod-1.2.3-mc1.21.8")
+    expect(m["companions"][0]["forks"] == "o/companion o/mod" and m["model-free"][0]["forks"] == "o/lib o/mod",
+           f"a leg's own forks, else the config's: {m}")
     for change, want in [({"legs": {"x": {"playtests": ["../up.playtest"]}}}, "relative path"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "secrets": ["K"]}}}, "need an"),
                          ({"legs": {"X y": {"playtests": ["a.playtest"]}}}, "leg name"),
@@ -397,7 +410,7 @@ def self_check():
            "only the leg that names an environment gets one")
     expect("SOME_API_KEY: ${{ secrets.SOME_API_KEY }}" in wf and wf.count("secrets.SOME_API_KEY") == 1,
            "a secret reaches only its own leg's job")
-    expect("needs: [plan, model-free, real-wish]" in wf and "__" not in wf.replace("__pycache__", ""),
+    expect("needs: [plan, model-free, companions, real-wish]" in wf and "__" not in wf.replace("__pycache__", ""),
            "every placeholder is filled and the record job waits for every leg")
     expect("ref: " + "0" * 40 in wf and "repository: owner/kit" in wf, "the kit is pinned to a commit")
     expect("runs-on: windows-latest" in wf and "gdigrab" not in wf, "legs run on Windows; the recorder is playtest.py's")
@@ -426,6 +439,7 @@ def self_check():
         now = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc)
         r = merge_record("mod-1.2.3-mc26.3", [s1, s2], cfg, "https://x/run", now)
         expect(not r["green"] and r["missing"] == ["real-wish shard 1"], f"a leg that should have run did not: {r}")
+        expect("companions shard 1" not in r["missing"], "a leg for other versions is not expected")
         s3 = {"schema": 1, "tag": "mod-1.2.3-mc26.3", "leg": "real-wish", "shard": 1,
               "playtests": {"05m": {"verdict": "PASS", "versions": []}}}
         r = merge_record("mod-1.2.3-mc26.3", [s1, s2, s3], cfg, "https://x/run", now)

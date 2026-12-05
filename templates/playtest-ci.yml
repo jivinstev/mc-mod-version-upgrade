@@ -69,7 +69,7 @@ __ENVIRONMENT__
       matrix: ${{ fromJSON(fromJSON(needs.plan.outputs.out)['__LEG__']) }}
     env:
       MC: ${{ fromJSON(needs.plan.outputs.out).mc }}
-      FORKS: ${{ fromJSON(needs.plan.outputs.out).forks }}
+      FORKS: ${{ matrix.forks }}
       LABEL: ${{ fromJSON(needs.plan.outputs.out).label }}
       PT_TIMEOUT: ${{ fromJSON(needs.plan.outputs.out).timeout }}
       PROPS: ${{ fromJSON(needs.plan.outputs.out).props }}
