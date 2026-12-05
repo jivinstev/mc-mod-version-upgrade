@@ -8,6 +8,7 @@
     python3 tools/playtest-ci.py verify-plan --plan FILE --tag TAG                   # the instance runs THAT release
     python3 tools/playtest-ci.py shard   --out DIR --tag TAG --leg LEG --shard N [--run-url URL]   # DIR/shard.json
     python3 tools/playtest-ci.py record  --tag TAG --shards DIR [--run-url URL] [--out FILE]      # one record per tag
+    python3 tools/playtest-ci.py storable --record FILE                              # exit 0 every leg ran, 1 not
     python3 tools/playtest-ci.py verdict --record FILE                               # exit 0 green, 1 not
     python3 tools/playtest-ci.py --self-check
 
@@ -37,7 +38,9 @@ verdict, every key frame's sha256 and the run's URL, pushed to the repository's 
 `playtest/<tag>.json`. plan-promote.py reads that record before it promotes (`"playtest_gate": true` in
 .github/weekly-plan.json): no green record for the exact tag, no promotion.
 
-A record is green when every leg that should have run for its version ran, and every playtest in it passed.
+A record is green when every leg that should have run for its version ran, and every playtest in it passed. A run in
+which a leg never started (an environment that refused the run, a cancelled job) stores nothing (`storable`): it says
+nothing about the mod, so the stored record, green or red, stands; the job still fails.
 Standard library only.
 """
 import argparse, datetime, hashlib, json, os, pathlib, re, subprocess, sys
@@ -306,6 +309,15 @@ def record_verdict(rec, tag=None):
     return False, "; ".join(why) or "not green"
 
 
+def record_storable(rec):
+    """(True, "") when a run's record may replace the stored one: every leg that should have run did, so its verdict is
+    about the mod. A leg that never started (an environment that refused the run, a cancelled job, a runner lost) says
+    nothing about the mod, so the record is not stored and the last stored verdict stands."""
+    if rec.get("missing"):
+        return False, "did not run: " + ", ".join(rec["missing"][:6])
+    return True, ""
+
+
 def record_path(tag):
     return f"{RECORD_DIR}/{tag}.json"
 
@@ -359,6 +371,14 @@ def cmd_record(a):
     ok, why = record_verdict(rec)
     print(f"playtest-ci: {a.tag}: {'GREEN' if ok else 'NOT GREEN -- ' + why}")
     return 0
+
+
+def cmd_storable(a):
+    rec = json.loads(pathlib.Path(a.record).read_text(encoding="utf-8"))
+    ok, why = record_storable(rec)
+    print("playtest-ci: store the record" if ok else
+          f"playtest-ci: an incomplete run ({why}): the stored record is left as it is")
+    return 0 if ok else 1
 
 
 def cmd_verdict(a):
@@ -416,6 +436,9 @@ def self_check():
     expect("runs-on: windows-latest" in wf and "gdigrab" not in wf, "legs run on Windows; the recorder is playtest.py's")
     expect("pull_request" not in wf, "no pull request runs it (secrets, and a fork's code)")
     expect("playtest.py explain" in wf, "a failed playtest is explained in the job log, not only in its artifact")
+    rec_step = wf[wf.index("playtest-ci.py record"):]
+    expect("playtest-ci.py storable" in rec_step and rec_step.index("storable") < rec_step.index("git push"),
+           "a run in which a leg never started stores no record over the last one")
     py_lists = [l for l in wf.splitlines() if "python -c" in l and "print(" in l]
     expect(py_lists and all("tr -d '\\r'" in l for l in py_lists),
            "every list a leg prints with Windows' Python has its CR stripped before bash reads it")
@@ -453,6 +476,10 @@ def self_check():
         r = merge_record("mod-1.2.3-mc26.3", [s1, s2, s3], cfg, None, now)
         ok, why = record_verdict(r)
         expect(not ok and "real-wish/05m" in why, f"a failed playtest is named: {why}")
+        expect(record_storable(r) == (True, ""), "a run whose legs all ran is stored, red or green")
+        r = merge_record("mod-1.2.3-mc26.3", [s1, s2], cfg, None, now)
+        ok, why = record_storable(r)
+        expect(not ok and "real-wish shard 1" in why, f"a run with a leg that never started is not stored: {why}")
         expect(record_verdict(None) == (False, "no playtest record"), "no record is not green")
         try:
             merge_record("mod-1.2.3-mc26.3", [dict(s2, tag="other-mc26.3")], cfg)
@@ -495,13 +522,16 @@ def main(argv=None):
     s.add_argument("--slug")
     s.add_argument("--run-url")
     s.add_argument("--out")
+    s = sub.add_parser("storable")
+    s.add_argument("--record", required=True)
     s = sub.add_parser("verdict")
     s.add_argument("--record", required=True)
     s.add_argument("--tag")
     a = ap.parse_args(argv)
     try:
         return {"install": cmd_install, "check": cmd_check, "matrix": cmd_matrix, "verify-plan": cmd_verify_plan,
-                "shard": cmd_shard, "record": cmd_record, "verdict": cmd_verdict}[a.cmd](a)
+                "shard": cmd_shard, "record": cmd_record, "storable": cmd_storable,
+                "verdict": cmd_verdict}[a.cmd](a)
     except Bad as e:
         print(f"playtest-ci: {e}", file=sys.stderr)
         return 2
