@@ -892,13 +892,13 @@ def mixin_declarations(repo):
     and still matches no target stays a stop: that is a wrong scope (CATALOG X27), never "no mixins"."""
     found = []
     for p in sorted(repo.glob("src/*/resources/**/*mixins*.json")):
-        found.append(str(p.relative_to(repo)))
+        found.append(p.relative_to(repo).as_posix())
     for p in sorted(repo.glob("src/*/resources/META-INF/*mods.toml")):
         if re.search(r"^\s*\[\[\s*mixins\s*\]\]", p.read_text(encoding="utf-8", errors="replace"), re.M):
-            found.append(str(p.relative_to(repo)))
+            found.append(p.relative_to(repo).as_posix())
     for p in sorted(repo.glob("src/**/*.java")):
         if re.search(r"@(?:[\w.]+\.)?Mixin\b", p.read_text(encoding="utf-8", errors="replace")):   # @Mixin or qualified
-            found.append(str(p.relative_to(repo)))
+            found.append(p.relative_to(repo).as_posix())
             break
     return found
 
