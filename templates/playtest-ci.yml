@@ -5,6 +5,9 @@
 # its playtests in a real client on windows-latest (Mesa llvmpipe, ffmpeg recording), as a player's launcher would
 # install it (tools/real-install.py: the tag's own pre-release, its dependencies, the Gate C carrier). The record job
 # folds every shard into one record, playtest/<tag>.json on the data-only gate-data branch, which promotion reads.
+# The config and the playtest scripts are read from the commit the workflow runs on (the tag's, for a release; the
+# dispatched branch's by hand), so a pre-release cut before a playtest existed can still be played with it; the jar
+# is always the tag's own release.
 name: playtest-ci
 
 on:
@@ -38,7 +41,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           path: repo
       - uses: actions/checkout@v4
         with:
@@ -81,7 +83,6 @@ __ENVIRONMENT__
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           path: repo
       - uses: actions/checkout@v4
         with:
@@ -152,7 +153,6 @@ __SECRETS__
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           path: repo
       - uses: actions/checkout@v4
         with:
