@@ -129,8 +129,11 @@ __SECRETS__
             [ -n "$p" ] || continue
             stem="$(basename "$p" .playtest)"
             echo "::group::$p"
-            python kit/tools/playtest.py run "repo/$p" --plan "$RUNNER_TEMP/work/plan.json" --mc "$MC" --video \
-              --timeout "$PT_TIMEOUT" --report "$OUT/$stem" "${props[@]}" || true
+            if ! python kit/tools/playtest.py run "repo/$p" --plan "$RUNNER_TEMP/work/plan.json" --mc "$MC" --video \
+              --timeout "$PT_TIMEOUT" --report "$OUT/$stem" "${props[@]}"; then
+              # the failure in the job log too: the step, what was expected and seen, the log's errors
+              python kit/tools/playtest.py explain "$OUT/$stem" --mc "$MC" || true
+            fi
             echo "::endgroup::"
           done < "$OUT/expected.txt"
           python kit/tools/playtest-ci.py shard --out "$OUT" --tag "$TAG" --leg __LEG__ --shard "${{ matrix.shard }}" \
