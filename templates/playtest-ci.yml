@@ -1,0 +1,192 @@
+# Carrier playtests on Windows, per pre-release (tools/playtest-ci.py; generated from templates/playtest-ci.yml by
+# `playtest-ci.py install` -- do not edit by hand, edit .github/playtest-ci.json and install again).
+#
+# Port CI publishes a pre-release -> every leg of .github/playtest-ci.json that runs for that Minecraft version runs
+# its playtests in a real client on windows-latest (Mesa llvmpipe, ffmpeg recording), as a player's launcher would
+# install it (tools/real-install.py: the tag's own pre-release, its dependencies, the Gate C carrier). The record job
+# folds every shard into one record, playtest/<tag>.json on the data-only gate-data branch, which promotion reads.
+# The config and the playtest scripts are read from the commit the workflow runs on (the tag's, for a release; the
+# dispatched branch's by hand), so a pre-release cut before a playtest existed can still be played with it; the jar
+# is always the tag's own release.
+name: playtest-ci
+
+on:
+  release:
+    types: [prereleased]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "the pre-release tag to playtest (…-mc<version>)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playtest-ci-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  KIT_REPO: __KIT_REPO__
+  KIT_REF: __KIT_REF__
+  MESA_VERSION: 26.2.4          # the kit's windows.yml Gate C pin
+  MESA_SHA256: 351fc8c8b695878ffb3eaa044b3ead08672a48b1a045e3c3e3975811df0f6695
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      out: ${{ steps.m.outputs.out }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/checkout@v4
+        with:
+          repository: __KIT_REPO__
+          ref: __KIT_REF__
+          path: kit
+      - id: m
+        name: What runs for this tag
+        run: |
+          python3 kit/tools/playtest-ci.py matrix --config repo/.github/playtest-ci.json --tag "$TAG" \
+            --slug "${{ github.repository }}" > "$RUNNER_TEMP/m.txt"
+          cat "$RUNNER_TEMP/m.txt"
+          python3 -c "import json,sys; print('out=' + json.dumps(dict(l.rstrip('\n').split('=', 1) for l in open(sys.argv[1], encoding='utf-8') if '=' in l)))" \
+            "$RUNNER_TEMP/m.txt" >> "$GITHUB_OUTPUT"
+
+#LEG-BEGIN
+  __LEG__:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.out)['__LEG___runs'] == 'true'
+    name: __LEG__ ${{ fromJSON(needs.plan.outputs.out).mc }} shard ${{ matrix.shard }}
+    runs-on: windows-latest
+__ENVIRONMENT__
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(fromJSON(needs.plan.outputs.out)['__LEG__']) }}
+    env:
+      MC: ${{ fromJSON(needs.plan.outputs.out).mc }}
+      FORKS: ${{ matrix.forks }}
+      LABEL: ${{ fromJSON(needs.plan.outputs.out).label }}
+      PT_TIMEOUT: ${{ fromJSON(needs.plan.outputs.out).timeout }}
+      PROPS: ${{ fromJSON(needs.plan.outputs.out).props }}
+      PLAYTESTS: ${{ toJSON(matrix.playtests) }}
+      GH_TOKEN: ${{ github.token }}
+      GALLIUM_DRIVER: llvmpipe
+      ALSOFT_DRIVERS: 'null'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/checkout@v4
+        with:
+          repository: __KIT_REPO__
+          ref: __KIT_REF__
+          path: kit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ffmpeg (the recorder)
+        run: choco install ffmpeg -y --no-progress >/dev/null && ffmpeg -hide_banner -version | head -1
+      - name: Mesa llvmpipe (pinned, checksum verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/mesa.7z" \
+            "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/mesa3d-$MESA_VERSION-release-msvc.7z"
+          echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
+          7z x -y -o"$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" >/dev/null
+      - name: Install ${{ env.TAG }} as a player's launcher would (the game, NeoForge, the mods, the carrier)
+        run: |
+          forks=(); for f in $FORKS; do forks+=(--fork "$f"); done
+          python kit/tools/real-install.py install "${forks[@]}" --mc "$MC" --prerelease --with-carrier \
+            --label "$LABEL" --minecraft-dir "$RUNNER_TEMP/mc" --work "$RUNNER_TEMP/work"
+          python kit/tools/playtest-ci.py verify-plan --plan "$RUNNER_TEMP/work/plan.json" --tag "$TAG"
+          # the runner's desktop has only Windows' OpenGL 1.1; Minecraft needs 3.2: Mesa beside the game's java.exe
+          R="$(cygpath -u "$RUNNER_TEMP")"
+          find "$R/mc/runtime" -name java.exe | while read -r j; do cp "$R/mesa/x64/"*.dll "$(dirname "$j")/"; echo "Mesa beside $j"; done
+      - name: Set up the leg
+        if: ${{ '__SETUP__' != '' }}
+        run: |
+          case "__SETUP__" in
+            *.ps1) pwsh -NoProfile -File "repo/__SETUP__" ;;
+            *) bash "repo/__SETUP__" ;;
+          esac
+      - name: Run the playtests
+        env:
+          PT_NONE: ''
+__SECRETS__
+        run: |
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          # Windows' Python prints CRLF: strip the CR, or every path read below ends in one
+          python -c "import json,os; print('\n'.join(json.loads(os.environ['PLAYTESTS'])))" | tr -d '\r' > "$OUT/expected.txt"
+          props=(); while IFS= read -r p; do [ -n "$p" ] && props+=(--prop "$p"); done < <(python -c "import json,os; print('\n'.join(json.loads(os.environ['PROPS'])))" | tr -d '\r')
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            stem="$(basename "$p" .playtest)"
+            echo "::group::$p"
+            if ! python kit/tools/playtest.py run "repo/$p" --plan "$RUNNER_TEMP/work/plan.json" --mc "$MC" --video \
+              --timeout "$PT_TIMEOUT" --report "$OUT/$stem" "${props[@]}"; then
+              # the failure in the job log too: the step, what was expected and seen, the log's errors
+              python kit/tools/playtest.py explain "$OUT/$stem" --mc "$MC" || true
+            fi
+            echo "::endgroup::"
+          done < "$OUT/expected.txt"
+          python kit/tools/playtest-ci.py shard --out "$OUT" --tag "$TAG" --leg __LEG__ --shard "${{ matrix.shard }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Keep the reports, frames and recordings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playtest-__LEG__-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 30
+
+#LEG-END
+  record:
+    needs: [__NEEDS__]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+      - uses: actions/checkout@v4
+        with:
+          repository: __KIT_REPO__
+          ref: __KIT_REF__
+          path: kit
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: playtest-*
+          path: ${{ runner.temp }}/shards
+      - name: One record for ${{ env.TAG }}, on the gate-data branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          python3 kit/tools/playtest-ci.py record --tag "$TAG" --shards "$RUNNER_TEMP/shards" \
+            --config repo/.github/playtest-ci.json --slug "${{ github.repository }}" --run-url "$RUN" \
+            --out "$RUNNER_TEMP/record.json"
+          cd "$RUNNER_TEMP"
+          git init -q data && cd data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          for i in 1 2 3 4; do
+            if git fetch -q --depth 1 origin gate-data 2>/dev/null; then git checkout -q -B gate-data FETCH_HEAD
+            else git checkout -q --orphan gate-data; git rm -rq --cached . 2>/dev/null || true; fi
+            mkdir -p playtest && cp "$RUNNER_TEMP/record.json" "playtest/$TAG.json"
+            git add "playtest/$TAG.json"
+            git diff --cached --quiet || git commit -q -m "playtest: $TAG"
+            git push -q origin gate-data && break
+            sleep $((i * 5))
+          done
+          python3 "$GITHUB_WORKSPACE/kit/tools/playtest-ci.py" verdict --record "$RUNNER_TEMP/record.json" --tag "$TAG"

@@ -17,6 +17,11 @@ data, so nothing from the comment reaches a shell. --config is `.github/weekly-p
                              (the round's closing comment lists them); each version's newest tag is promoted
   /promote 1.21.8 26.3       those Minecraft versions only
 
+With `"playtest_gate": true` in the config, a version is promoted only when its tag has a GREEN carrier-playtest
+record (`playtest/<tag>.json` on the repository's gate-data branch, written by the playtest-ci workflow that
+tools/playtest-ci.py installs); a missing or red record refuses that version, naming what failed, and
+played_notes says "reviewed carrier playtests, run <url>". Without the key nothing is read.
+
 Only the first line counts, and only a comment on an issue the plan workflow opened (written by github-actions[bot],
 carrying the plan's marker and data block); any other comment is left alone, silently. Only the plan owner may
 promote: `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
@@ -150,6 +155,35 @@ def branch_for(version, head):
     return head if m and m.group("mc") == version else f"neoforge-{version}"
 
 
+# ---------------------------------------------------------------- the playtest record
+
+def raw_file(slug, branch, path):
+    """`path` on `branch` of `slug`, as text, from raw.githubusercontent.com (the token, when one is set, for a private
+    repository); raises on a 404 or any failure."""
+    import urllib.request
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    req = urllib.request.Request(f"https://raw.githubusercontent.com/{slug}/{branch}/{path}",
+                                 headers={"Authorization": f"token {tok}"} if tok else {})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8")
+
+
+def playtest_record(slug, tag, fetch=raw_file):
+    """(green, why, run url) from the carrier playtests' record of exactly `tag`: `playtest/<tag>.json` on the
+    repository's gate-data branch (tools/playtest-ci.py writes it). Read only with `"playtest_gate": true` in the
+    config; no record, or a record that is not green, refuses the promotion."""
+    import importlib.util, urllib.parse
+    spec = importlib.util.spec_from_file_location("playtest_ci_pp", TOOLS / "playtest-ci.py")
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    try:
+        rec = json.loads(fetch(slug, pc.DATA_BRANCH, urllib.parse.quote(pc.record_path(tag))))
+    except Exception as e:      # noqa: BLE001 -- a 404 is "no record", and so is anything unreadable
+        return False, "no playtest record for this tag" + ("" if re.search(r"\b404\b", str(e)) else f": {str(e)[:120]}"), None
+    ok, why = pc.record_verdict(rec, tag)
+    return ok, why + (f", run {rec.get('run')}" if not ok and rec.get("run") else ""), rec.get("run")
+
+
 # ---------------------------------------------------------------- GitHub
 
 def dispatch(api, slug, branch, inputs):
@@ -180,7 +214,7 @@ def run_link(api, slug, branch, since, taken, sleep=time.sleep, tries=6):
     return None
 
 
-def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None):
+def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file):
     """-> (reply text or None, exit code). None: not ours, said on stdout only."""
     issue, comment, repo = event.get("issue") or {}, event.get("comment") or {}, event.get("repository") or {}
     user = comment.get("user") or {}
@@ -225,10 +259,18 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None):
         if not tag:
             lines.append(f"- {v}: not promoted: {why}")
             continue
+        rec_url = None
+        if cfg.get("playtest_gate"):
+            ok, why, rec_url = playtest_record(slug, tag, fetch)
+            if not ok:
+                lines.append(f"- {v}: `{tag}`: not promoted: its carrier playtests are not green ({why})")
+                continue
         br = branch_for(v, head)
         since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
         since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        inputs = {"promote": tag, "played_by": login, "played_notes": f"promoted from {url}"}
+        notes = (f"reviewed carrier playtests, run {rec_url}; promoted from {url}" if rec_url
+                 else f"promoted from {url}")
+        inputs = {"promote": tag, "played_by": login, "played_notes": notes}
         try:
             got = dispatch(api, slug, br, inputs)
         except Exception as e:  # noqa: BLE001
@@ -424,6 +466,38 @@ def self_check():
     reply, rc = handle(ev("/promote"), cfg, "o/lib", api, k)
     expect("no pre-release was published since this plan opened" in reply and not [x for x in log if x[0] == "POST"],
            f"/promote with nothing new: said, nothing dispatched: {reply}")
+    # "playtest_gate": a green carrier-playtest record of exactly the tag, or no promotion
+    gcfg = dict(cfg, playtest_gate=True)
+    t = "examplemod-1.0.1-mc1.21.8-r2"
+
+    def with_record(rec):
+        api0, log0 = fake(rel)
+
+        def fetch(slug, branch, path):
+            log0.append(("RAW", f"{slug}/{branch}/{path}", None))
+            if rec is None:
+                raise RuntimeError("HTTP Error 404: Not Found")
+            return json.dumps(rec)
+        return api0, log0, fetch
+    for rec, want in [(None, "no playtest record for this tag"),
+                      ({"schema": 1, "tag": t, "green": False, "failed": ["real-wish/05m"], "run": "https://r/1"},
+                       "failed: real-wish/05m, run https://r/1"),
+                      ({"schema": 1, "tag": "examplemod-1.0.0-mc1.21.8", "green": True}, "the record is for")]:
+        api, log, fetch = with_record(rec)
+        reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
+        expect(want in reply and "carrier playtests are not green" in reply
+               and not [x for x in log if x[1].endswith("/dispatches")],
+               f"playtest_gate: {want!r} refuses, nothing dispatched: {reply}")
+    api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
+    reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
+    d = [x for x in log if x[1].endswith("/dispatches")]
+    expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"].startswith("reviewed carrier playtests, run https://r/2")
+           and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
+           f"playtest_gate: a green record of the tag promotes, the run in the notes: {d} {log}")
+    api, log = fake(rel)
+    handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None,
+           fetch=lambda *a: log.append(("RAW", "/".join(a), None)) or "{}")
+    expect(not [x for x in log if x[0] == "RAW"], "without playtest_gate no record is read")
     for b in bad:
         print("FAIL:", b)
     print(f"plan-promote self-check: {'OK' if not bad else 'FAIL'}")

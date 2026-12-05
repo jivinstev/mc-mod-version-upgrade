@@ -325,6 +325,23 @@ jobs:
         env:
           PORT_TOOLS_PART: ${{ matrix.part }}
 
+  video:
+    name: windows playtest video (ffmpeg gdigrab)
+    if: github.event.action != 'labeled'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: playtest.py --video-check records the desktop to an .mp4
+        shell: bash
+        run: |
+          python tools/playtest.py --video-check "$RUNNER_TEMP/v.mp4"
+          ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 "$RUNNER_TEMP/v.mp4"
+
   static-review:
     name: windows review self-test
     if: github.event.action != 'labeled'
