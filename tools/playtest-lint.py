@@ -23,7 +23,8 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
                                    puts ONE down, on a stack it picks up half) or `shift` (a shift-click: the stack moves)
     @type "<text>"                 the open screen's text box (the focused one, else the first) is set to the text
     @expect <kind> [<match>] [gone] [within <duration>]   kinds: sound subtitle chat title actionbar bossbar screen error;
-                                   match = case-insensitive substring of the text or of a translation key, or /regex/
+                                   match = case-insensitive substring of the text or of a translation key, or /regex/;
+                                   chat counts from the step's start (the first step's: from the join)
     @shot <name>                   a screenshot <out>/<NN>-<name>.png
     @goto structure <id | #tag> [in <dimension>]   travel to the nearest naturally generated one (/locate), inside its start piece
     @fight <selector | UUID> within <duration> [inside <x0> <z0> <x1> <z1>]   (block columns; ~ relative to him at

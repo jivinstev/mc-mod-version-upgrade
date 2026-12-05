@@ -366,7 +366,8 @@ A command that fails fails its step. The directives are:
 
 - `@intent` and `@step <name>`;
 - checks: `@assert <command>`, and `@expect sound|subtitle|chat|title|actionbar|bossbar|screen|error <match> [gone]
-  [within 10s]`;
+  [within 10s]` (a chat line counts from the step's start; in the first step, from the moment he joined, so a mod's
+  arrival words are seen even when they come before the script's first step starts);
 - player inputs: `@aim entity|pos|look`, `@key <key mapping> [hold 5t]`, `@click slot N | button "text" | item "name"`
   (a button's or item's text may be `/regex/`: the first that matches is clicked, so a script takes whichever of
   several choices a page offers; a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the

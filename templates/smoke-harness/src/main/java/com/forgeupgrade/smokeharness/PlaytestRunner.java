@@ -1420,7 +1420,7 @@ final class PlaytestRunner {
             while (got.size() > 400) got.remove(0);
         }
         @Override String holds(PlaytestRunner r, Minecraft mc, String match, int since) {
-            int from = Math.min(since, r.stepStartTick);
+            int from = Math.min(since, r.chatFromTick);
             for (int i = got.size() - 1; i >= 0; i--) {
                 Object[] g = got.get(i);
                 if ((int) g[0] < from) break;
@@ -1784,6 +1784,7 @@ final class PlaytestRunner {
     // ═══════════════════════════════════════════════════════════════════════════════════ running
     int tick = 0;
     int stepStartTick = 0;
+    int chatFromTick = 0;
     private long worldStartMs = 0L;
     private int stepIdx = 0, opIdx = 0;
     private Op current;
@@ -1914,9 +1915,12 @@ final class PlaytestRunner {
         stepFailed = false;
         stepDetail = "";
         stepStartTick = tick;
+        // chat in the first step counts from the join: what a mod says as he arrives (a welcome, a first-join book) can
+        // land while the runner's own setup commands run, before the first step starts, and an @expect missed it
+        chatFromTick = stepIdx == 0 ? 0 : tick;
         stepStartMs = worldMs();
         stepAllow.clear();
-        synchronized (stepObserved) { stepObserved.clear(); }
+        if (stepIdx > 0) synchronized (stepObserved) { stepObserved.clear(); }
         stepLines.clear();
         stepShots.clear();
         say(TAG + ": STEP " + s.n + " " + s.name + " -- started" + (s.intent.isEmpty() ? "" : " (" + s.intent + ")"));
