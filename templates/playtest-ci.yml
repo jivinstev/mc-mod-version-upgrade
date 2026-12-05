@@ -175,18 +175,22 @@ __SECRETS__
           python3 kit/tools/playtest-ci.py record --tag "$TAG" --shards "$RUNNER_TEMP/shards" \
             --config repo/.github/playtest-ci.json --slug "${{ github.repository }}" --run-url "$RUN" \
             --out "$RUNNER_TEMP/record.json"
-          cd "$RUNNER_TEMP"
-          git init -q data && cd data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          for i in 1 2 3 4; do
-            if git fetch -q --depth 1 origin gate-data 2>/dev/null; then git checkout -q -B gate-data FETCH_HEAD
-            else git checkout -q --orphan gate-data; git rm -rq --cached . 2>/dev/null || true; fi
-            mkdir -p playtest && cp "$RUNNER_TEMP/record.json" "playtest/$TAG.json"
-            git add "playtest/$TAG.json"
-            git diff --cached --quiet || git commit -q -m "playtest: $TAG"
-            git push -q origin gate-data && break
-            sleep $((i * 5))
-          done
+          # a run in which a leg never started (an environment that refused it, a cancelled job) says nothing about
+          # the mod: store nothing, so the last stored verdict stands, and fail below
+          if python3 kit/tools/playtest-ci.py storable --record "$RUNNER_TEMP/record.json"; then
+            cd "$RUNNER_TEMP"
+            git init -q data && cd data
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+            for i in 1 2 3 4; do
+              if git fetch -q --depth 1 origin gate-data 2>/dev/null; then git checkout -q -B gate-data FETCH_HEAD
+              else git checkout -q --orphan gate-data; git rm -rq --cached . 2>/dev/null || true; fi
+              mkdir -p playtest && cp "$RUNNER_TEMP/record.json" "playtest/$TAG.json"
+              git add "playtest/$TAG.json"
+              git diff --cached --quiet || git commit -q -m "playtest: $TAG"
+              git push -q origin gate-data && break
+              sleep $((i * 5))
+            done
+          fi
           python3 "$GITHUB_WORKSPACE/kit/tools/playtest-ci.py" verdict --record "$RUNNER_TEMP/record.json" --tag "$TAG"

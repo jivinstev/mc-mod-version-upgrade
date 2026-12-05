@@ -446,7 +446,9 @@ a pre-release, and by hand with a tag. Every shard runs on `windows-latest`:
 - it runs each playtest with `--video`, and uploads the reports, frames and recordings.
 
 The last job folds the shards into one record per tag: every playtest's verdict, every key frame's sha256 and the
-run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. With
+run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. A run in
+which a leg never started (its environment refused the run, a job was cancelled) pushes nothing and fails, so the
+tag's last stored record stands. With
 `"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`), `/promote` promotes a version only when its tag's record is
 green, and records "reviewed carrier playtests, run <url>" as the release's notes.
 
