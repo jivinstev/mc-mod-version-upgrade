@@ -89,8 +89,9 @@ Then check, for the code itself:
 Run what the change touches: its tools' `--self-check`, the relevant `tools/test-*.sh`,
 `tools/check-readme.py`, `tools/check-compat.py`, `tools/check-encoding.py`, and
 `python3 tools/review-pr.py --base origin/main --head <head>` (whose BLOCKING findings are not negotiable).
-Fork identities (CLAUDE.md): no name on the list at `FORBIDDEN_NAMES_FILE` in the added lines, the commit
-messages, or the commits' author and committer identity; a match is *wrong*.
+Fork identities (CLAUDE.md): no name on the list at `FORBIDDEN_NAMES_FILE` in the added lines or the commit
+messages; a match is *wrong*. The commit author/committer identity is the maintainer's choice (the identity a
+round's instructions set is approved): not a finding.
 Work in a scratch worktree, never the author's checkout:
 `git worktree add <scratchpad>/rev <head>`.
 
