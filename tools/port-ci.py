@@ -3218,7 +3218,6 @@ def self_check():
         ok &= 'port-manifest.py refresh --repo . --tag "$TAG" --commit' in refresh and "grep -Eq '^[A-Za-z0-9._+-]+$'" in refresh
         ok &= 'git push -q origin "HEAD:refs/heads/neoforge-1.21.1"' in refresh and "refs/heads/neoforge-1.21.x" not in w
     ok &= "Pre-release until played by a person." in out          # the marker promote rewrites
-    ok &= kit_args_check()                                         # #396: an older kit's refusal, before writing
     # publish: runs in the promote's own run (GITHUB_TOKEN edits start no other workflow), never gates on a
     # release event, takes its tag only through env, and the tokens reach only that job
     pub = out.split("\n  publish:\n", 1)[-1].split("\n  publish-setup:\n", 1)[0]
@@ -3378,6 +3377,7 @@ def self_check():
     ok &= gradle_cache_check()
     ok &= records_check()
     ok &= kit_probe_check()
+    ok &= kit_args_check()           # #396: an older kit's refusal, before writing
     ok &= workflow_check_check()
     ok &= reuse_check()
     ok &= default_branch_check()
