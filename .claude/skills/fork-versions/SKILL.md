@@ -267,7 +267,10 @@ the release's asset names do not show which asset the variant is -- a library's 
 the newest published Port CI kit rather than the port branch's older pin; `--kit-version N` pins kit N; and
 `--branch neoforge-<v>`, so the triggers name the version branch even when the command runs on a `keep-current/*` work
 branch -- `port-ci.py` alone also takes `neoforge-<mc>` on a checkout holding `.port/<mc>/`); `--run` runs
-it in a worktree of the branch and commits there. Push the branch; nothing is pushed for you. A tag `<mod>-<ver>-mc<v>` on the branch releases that version (publish-port's single-version path). The
+it in a worktree of the branch and commits there; `--here` runs it on the checkout at `--repo` instead (a PR's
+work branch into `neoforge-<v>`, a clean tree of that version), and `--trailer "K: V"` (repeatable) adds the session's
+attribution lines to each commit. port-ci.py commits as the checkout's git identity and prints it: check it before
+pushing. Push the branch; nothing is pushed for you. A tag `<mod>-<ver>-mc<v>` on the branch releases that version (publish-port's single-version path). The
 cascade keeps each branch's own `.github/workflows/port-ci.yml` -- in a repository of several mods each mod's
 `port-ci-<NAME>.yml` -- and install manifest when it merges the lower branch (also when both sides added one), and
 `cascade --plan` raises no decision for them: regenerate them with `ci` when a lower branch's change to them should

@@ -5370,7 +5370,7 @@ def branch_holder(repo, b):
     return None, None
 
 
-def ci_head(repo, modid, run=False, say=print, kit_version=None, runner=None):
+def ci_head(repo, modid, run=False, say=print, kit_version=None, runner=None, trailers=()):
     """`ci --head`: the head branch's workflow regenerated from itself (port-ci.py recover_args: its modid, upstream, pins,
     variants, gates, tag suffix and layer branch as they are), only the Port CI kit moved to the newest published (or
     --kit-version), so it gets what port-ci.py renders today -- the records paths-ignore above all. Not read back by
@@ -5433,7 +5433,7 @@ def ci_head(repo, modid, run=False, say=print, kit_version=None, runner=None):
     if work is None:
         say(f"fork-branches: {why}"); return 2
     for args in runs:
-        cmd = [sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(work), *args]
+        cmd = [sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(work), *args, *trailer_args(trailers)]
         rc = (runner or (lambda c: subprocess.run(c).returncode))(cmd)
         if rc:
             return rc
@@ -5554,18 +5554,34 @@ def newer_recuts(p, t, tags_of=remote_tags):
     return out
 
 
-def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_tags, runner=None):
+def trailer_args(trailers):
+    """--trailer "K: V" lines for port-ci.py's commit (an agent's attribution trailers), each as given."""
+    return [x for t_ in trailers or () for x in ("--trailer", t_)]
+
+
+def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_tags, runner=None, here=False, trailers=()):
     """`ci --target T` (None: --all): version branch T's Port CI workflow rendered from the port branch's (ci_args), or
     for a version branch of several mods each mod's (ci_mods_args); --run regenerates and commits it (port-ci.py, once
-    per workflow) in a clean checkout of the branch (worktree_for). runner(cmd) -> exit code: the self-check's stand-in
-    for running port-ci.py."""
+    per workflow) in a clean checkout of the branch (worktree_for). here (--here, implies --run): in the checkout at
+    `repo` as it is -- a PR's work branch into neoforge-T, not neoforge-T itself -- which must be a clean checkout of a
+    version-T tree (checkout_version). trailers: --trailer lines for each commit. runner(cmd) -> exit code: the
+    self-check's stand-in for running port-ci.py."""
     repo = pathlib.Path(repo).resolve()
     if t is None:                       # --all: every version branch, oldest first
+        if here:
+            say("fork-branches: ci --here renders one version: name it with --target"); return 2
         for v in sorted(version_branches(repo), key=mc_key):
-            rc = ci(repo, v, modid, run, say, kit_version, tags_of, runner)
+            rc = ci(repo, v, modid, run, say, kit_version, tags_of, runner, trailers=trailers)
             if rc:
                 return rc
         return 0
+    if here:
+        run = True
+        if checkout_version(repo) != t:
+            say(f"fork-branches: ci --here: the checkout is not a {t} tree (.port/{t}/branch.properties and minecraft_version "
+                f"{t}); check out the work branch for {branch_name(t)} first"); return 2
+        if git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            say("fork-branches: ci --here: the checkout has uncommitted changes: commit or stash them first"); return 2
     if not resolve_branch(repo, branch_name(t)):
         say(f"fork-branches: no branch {branch_name(t)}"); return 2
     try:
@@ -5588,15 +5604,16 @@ def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_ta
             f"of it: re-pin it first (python3 tools/layer-deps.py resolve --repo <checkout of {branch_name(t)}> --target "
             f"{t} --port-release {slug}@{best}, commit), then run ci again")
     if not run:
-        say(f"fork-branches: run it on a checkout of {branch_name(t)} (or pass --run: a worktree under build/fork-branches/), then push")
+        say(f"fork-branches: run it on a checkout of {branch_name(t)} (or pass --run: a worktree under build/fork-branches/; "
+            f"--here: the work branch for {branch_name(t)} checked out at --repo), then push")
         return 0
-    work, why = worktree_for(repo, t)
+    work, why = (repo, None) if here else worktree_for(repo, t)
     if work is None:
         say(f"fork-branches: {why}"); return 2
     rc = 0
     for _name, margs in mods or [("", args)]:
         rc = (runner or (lambda c: subprocess.run(c).returncode))(
-            [sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(work), *margs])
+            [sys.executable, str(ROOT / "tools/port-ci.py"), "--repo", str(work), *margs, *trailer_args(trailers)])
         if rc:
             break
     fk = fork_kind()
@@ -5606,7 +5623,8 @@ def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_ta
         git(work, "commit", "-q", "-m", f"Port CI: no workflow for {', '.join(gone)} at {t} (off: .port/{t}/{fk.MODS_OFF})")
         say(f"fork-branches: {branch_name(t)}: removed {', '.join(gone)} (off at {t}: .port/{t}/{fk.MODS_OFF})")
     if rc == 0:
-        say(f"fork-branches: committed on {branch_name(t)} in {work}; nothing pushed: git push origin {branch_name(t)}")
+        on = git(work, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() if here else branch_name(t)
+        say(f"fork-branches: committed on {on} in {work}; nothing pushed: git push origin {on}")
     return rc
 
 
@@ -5698,6 +5716,10 @@ def main():
     ci_.add_argument("--modid", help="required with --target/--all (not for a version branch of several mods: each mod's "
                      "is read from its folder); with --head the workflow's own (a different one refuses)")
     ci_.add_argument("--run", action="store_true")
+    ci_.add_argument("--here", action="store_true", help="with --target: regenerate and commit in the checkout at --repo "
+                     "(a PR's work branch into neoforge-<target>, a clean tree of that version), not in neoforge-<target>")
+    ci_.add_argument("--trailer", action="append", default=[], metavar='"KEY: VALUE"',
+                     help="a line added to the end of each commit message (an agent's attribution trailers)")
     cc = sub.add_parser("ci-check", help="warn about version branches whose Port CI workflow is older than the kit or "
                         "boots no jar of a variant they keep shipped-jar expectations for, and about a head branch whose "
                         "workflow is older than the kit or runs the full Port CI for a ledger or README commit")
@@ -5726,9 +5748,12 @@ def main():
             ap.error(f"--branch neoforge-<version>, got {a.branch!r}")
         return cutout_check(a.repo, a.branch, a.fix)
     if a.cmd == "ci" and a.head:
-        return ci_head(a.repo, a.modid, a.run, kit_version=a.kit_version)
+        if a.here:
+            ap.error("--here goes with --target (the head is regenerated in its own checkout or worktree)")
+        return ci_head(a.repo, a.modid, a.run, kit_version=a.kit_version, trailers=a.trailer)
     if a.cmd == "ci":
-        return ci(a.repo, None if a.all else a.target, a.modid, a.run, kit_version=a.kit_version)
+        return ci(a.repo, None if a.all else a.target, a.modid, a.run, kit_version=a.kit_version, here=a.here,
+                  trailers=a.trailer)
     if a.cmd == "ci-check":
         for line in ci_check(a.repo, a.target or None, a.kit_version):
             print(line)
@@ -6270,6 +6295,22 @@ def _check_mods_off(expect):
         nl = [l for l in ci_check(r, ["1.21.4"], kit_version=False) if "WARNING" in l]
         expect(len(nl) == 1 and "port-ci-zeta.yml: missing (the port branch" in nl[0] and names() == ["alpha", "zeta"],
                f"the line gone: zeta's workflow is missing again and ci renders it: {nl} {names()}")
+        # #396 4-5: --here renders on the work branch checked out (a PR's, into neoforge-1.21.4), not on the version
+        # branch, and --trailer reaches each port-ci.py commit; a checkout of another version is refused
+        git(work, "checkout", "-q", "-b", "keep-current/fix-1.21.4", check=True)
+        said, ran = [], []
+        rc = ci(work, "1.21.4", None, say=said.append, kit_version=7, tags_of=lambda s_: [], here=True,
+                trailers=["Co-Authored-By: Some One <one@example.invalid>"], runner=lambda c: (ran.append(c), 0)[1])
+        expect(rc == 0 and len(ran) == 2 and all(pathlib.Path(c[c.index("--repo") + 1]).resolve() == work.resolve()
+                                                 and c[-2:] == ["--trailer", "Co-Authored-By: Some One <one@example.invalid>"]
+                                                 for c in ran)
+               and "committed on keep-current/fix-1.21.4" in said[-1],
+               f"ci --here: port-ci.py on the work branch's checkout, with the trailers: {rc} {ran} {said}")
+        said = []
+        expect(ci(r, "1.21.4", None, say=said.append, kit_version=7, here=True) == 2 and "not a 1.21.4 tree" in said[-1]
+               and ci(r, None, None, say=said.append, here=True) == 2,
+               f"ci --here: a checkout of another version, or --all, is refused: {said}")
+        git(work, "checkout", "-q", "neoforge-1.21.4", check=True)
 
 
 def _check_ci_several_mods(expect):

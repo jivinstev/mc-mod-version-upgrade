@@ -3434,7 +3434,11 @@ def main():
     if a.trailer:
         msg += "\n" + "\n".join(a.trailer) + "\n"
     r = git(repo, "commit", "-q", "-m", msg)
-    print(r.stdout + r.stderr or f"committed {wfile} on {branch}")
+    who = git(repo, "log", "-1", "--format=%an <%ae>").stdout.strip() if r.returncode == 0 else ""
+    # the identity is the checkout's git config (user.name/user.email, or GIT_AUTHOR_*): said, so a wrong one is seen
+    # before the push, not after (#396); trailers only with --trailer
+    print(r.stdout + r.stderr or f"committed {wfile} on {branch} as {who}"
+          + ("" if a.trailer else " (no --trailer: add the session's attribution trailers with --trailer, or amend)"))
     return r.returncode
 
 
