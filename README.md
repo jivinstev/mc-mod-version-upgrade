@@ -212,7 +212,11 @@ version was set up); and a fork's **generated files** -- what its build makes fr
   sha256 can accept exactly those on that run. A workflow rendered before these
   two inputs is reported stale by `port-ci.py check` and `fork-branches.py ci-check`, like an older kit. Once a person
   has played it, `port-ci.py promote` makes it a full Release that records who played it; the newest full Release
-  is the fork's official baseline.
+  is the fork's official baseline. Publish copies that record (the "Played by" line) into the public notes, so the
+  promote step writes any link to a numbered issue or pull request in `played_notes` as `owner/repo#N` text, and, on
+  a fork that publishes (it has a `port-publish.json` in `.github/`), refuses before promoting a note that names a defect: what
+  Port CI promotes, it publishes with no hand edit of the notes. Publish makes the same link rewrite on a release
+  promoted before this (`port-publish.py` `played_line`).
 - **Defects the authors' original already has** are proved pre-existing (their branch, their commit), then
   either fixed in one commit each or recorded in the fork's known-defects list (`gatec-known.txt`), and filed as an issue on the fork
   either way -- never backported unvalidated. The offer and the handoff page list them. Turn Issues on in a
@@ -553,7 +557,7 @@ agent reconciles them; nothing overwrites them), a box per hand-written copy of 
 NOT ticked by default, as adopting changes the fork's code -- and the code the fork marks `MV-AHEAD-OF-TEMPLATE`, which
 the closing comment's Lessons block lists to harvest (a marked copy equal to the library's apart from its marker lines is
 harvested already: its box says so, and it is no longer listed to harvest); a single-version fork's issue has no such section. Wednesday morning Pacific a Claude scheduled
-task runs the round from that issue, at a minute jittered per fork set (`round.time` in the fork's config). Once the owner has played the round's pre-releases, ONE comment on the plan issue promotes them: `/promote` (every pre-release the round cut) or `/promote 1.21.1 26.3` (those Minecraft versions only). A second zero-model workflow on the fork, `templates/weekly-plan-promote.yml` (`issue_comment`), runs `tools/plan-promote.py`: only on an issue the plan workflow opened and only for the plan owner (`plan_owner`, or an active member of its `@org/team`; anyone else gets one reply naming who may), it picks each version's newest pre-release tag (`-mc<v>` or `-mc<v>-rN`; a newer full Release, or a release Port CI did not publish, is refused), dispatches the library's Port CI on `neoforge-<v>` with promote, played_by (the commenter) and played_notes (the issue), so Port CI's promote and same-run publish run as for `port-ci.py promote`, and replies once with each tag and its run. Every fork
+task runs the round from that issue, at a minute jittered per fork set (`round.time` in the fork's config). Once the owner has played the round's pre-releases, ONE comment on the plan issue promotes them: `/promote` (every pre-release the round cut) or `/promote 1.21.1 26.3` (those Minecraft versions only). A second zero-model workflow on the fork, `templates/weekly-plan-promote.yml` (`issue_comment`), runs `tools/plan-promote.py`: only on an issue the plan workflow opened and only for the plan owner (`plan_owner`, or an active member of its `@org/team`; anyone else gets one reply naming who may), it picks each version's newest pre-release tag (`-mc<v>` or `-mc<v>-rN`; a newer full Release, or a release Port CI did not publish, is refused), dispatches the library's Port CI on `neoforge-<v>` with promote, played_by (the commenter) and played_notes (the issue as `owner/repo#N` text, never its URL), so Port CI's promote and same-run publish run as for `port-ci.py promote`, and replies once with each tag and its run. Every fork
 set -- single-version, version-branch or mixed -- runs on a driver, `tools/round.py` (`weekly-plan.py round-task` puts it
 in the prompt; `--version-branches`, which older setups pass, changes nothing): from the frozen plan and the clones it builds `round/STATE.json` (per fork and version,
 in ladder order, the library before its dependents) and runs every mechanical step itself -- merge-ups, re-pins, the one

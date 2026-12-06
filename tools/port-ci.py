@@ -2207,6 +2207,9 @@ def _without_reuse(wf):
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
     wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
     wf = wf.replace(OVERWRITE_LINES, "")                 # a later change: a re-run job replaces its artifact
+    if "          # publish refuses public notes that link" in wf:      # a later change: promote's note (#395)
+        wf = _cut(wf.replace("import datetime, json, os, re, sys", "import datetime, json, os, sys"),
+                  "          # publish refuses public notes that link", '          line += (f": {what}."')
     wf = wf.replace(pre, "").replace(post, "").replace("            ${{ runner.temp }}/port-ci/cache-record.json\n", "")
     w = _cut(wf, "#\n# Every pre-release carries", "name: Port CI (")
     w = _cut(w, "      from_run:\n", "\npermissions:")
@@ -3084,6 +3087,64 @@ def run_blocks(text):
     return ["\n".join(b) for b in out]
 
 
+def promote_note_check(workflow):
+    """#395, end to end: the note a `/promote` comment dispatches (plan-promote.py played_notes), and one typed by hand
+    with an issue URL, go through the rendered workflow's promote script and then publish's release notes
+    (port-publish.py notes, public_text_problems) with nothing refused -- a promotion never needs a hand edit of its
+    notes to publish. And a fork that publishes refuses, before promoting, a note naming a defect."""
+    import shutil, tempfile
+    pp, pub = _load_tool("plan_promote", "plan-promote.py"), _load_tool("port_publish", "port-publish.py")
+    job = workflow.split("\n  promote:\n", 1)[-1].split("\n  publish:\n", 1)[0]
+    m = re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", job, re.S)
+    if not m:
+        return want("promote note: the promote script", False, "a python heredoc", job[:200])
+    script = "\n".join(x[10:] for x in m.group(1).splitlines())
+    import ast
+    tree = ast.parse(script)
+    loops = [ast.literal_eval(n.iter) for n in ast.walk(tree) if isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple)]
+    words = [ast.literal_eval(n.args[0]) for n in ast.walk(tree) if isinstance(n, ast.Call) and n.args
+             and getattr(n.func, "attr", "") == "compile"]
+    ok = want("promote note: the step's link rewrites are publish's", loops == [pub.PLAYED_LINK_REWRITES],
+              pub.PLAYED_LINK_REWRITES, loops)
+    ok &= want("promote note: the step's defect words are publish's", words == [pub.PUBLIC_WORDS.pattern],
+               pub.PUBLIC_WORDS.pattern, words)
+    cfg = {"permission": "https://example.invalid/ok", "modid": "m", "original_name": "M"}
+    body = "Built by Port CI.\n\nPre-release until played by a person.\n"
+    cases = [(pp.played_notes("o/f", 7), False, True), (pp.played_notes("o/f", 7, "https://github.com/o/f/actions/runs/2"), True, True),
+             ("reviewed carrier playtests and https://github.com/o/f/issues/7", False, True),
+             ("beat the boss, see [the plan](https://github.com/o/f/issues/7#issuecomment-1)", True, True),
+             ("the crash is gone", True, False)]
+    for what, publishes, promotes in cases + [("the crash is gone", False, None)]:
+        d = pathlib.Path(tempfile.mkdtemp(prefix="promote-note-"))
+        try:
+            (d / "rel.json").write_text(json.dumps({"isPrerelease": True, "isDraft": False, "body": body,
+                                                    "author": {"login": "github-actions[bot]"}}), encoding="utf-8")
+            if publishes:
+                (d / ".github").mkdir()
+                (d / ".github/port-publish.json").write_text("{}", encoding="utf-8")
+            env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9")
+            r = subprocess.run([sys.executable, "-c", script], cwd=d, env=env, capture_output=True, text=True, encoding="utf-8")
+            notes_md = d / "notes.md"
+            got = notes_md.read_text(encoding="utf-8") if notes_md.exists() else None
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if promotes is None:     # a fork that does not publish: its words are its own, promoted as they are
+            ok &= want(f"promote note: a fork that does not publish promotes {what!r}", r.returncode == 0 and got
+                       and f": {what}." in got, "promoted", (r.returncode, r.stderr, got))
+            continue
+        if not promotes:
+            ok &= want(f"promote note: a publishing fork refuses {what!r} before promoting", r.returncode != 0 and got is None
+                       and "names a defect" in r.stdout + r.stderr, "refused, nothing written", (r.returncode, r.stderr, got))
+            continue
+        for owned in (False, True):
+            nt = pub.notes(cfg, "m-2-mc1.21.1", {"body": got or ""}, "o/f", is_owned=owned) if got else ""
+            ok &= want(f"promote note: {what!r} promotes and then publishes (owned={owned})", r.returncode == 0 and got
+                       and "Played by @someone on" in got and "/issues/7" not in got
+                       and "o/f#7" in got and pub.public_text_problems(nt, cfg["permission"]) == [],
+                       "promoted, no issue URL, publish finds nothing", (r.returncode, r.stderr, got, nt))
+    return ok
+
+
 def self_check():
     t = TEMPLATE.read_text(encoding="utf-8")
     v = {k: f"<{k}>" for k in set(re.findall(r"(?<!\$)\{\{([A-Z0-9_]+)\}\}", t))}
@@ -3132,6 +3193,7 @@ def self_check():
         ok &= 'port-manifest.py refresh --repo . --tag "$TAG" --commit' in refresh and "grep -Eq '^[A-Za-z0-9._+-]+$'" in refresh
         ok &= 'git push -q origin "HEAD:refs/heads/neoforge-1.21.1"' in refresh and "refs/heads/neoforge-1.21.x" not in w
     ok &= "Pre-release until played by a person." in out          # the marker promote rewrites
+    ok &= promote_note_check(out)                                  # #395: what it promotes, publish takes as it is
     # publish: runs in the promote's own run (GITHUB_TOKEN edits start no other workflow), never gates on a
     # release event, takes its tag only through env, and the tokens reach only that job
     pub = out.split("\n  publish:\n", 1)[-1].split("\n  publish-setup:\n", 1)[0]

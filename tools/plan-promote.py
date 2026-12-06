@@ -22,6 +22,10 @@ record (`playtest/<tag>.json` on the repository's gate-data branch, written by t
 tools/playtest-ci.py installs); a missing or red record refuses that version, naming what failed, and
 played_notes says "reviewed carrier playtests, run <url>". Without the key nothing is read.
 
+played_notes names the plan issue as text (`owner/repo#N`), never as its URL: publish refuses public notes that link a
+numbered issue (port-publish.py public_text_problems), and the note is copied into them, so a URL here made every
+comment promotion fail to publish the release it had just promoted (#395). played_notes() is that text.
+
 Only the first line counts, and only a comment on an issue the plan workflow opened (written by github-actions[bot],
 carrying the plan's marker and data block); any other comment is left alone, silently. Only the plan owner may
 promote: `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
@@ -33,7 +37,7 @@ Per version: the newest non-draft release whose tag ends `-mc<version>` or `-mc<
 time, then N). It is promoted only when it is a pre-release published by Port CI (github-actions[bot]): a newest
 build that is already a full Release, or not Port CI's, is refused -- an older pre-release is never promoted over it.
 Port CI (.github/workflows/port-ci.yml) is dispatched on `neoforge-<version>` (the head's own version on the head
-branch the config names) with promote=<tag>, played_by=<the commenter>, played_notes="promoted from <issue url>";
+branch the config names) with promote=<tag>, played_by=<the commenter>, played_notes="promoted from <owner/repo>#<N>";
 a dispatch made with the workflow's token does start the run, and Port CI's promote job then checks the tag again and
 its publish job uploads it in the same run, as with `port-ci.py promote`. The token reaches this repository only:
 the set's other forks are named with the `port-ci.py promote` command to run for them. One reply lists what was
@@ -72,6 +76,17 @@ def mc_key(v):
 
 
 # ---------------------------------------------------------------- the pure parts
+
+def played_notes(slug, number, rec_url=None):
+    """What Port CI records after "Played by @<login> on <day>:" -- the plan issue as `owner/repo#N`, never a URL, and
+    no link to a numbered issue anywhere (the playtest run link is an Actions run, kept)."""
+    note = f"promoted from {slug}#{number}"
+    if rec_url and not re.search(r"/(?:issues|pull)/\d+", rec_url):
+        note = f"reviewed carrier playtests, run {rec_url}; {note}"
+    elif rec_url:
+        note = f"reviewed carrier playtests; {note}"
+    return note
+
 
 def parse_command(body):
     """The comment's first line -> None (not a /promote), [] (every version the round cut) or the versions named.
@@ -244,7 +259,6 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
     if bad or not LOGIN_RE.match(login):
         return f"Nothing was promoted: {bad or 'the commenter is not a GitHub login'}. Write {USAGE}.", 0
     releases = k.gh_pages(f"/repos/{slug}/releases", api)
-    url = issue.get("html_url") or f"https://github.com/{slug}/issues/{issue.get('number')}"
     asked = versions
     if not asked:
         comments = k.gh_pages(f"/repos/{slug}/issues/{issue['number']}/comments", api)
@@ -268,8 +282,7 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
         br = branch_for(v, head)
         since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
         since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        notes = (f"reviewed carrier playtests, run {rec_url}; promoted from {url}" if rec_url
-                 else f"promoted from {url}")
+        notes = played_notes(slug, issue.get("number"), rec_url)
         inputs = {"promote": tag, "played_by": login, "played_notes": notes}
         try:
             got = dispatch(api, slug, br, inputs)
@@ -436,7 +449,7 @@ def self_check():
     d = [x for x in log if x[1].endswith("/dispatches")]
     expect(rc == 0 and len(d) == 1 and d[0][2]["ref"] == "neoforge-1.21.8"
            and d[0][2]["inputs"] == {"promote": "examplemod-1.0.1-mc1.21.8-r2", "played_by": "someone",
-                                     "played_notes": "promoted from https://github.com/o/lib/issues/7"}
+                                     "played_notes": "promoted from o/lib#7"}
            and "`examplemod-1.0.1-mc1.21.8-r2` -> Port CI promote on `neoforge-1.21.8`: https://github.com/o/lib/actions/runs/neoforge-1.21.8" in reply
            and "26.3: not promoted" in reply and "o/dep" in reply, f"owner, two versions: one dispatched, one refused: {rc} {reply} {d}")
     api, log = fake(rel)
@@ -491,7 +504,7 @@ def self_check():
     api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
     reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
     d = [x for x in log if x[1].endswith("/dispatches")]
-    expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"].startswith("reviewed carrier playtests, run https://r/2")
+    expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"] == "reviewed carrier playtests, run https://r/2; promoted from o/lib#7"
            and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
            f"playtest_gate: a green record of the tag promotes, the run in the notes: {d} {log}")
     api, log = fake(rel)

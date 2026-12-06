@@ -519,13 +519,14 @@ def notes(cfg, tag, release, repo_slug, is_owned=False):
     work this is. Only differences a player would notice ("differences" in the config) are stated, neutrally.
     An owned repository's notes name the mod and its version, with no original, permission or "unofficial"."""
     body = release.get("body") or ""
-    played = re.search(r"Played by @[^\n]*", body)
+    m = re.search(r"Played by @[^\n]*", body)
+    played = played_line(m.group(0)) if m else ""     # a numbered-issue link in it becomes owner/repo#N (#395)
     if is_owned:
         return "\n".join([
             f"{cfg.get('original_name') or cfg.get('modid') or 'This mod'} "
             f"{version_of(tag, tag_prefix(cfg)).split('+')[0]} for NeoForge {minecraft_of(tag)}.", "",
             f"Every build passes this mod's checks (it builds, loads on a server and in a real client) and is played by "
-            f"a person before release. {played.group(0) if played else ''}".strip(), "",
+            f"a person before release. {played}".strip(), "",
             f"Report problems at https://github.com/{repo_slug}/issues."])
     out = [f"**Unofficial community port** of {cfg.get('original_name', 'the original mod')} to NeoForge "
            f"{minecraft_of(tag)}, based on the original's version {version_of(tag, tag_prefix(cfg)).split('+')[0]}.", ""]
@@ -533,10 +534,30 @@ def notes(cfg, tag, release, repo_slug, is_owned=False):
     if diffs:
         out += ["Differences from the original:", *[f"- {d}" for d in diffs], ""]
     out += [f"Every build passes this port's checks (it builds, loads on a server and in a real client) and is "
-            f"played by a person before release. {played.group(0) if played else ''}".strip(), "",
+            f"played by a person before release. {played}".strip(), "",
             f"Report problems with this port at https://github.com/{repo_slug}/issues, not to the original author.",
             f"Published with the original author's permission: {cfg['permission']}"]
     return "\n".join(out)
+
+
+# (pattern, replacement), in order; templates/upstream-harness/port-ci.yml's promote step carries the same three
+# (port-ci.py's self-check holds them equal): a markdown link to an issue keeps its label with the URL beside it, a
+# GitHub issue or pull request URL becomes owner/repo#N, any other issue URL #N.
+PLAYED_LINK_REWRITES = (
+    (r"\[([^\]]*)\]\((https?://[^\s)]*/(?:issues|pull)/\d+[^\s)]*)\)", r"\1 (\2)"),
+    (r"https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"\1#\2"),
+    (r"https?://[^\s)\]]*/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"#\1"),
+)
+
+
+def played_line(line):
+    """The release's "Played by @..." line as the public notes copy it: a link to a numbered GitHub issue or pull
+    request becomes `owner/repo#N` text, any other issue link `#N`. Port CI's promote step makes the same rewrite
+    before it records the line (templates/upstream-harness/port-ci.yml); this one serves releases promoted before it,
+    so a promoted release never needs its notes edited by hand to publish."""
+    for pat, to in PLAYED_LINK_REWRITES:
+        line = re.sub(pat, to, line)
+    return line
 
 
 # The public pages and changelogs must not advertise the original's defects (see notes()). Enforced, not just
@@ -1127,6 +1148,18 @@ def self_check():
     expect(public_text_problems("## Credits\n- Bug reports and fix suggestions: someone") == [], "credits exempt")
     expect(public_text_problems("- Runs on **NeoForge 1.21.1**.\nReport problems at https://github.com/o/f/issues")
            == [], "a neutral page passes")
+    # a release promoted with a link to a numbered issue in its Played-by line (a comment promotion before #395)
+    # publishes as it is: the link becomes owner/repo#N text, nobody edits the notes
+    for link in ("https://github.com/o/f/issues/7", "[the plan](https://github.com/o/f/issues/7)",
+                 "https://github.com/o/f/pull/7#issuecomment-1", "https://example.invalid/t/issues/7"):
+        pb = {"body": f"x\n\nPlayed by @someone on 2026-12-06: reviewed carrier playtests and {link}. Promoted to a "
+                      "full Release by [this run](https://github.com/o/f/actions/runs/9)."}
+        for owned in (False, True):
+            nt = notes({"permission": "https://example.invalid/ok", "modid": "m", "original_name": "M"},
+                       "m-2-mc1.21.1", pb, "o/f", is_owned=owned)
+            expect(public_text_problems(nt, "https://example.invalid/ok") == [] and "/issues/7" not in nt
+                   and "/pull/7" not in nt and "#7" in nt and "actions/runs/9" in nt,
+                   f"a played line linking an issue publishes, the link as text ({link}, owned={owned}): {nt}")
     nt = notes({"permission": "https://example.invalid/ok", "modid": "m", "original_name": "M",
                 "differences": ["The test sword's lockdown mode leaves other mods running."]},
                "m-2-mc1.21.1", {"body": "x\n\nPlayed by @someone on 2026-10-12."}, "o/f")
