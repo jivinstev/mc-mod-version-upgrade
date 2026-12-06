@@ -338,7 +338,8 @@ stays fine for porting the authors' own code in their fork.
 
 **A version accounts for the base's behaviour.** `.port/INVENTORY.json` lists every mixin target and injection, event
 listener, render-path class, render API use, core shader with its uniforms and samplers, and registry of the base build
-(the port branch: `layer-inventory.py build --repo DIR` on a version branch builds it from there). For each version,
+(the port branch: `layer-inventory.py build --repo DIR` on a version branch builds it from there; the root's `src/`
+and each top-level module's `<module>/src/` -- a folder that is a Gradle project -- its sets keyed `<module>/<set>`). For each version,
 `python3 tools/layer-inventory.py check --repo DIR --target <v>` (on its checkout) says per item `same` (also through the
 rows), `changed`/`moved` (accounted only by a reviewed STUBS.json entry, an `ok` REVIEW.md row naming the file -- for a
 hook item, naming the id -- or a `BEHAVIOUR.json` entry with `where` and `review`), `dropped` (a `drops.txt` comment or a
