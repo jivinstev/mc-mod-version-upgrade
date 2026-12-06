@@ -597,15 +597,29 @@ def account_branch(repo, root, target, mechanical, inv=None, ref="HEAD"):
     pdirs = {k: j for k, (j, _r, _p) in ss.items() if j}
     res = {k: [r] for k, (_j, r, _p) in ss.items() if r}
     now = scan_tree(pdirs, {})
+    pr = fb.port_ref_of(repo, root, target, ref)
+    port_blobs = {}
+
+    def mechanical_module(path, local):
+        """A module file (<module>/src/...): the version-branch rows walk only the root src/ (fork-branches.py
+        rows_tree), so the rows alone leave a module file as the port branch has it -- mechanical when identical,
+        overlaid when a person changed it (#401 review: otherwise every module hook read as changed)."""
+        if not pr:
+            return False
+        if path not in port_blobs:
+            r = subprocess.run(["git", "-C", str(repo), "show", f"{pr}:{path}"], capture_output=True)
+            port_blobs[path] = r.stdout if r.returncode == 0 else None
+        return port_blobs[path] is not None and port_blobs[path] == local.read_bytes()
+
     overlaid = {(s, rel) for s, d in pdirs.items() for rel in _rels(d, "*.java")
-                if f"{ss[s][2]}/{rel}" not in mechanical}
+                if f"{ss[s][2]}/{rel}" not in mechanical
+                and not ("/" in s and mechanical_module(f"{ss[s][2]}/{rel}", d / rel))}
     dir_of = lambda t: rec / t
     drops = _drops(names, dir_of)
     stubs = _stub_files(rec / target)
     review_p = rec / target / "REVIEW.md"
     review = review_ok_names(_read(review_p)) if review_p.is_file() else {}
     beh, notes = _behaviour(root, names, dir_of)
-    pr = fb.port_ref_of(repo, root, target, ref)
     now_src = (src_tree_of(repo, pr) or "") if pr else ""
     src_moved = bool(inv.get("src_tree") and now_src and inv["src_tree"] != now_src)
     return _account(target, inv, pdirs, res, sets, now, overlaid, drops, stubs, review, beh, notes, src_moved)

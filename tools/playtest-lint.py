@@ -77,13 +77,15 @@ def renamed_gamerules():
 
 
 def gamerule_problem(cmd):
-    """A gamerule a script sets that cannot run on every carrier version: a 1.21 camelCase name the runner has no 26.x
-    id for (26.x refuses every camelCase name: `Incorrect argument for command`, #396), or None."""
+    """A WARNING (never blocks a run: it is fine on 1.21.x, and a mod's own rule may be camelCase) for a gamerule a
+    script sets that may not run on 26.x: a camelCase name the runner has no 26.x id for (26.x refuses every 1.21
+    vanilla camelCase name: `Incorrect argument for command`, #396), or None."""
     m = re.match(r"/?gamerule\s+([A-Za-z_:]+)", cmd)
     if not m or not re.fullmatch(r"[a-z]+[A-Z]\w*", m.group(1)) or m.group(1) in renamed_gamerules():
         return None
-    return (f"gamerule {m.group(1)}: no 26.x id the runner can retry it as (RENAMED_GAMERULES in PlaytestRunner.java); "
-            f"26.x refuses it, so on 26.x this line fails -- use another rule, or add its 26.x id to that table")
+    return (f"warning: gamerule {m.group(1)}: not a 1.21 vanilla rule the runner can retry under a 26.x id "
+            f"(RENAMED_GAMERULES in PlaytestRunner.java), so on 26.x this line fails if 26.x refuses the name; fine on "
+            f"1.21.x, and for a mod's own rule; for a vanilla rule 26.x replaced (doFireTick), use another way on 26.x")
 
 
 def _coord(s):
@@ -298,7 +300,8 @@ def self_check():
     p, _ = lint("@step a\ngamerule randomTickSpeed 400\n/gamerule doDaylightCycle false\ngamerule minecraft:random_tick_speed 3")
     expect(p == [], f"gamerules the runner maps, and a 26.x id, are clean: {p}")
     p, _ = lint("@step a\ngamerule doFireTick false")
-    expect(len(p) == 1 and "no 26.x id" in p[0][1] and p[0][0] == 2, f"a 1.21 gamerule with no 26.x id is named: {p}")
+    expect(len(p) == 1 and p[0][1].startswith("warning: gamerule doFireTick") and p[0][0] == 2,
+           f"a gamerule with no 26.x id is a warning on its line: {p}")
     p, s = lint("say hi\n@expect chat hi")
     expect(p == [] and s["steps"] == ["main"], "lines before any @step form step 'main'")
     p, _ = lint("@step a\n@wait 5x")
@@ -329,6 +332,7 @@ def main(argv):
         probs, s = lint(text)
         for no, m in probs:
             print(f"{p.as_posix()}:{no}: {m}")
+        probs = [x for x in probs if not x[1].startswith("warning:")]       # a warning is said, never a failure
         bad += bool(probs)
         if not probs:
             print(f"{p.as_posix()}: OK ({len(s['steps'])} step(s), {s['lines']} line(s))")

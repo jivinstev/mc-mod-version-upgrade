@@ -376,7 +376,7 @@ A command that fails fails its step. The directives are:
   level loading;
 - version-portable commands: a 1.21 gamerule name (`randomTickSpeed`, `doDaylightCycle`) that 26.x refuses is retried
   under its 26.x id (`minecraft:random_tick_speed`; the runner's `RENAMED_GAMERULES`, read from 26.3's own ids, the
-  three `disable*` rules with their value flipped), and `playtest-lint.py` flags a 1.21 name that table lacks
+  three `disable*` rules with their value flipped), and `playtest-lint.py` warns (never blocks a run) about a camelCase name that table lacks
   (`doFireTick`: 26.x made it a number);
 - travel and loops: `@goto structure <id>`, and bounded `@repeat … @end-repeat` blocks (also once per entity, `{it}`);
 - fights: `@fight <selector or {it}> within 60s [inside <x0> <z0> <x1> <z1>]` beats every entity it matches with

@@ -196,7 +196,10 @@ def kit_refusals(workflow, kit_text):
     for tool, flags in sorted(kit_tool_args(workflow).items()):
         src = kit_text(tool)
         if src is None:
-            bad.append(f"{tool} (not in the kit)")
+            # a tool the workflow only runs when the kit has it (`[ ! -f .port-tools/tools/<tool> ]` ... exit 0) is
+            # not a refusal: an older kit skips that step by design
+            if not re.search(r"\[\s*!?\s*-f\s+\S*\.port-tools/tools/" + re.escape(tool) + r"\b", workflow):
+                bad.append(f"{tool} (not in the kit)")
             continue
         bad += [f"{tool} {f}" for f in sorted(flags) if f'"{f}"' not in src and f"'{f}'" not in src]
     return bad
@@ -235,6 +238,13 @@ def kit_args_check():
         old = lambda tool: here(tool).replace('"--port-ci"', '"--other"') if tool == "ci-gates.py" else here(tool)
         ok &= want(f"kit args: a kit without --port-ci is refused for {name}", kit_refusals(wf, old) == ["ci-gates.py --port-ci"],
                    ["ci-gates.py --port-ci"], kit_refusals(wf, old))
+        nomani = lambda tool: None if tool == "port-manifest.py" else here(tool)
+        ok &= want(f"kit args: a kit without the guarded port-manifest.py is not refused for {name}",
+                   kit_refusals(wf, nomani) == [], [], kit_refusals(wf, nomani))
+        noci = lambda tool: None if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without ci-gates.py is refused for {name}",
+                   kit_refusals(wf, noci) == ["ci-gates.py (not in the kit)"], ["ci-gates.py (not in the kit)"],
+                   kit_refusals(wf, noci))
     import hashlib, io, tarfile
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:

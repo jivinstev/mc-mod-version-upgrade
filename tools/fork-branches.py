@@ -5055,13 +5055,13 @@ def library_record(lib, t, dependent, slug=None, say=print):
     return 0
 
 
-def ci_args(repo, t, modid, kit_version=None):
+def ci_args(repo, t, modid, kit_version=None, t_ref=None):
     """The tools/port-ci.py arguments that give version branch t the single-version workflow at its version: the port
     branch's installed workflow read back (port-ci.py recover_args), then remap_ci_args; `--branch neoforge-<t>`, so
     the triggers name the version branch whichever branch the checkout it runs on has (a keep-current/* work branch)."""
     # the newer of the local branch and origin's (fresh_branch, as ci-check reads): a local branch left behind a merged
     # re-pin (weekly round 2026-10-19) printed the older library release's tag
-    t_ref = fresh_branch(repo, branch_name(t))
+    t_ref = t_ref or fresh_branch(repo, branch_name(t))     # ci --here: the work branch checked out (HEAD)
     read = reader_of_ref(repo, t_ref)
     p = parse_props(read(f"{REC}/{t}/{BRANCH_PROPS}"))
     pc = load("port_ci_fb", "port-ci.py")
@@ -5119,7 +5119,7 @@ def with_gatec(args, gatec):
     return out
 
 
-def ci_mods_args(repo, t, kit_version=None):
+def ci_mods_args(repo, t, kit_version=None, t_ref=None):
     """[(name, args)] -- version branch t of a repository of SEVERAL MODS (mod_dirs at the branch): one port-ci.py
     command per mod, each from that mod's workflow on the port branch (`port-ci-<NAME>.yml`, tools/fork-kind.py
     port_ci_workflows) read back (its --mod-dir, --tag-name, --also-path and pins), remapped by remap_ci_args with the
@@ -5128,7 +5128,7 @@ def ci_mods_args(repo, t, kit_version=None):
     workflow names no --mod-dir or its folder no mod_id. A mod version t leaves off (.port/<t>/mods-off.txt,
     tools/fork-kind.py mods_off) gets no command: its workflow is never rendered at t (`ci --run` removes one that is
     there) until the line goes (tools/rung-off.py on)."""
-    t_ref = fresh_branch(repo, branch_name(t))
+    t_ref = t_ref or fresh_branch(repo, branch_name(t))     # ci --here: the work branch checked out (HEAD)
     if not t_ref or not mod_dirs(repo, t_ref):
         return []
     read = reader_of_ref(repo, t_ref)
@@ -5585,10 +5585,13 @@ def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_ta
     if not resolve_branch(repo, branch_name(t)):
         say(f"fork-branches: no branch {branch_name(t)}"); return 2
     try:
-        mods = ci_mods_args(repo, t, kit_version)      # several mods: one workflow per mod; one mod: []
+        # --here: the version's records (its pins, its own Gate C) are read from the work branch, so a re-pin or a fix
+        # committed there is what the workflow renders, not neoforge-<t>'s older state
+        here_ref = "HEAD" if here else None
+        mods = ci_mods_args(repo, t, kit_version, t_ref=here_ref)      # several mods: one workflow per mod; one mod: []
         if not mods and not modid:
             say("fork-branches: ci --target/--all: --modid is required"); return 2
-        args = None if mods else ci_args(repo, t, modid, kit_version)
+        args = None if mods else ci_args(repo, t, modid, kit_version, t_ref=here_ref)
     except ValueError as e:
         say(f"fork-branches: {e}"); return 2
     if kit_version is None:
@@ -5598,7 +5601,7 @@ def ci(repo, t, modid, run=False, say=print, kit_version=None, tags_of=remote_ta
         say(f"fork-branches: {branch_name(t)} ({name}): python3 tools/port-ci.py --repo <its checkout> {' '.join(margs)}")
     if not mods:
         say(f"fork-branches: {branch_name(t)}: python3 tools/port-ci.py --repo <its checkout> {' '.join(args)}")
-    props = parse_props(reader_of_ref(repo, fresh_branch(repo, branch_name(t)))(f"{REC}/{t}/{BRANCH_PROPS}"))
+    props = parse_props(reader_of_ref(repo, "HEAD" if here else fresh_branch(repo, branch_name(t)))(f"{REC}/{t}/{BRANCH_PROPS}"))
     for ga, tag, best, slug in newer_recuts(props, t, tags_of):
         say(f"fork-branches: WARNING {branch_name(t)} pins {ga} to {slug}'s release {tag}, and {best} is a newer re-cut "
             f"of it: re-pin it first (python3 tools/layer-deps.py resolve --repo <checkout of {branch_name(t)}> --target "
@@ -6298,6 +6301,16 @@ def _check_mods_off(expect):
         # #396 4-5: --here renders on the work branch checked out (a PR's, into neoforge-1.21.4), not on the version
         # branch, and --trailer reaches each port-ci.py commit; a checkout of another version is refused
         git(work, "checkout", "-q", "-b", "keep-current/fix-1.21.4", check=True)
+        said, ran, seen = [], [], []
+        G_, orig_ = globals(), globals()["ci_mods_args"]
+        G_["ci_mods_args"] = lambda *a_, **k_: (seen.append(k_.get("t_ref")), orig_(*a_, **k_))[1]
+        try:     # #401 review: --here reads the version's records (pins, own Gate C) from the work branch, not neoforge-<t>
+            ci(work, "1.21.4", None, say=said.append, kit_version=7, tags_of=lambda s_: [], here=True,
+               runner=lambda c: 0)
+            ci(r, "1.21.4", None, say=said.append, kit_version=7, tags_of=lambda s_: [])
+        finally:
+            G_["ci_mods_args"] = orig_
+        expect(seen == ["HEAD", None], f"ci --here reads the work branch (HEAD), plain ci neoforge-<t>: {seen}")
         said, ran = [], []
         rc = ci(work, "1.21.4", None, say=said.append, kit_version=7, tags_of=lambda s_: [], here=True,
                 trailers=["Co-Authored-By: Some One <one@example.invalid>"], runner=lambda c: (ran.append(c), 0)[1])

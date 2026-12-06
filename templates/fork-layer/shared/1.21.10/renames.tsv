@@ -32,7 +32,6 @@ re:getChunkSource\(\)\.broadcastAndSend\(	getChunkSource().sendToTrackingPlayers
 # closing quote keeps "minecraft:chain_command_block" whole. Data files and a mod's own stored data are not Java: V85's augment.
 re:\bBlocks\.CHAIN\b	Blocks.IRON_CHAIN
 re:"minecraft:chain"	"minecraft:iron_chain"
-#!strict
 # ---- 1.21.9: authlib 7 makes GameProfile a record (id(), name(), properties(); read from authlib 7.0.61's GameProfile,
 # 1.21.10's): getName()/getId()/getProperties() are gone. Matched on ANY receiver of getGameProfile() (a player, a
 # server player, a profile holder: a row for named receivers only missed `sp.`), never on a bare getName(), which most
@@ -40,3 +39,4 @@ re:"minecraft:chain"	"minecraft:iron_chain"
 re:\.getGameProfile\(\)\.getName\(\)	.getGameProfile().name()
 re:\.getGameProfile\(\)\.getId\(\)	.getGameProfile().id()
 re:\.getGameProfile\(\)\.getProperties\(\)	.getGameProfile().properties()
+#!strict
