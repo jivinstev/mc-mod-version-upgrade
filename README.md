@@ -372,7 +372,9 @@ A command that fails fails its step. The directives are:
 - player inputs: `@aim entity|pos|look`, `@key <key mapping> [hold 5t]`, `@click slot N | button "text" | item "name"`
   (a button's or item's text may be `/regex/`: the first that matches is clicked, so a script takes whichever of
   several choices a page offers; a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the
-  stack across, so a script crafts in a crafting grid and empties a chest the way a player does);
+  stack across, so a script crafts in a crafting grid and empties a chest the way a player does); before any input
+  line the runner waits up to 60s while a vanilla loading screen is still up, so a first key press is not lost to the
+  level loading;
 - version-portable commands: a 1.21 gamerule name (`randomTickSpeed`, `doDaylightCycle`) that 26.x refuses is retried
   under its 26.x id (`minecraft:random_tick_speed`; the runner's `RENAMED_GAMERULES`, read from 26.3's own ids, the
   three `disable*` rules with their value flipped), and `playtest-lint.py` flags a 1.21 name that table lacks
