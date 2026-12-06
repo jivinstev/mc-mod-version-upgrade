@@ -70,8 +70,9 @@ the maintainer (its first "ready" comment, or a summary that says it is green), 
   older kits and workflows) and implementation, across the cases MMVU supports: single-version and version-branch
   forks, ports and owned mods, one mod / several mods / multi-module repositories, libraries and dependents, 1.21.x
   and 26.x, Linux / macOS / Windows, CI / a person's machine / a cloud session, first runs and re-runs;
-- fix every *wrong* and *risk* finding (or answer it in the PR with the evidence that it does not apply), and say in
-  the PR what the review found and what changed; a *design* finding the author disagrees with goes to the maintainer,
+- fix every *wrong* and *risk* finding (or answer it in the PR with the evidence that it does not apply, e.g. no fork
+  is in that layout), and say in the PR what the review found and what changed; nits and "seen in passing" lines are
+  optional and never block; a *design* finding the author disagrees with goes to the maintainer,
   stated plainly, never silently dropped;
 - **one review, one fix pass, then CI.** The reviewer gets one shot per PR. The author makes one pass over its
   findings (fix, or answer with evidence), then the PR goes to CI. There is no re-review, and no second fix pass
