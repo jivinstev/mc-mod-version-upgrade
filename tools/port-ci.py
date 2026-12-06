@@ -2798,6 +2798,20 @@ def release_gate_check():
             # a re-render keeps it: the file is read again; and the regenerate command needs no option for it
             ok &= want(f"gate: {case} read back needs no option for it", recover_args(after.stdout) == recover_args(before.stdout),
                        recover_args(before.stdout), recover_args(after.stdout))
+            # a commit, then the same render again: the second has nothing to commit and still succeeds
+            env_ = dict(os.environ, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@example.com", GIT_COMMITTER_NAME="x",
+                        GIT_COMMITTER_EMAIL="x@example.com")
+            commit = lambda r=r: subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), "--repo", str(r),
+                                                 "--modid", "examplemod", "--gatec", "launch", "--kit-version", "7",
+                                                 "--kit-sha", "b" * 64], capture_output=True, text=True,
+                                                encoding="utf-8", env=env_)
+            first, again = commit(), commit()
+            head_ = lambda r=r: g("rev-list", "--count", "HEAD").stdout.strip()
+            ok &= want(f"commit: a re-render with nothing to commit succeeds ({case})", first.returncode == 0
+                       and again.returncode == 0 and "unchanged " in again.stdout and head_() == "2",
+                       "two runs, one commit, the second 'unchanged'", (first.returncode, again.returncode,
+                                                                         again.stdout[-200:], again.stderr[-200:], head_()))
+            g("reset", "-q", "--hard", "HEAD~1")
             (r / RELEASE_GATE_FILE).write_text(json.dumps({"schema": 1, "script": "../gate.py"}), encoding="utf-8")
             refused = run("--print")
             ok &= want(f"gate: main() refuses a bad file ({case})", refused.returncode != 0 and RELEASE_GATE_FILE in refused.stderr
@@ -3406,6 +3420,10 @@ def main():
     if a.no_commit:
         print(f"wrote {f}"); return 0
     git(repo, "add", wfile)
+    if git(repo, "diff", "--cached", "--quiet", "--", wfile).returncode == 0:
+        # a re-render identical to the committed workflow: nothing to commit, and that is success (a re-run of a
+        # step whose outputs are already committed must not fail on git's "nothing to commit")
+        print(f"unchanged {wfile} on {branch}"); return 0
     msg = (f"CI: build, gate and release {'this port' if not name else name} ({values['TARGET']})\n\n"
            "Runs the author's own Gradle build, then the gates the port was held to -- mixin-config\n"
            "integrity, a headless server running GameTests, and a real client under Xvfb -- with no\n"
