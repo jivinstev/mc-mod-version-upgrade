@@ -2554,6 +2554,7 @@ def t_bump(st, it, log):
                      + "".join(f"- {k}\n" for k in kept)
                      + "\nOnly the version lines change. Opened and merged by the keep-current round once CI is green; "
                      "the head then takes this merge.")})["number"]
+    no_ci = ""
     if pr_ci_expected(d, up):
         ok, text = wait_runs(slug, sha, log, event="pull_request")
         if not ok:
@@ -2568,11 +2569,12 @@ def t_bump(st, it, log):
         pr_ = gh(f"repos/{slug}/pulls/{n}")
         if isinstance(pr_, dict) and pr_.get("mergeable") is False:
             raise StepError(f"the version PR #{n} cannot be merged ({pr_.get('mergeable_state')}): not merged")
-        say_to(log)(f"round: bump: no workflow on {ub} runs on pull_request: #{n} merged without waiting for CI")
+        no_ci = f" (no workflow on {ub} runs on pull_request: merged without waiting for CI)"
+        say_to(log)(f"round: bump: #{n}{no_ci}")
     m = gh(f"repos/{slug}/pulls/{n}/merge", "PUT", {"merge_method": "merge", "sha": sha})
     if not m.get("sha"):
         raise StepError(f"the version PR #{n} was not merged: {m}")
-    return f"#{n} merged ({m['sha'][:12]}): {ub} moves {said}", dict({"pr": n, "merge_sha": m["sha"]},
+    return f"#{n} merged ({m['sha'][:12]}): {ub} moves {said}{no_ci}", dict({"pr": n, "merge_sha": m["sha"]},
                                                                       **({"version": to} if to else {"versions": versions}))
 
 

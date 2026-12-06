@@ -170,7 +170,8 @@ def mod_workflows(api, slug):
         rows = (api(f"/repos/{slug}/actions/workflows?per_page=100") or {}).get("workflows") or []
     except Exception:       # noqa: BLE001 -- unreadable: the one-mod default, as before
         return [("", PORT_CI)]
-    names = sorted({pathlib.PurePosixPath(r.get("path") or "").name for r in rows if isinstance(r, dict)})
+    names = sorted({pathlib.PurePosixPath(r.get("path") or "").name for r in rows
+                    if isinstance(r, dict) and r.get("state") != "deleted"})       # a removed file is listed too
     mods = [(n[len("port-ci-"):-len(".yml")], n) for n in names if re.fullmatch(r"port-ci-[\w.-]+\.yml", n)]
     return mods if mods and PORT_CI not in names else [("", PORT_CI)]
 
@@ -191,13 +192,17 @@ def select_tag(releases, version, mod=""):
     return t, None
 
 
-def round_versions(releases, comments, since):
-    """The Minecraft versions of the pre-releases the round cut: published since the plan issue opened, or named by
-    a comment on it (the closing comment lists them)."""
+def round_tags(releases, comments, since):
+    """The pre-release tags the round cut: published since the plan issue opened, or named by a comment on it (the
+    closing comment lists them)."""
     pre = {r["tag_name"]: r for r in releases if r.get("prerelease") and not r.get("draft") and tag_mc(r.get("tag_name"))[0]}
     named = {w for c in comments for w in TAG_WORD.findall(c.get("body") or "")}
-    vs = {tag_mc(t)[0] for t, r in pre.items() if (r.get("created_at") or "") >= (since or "") or t in named}
-    return sorted(vs, key=mc_key)
+    return {t for t, r in pre.items() if (r.get("created_at") or "") >= (since or "") or t in named}
+
+
+def round_versions(releases, comments, since):
+    """The Minecraft versions of the pre-releases the round cut (round_tags)."""
+    return sorted({tag_mc(t)[0] for t in round_tags(releases, comments, since)}, key=mc_key)
 
 
 def branch_for(version, head):
@@ -299,10 +304,11 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
                 "this plan has no `\"playtest_gate\": true` to read their record from. Promote what you played with "
                 f"{USAGE}."), 0
     releases = k.gh_pages(f"/repos/{slug}/releases", api)
-    asked = versions
+    asked, cut = versions, None
     if not asked:
         comments = k.gh_pages(f"/repos/{slug}/issues/{issue['number']}/comments", api)
         asked = round_versions(releases, comments, issue.get("created_at") or "")
+        cut = round_tags(releases, comments, issue.get("created_at") or "")
         if not asked:
             return (f"Nothing was promoted: no pre-release was published since this plan opened and no comment here "
                     f"names one. Name the versions: `/promote 1.21.8 26.3`."), 0
@@ -312,6 +318,12 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
     for v in asked:
         for mname, wf in wfs:
             label = f"{v} ({mname})" if mname else v
+            if cut is not None and mname and not any(tag_mc(t)[0] == v and re.match(re.escape(mname) + r"-[0-9]", t)
+                                                     for t in cut):
+                # a bare /promote is "every pre-release the round cut": a mod the round did not cut at v keeps its
+                # older pre-release unpromoted (#411 review: it would have promoted a build nobody played this round)
+                lines.append(f"- {label}: nothing this round cut")
+                continue
             tag, why = select_tag(releases, v, mname)
             if not tag:
                 lines.append(f"- {label}: not promoted: {why}")
@@ -527,6 +539,16 @@ def self_check():
                              ("port-ci-zeta.yml", "zeta-2.0-mc1.21.8")]
            and "26.3 (zeta): not promoted" in reply and "1.21.8 (alpha)" in reply,
            f"several mods: each mod's tag on its own workflow: {d} {reply}")
+    # #411 review: a bare /promote takes only what the round cut, per mod -- zeta's older, never-promoted pre-release
+    # at the same version stays as it is
+    plan_open = plan.get("created_at") or ""
+    old_z = R("zeta-2.0-mc1.21.8", "2000-01-01T00:00:00Z")
+    new_a = R("alpha-1.1-mc1.21.8", "2099-01-01T00:00:00Z")
+    api, log = fake([old_z, new_a], workflows=["port-ci-alpha.yml", "port-ci-zeta.yml"])
+    reply, rc = handle(ev("/promote"), cfg, "o/lib", api, k, sleep=lambda s: None)
+    d = [x[2]["inputs"]["promote"] for x in log if x[1].endswith("/dispatches")]
+    expect(rc == 0 and d == ["alpha-1.1-mc1.21.8"] and "1.21.8 (zeta): nothing this round cut" in reply,
+           f"bare /promote, several mods: only what the round cut: {d} {reply} (plan opened {plan_open})")
     api, log = fake(rel, workflows=["port-ci.yml", "port-ci-kit-release.yml"])
     handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None)
     expect([x[1].split("/")[-2] for x in log if x[1].endswith("/dispatches")] == ["port-ci.yml"],
