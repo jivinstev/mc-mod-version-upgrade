@@ -6,7 +6,10 @@
     python3 tools/playtest-lint.py --self-check
 
 The grammar (one line at a time; blank lines and '# comments' are ignored):
-    <command>                      a Minecraft command, run as the player (a leading '/' is accepted); fails the step on failure
+    <command>                      a Minecraft command, run as the player (a leading '/' is accepted); fails the step on failure;
+                                   a 1.21 gamerule name (randomTickSpeed) the server refuses is retried under its 26.x id
+                                   (minecraft:random_tick_speed; the runner's RENAMED_GAMERULES), and a 1.21 name that
+                                   table lacks is a lint problem (it fails on 26.x)
     @assert <command>              the command must succeed (e.g. execute if entity @e[type=...])
     @intent <text>                 the script's intent (in the header) or the step's (inside a step)
     @step <name>                   starts a step; lines before the first @step form step "main"
@@ -56,6 +59,31 @@ NUM = re.compile(r"-?\d+(?:\.\d+)?")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\{it\}")   # {it}: @repeat each
 
 
+RUNNER = pathlib.Path(__file__).resolve().parent.parent / \
+    "templates/smoke-harness/src/main/java/com/forgeupgrade/smokeharness/PlaytestRunner.java"
+_RENAMED = []
+
+
+def renamed_gamerules():
+    """{1.21 gamerule name: its 1.21.11/26.x id}: the runner's own RENAMED_GAMERULES (PlaytestRunner.java), so the linter
+    and the runner never disagree. A command naming a 1.21 rule is retried under its new id when the server refuses."""
+    if not _RENAMED:
+        text = RUNNER.read_text(encoding="utf-8") if RUNNER.is_file() else ""
+        _RENAMED.append(dict(re.findall(r'Map\.entry\("(\w+)", "(\w+)"\)', text.split("RENAMED_GAMERULES", 1)[-1]
+                                       .split(";", 1)[0])))
+    return _RENAMED[0]
+
+
+def gamerule_problem(cmd):
+    """A gamerule a script sets that cannot run on every carrier version: a 1.21 camelCase name the runner has no 26.x
+    id for (26.x refuses every camelCase name: `Incorrect argument for command`, #396), or None."""
+    m = re.match(r"/?gamerule\s+([A-Za-z_:]+)", cmd)
+    if not m or not re.fullmatch(r"[a-z]+[A-Z]\w*", m.group(1)) or m.group(1) in renamed_gamerules():
+        return None
+    return (f"gamerule {m.group(1)}: no 26.x id the runner can retry it as (RENAMED_GAMERULES in PlaytestRunner.java); "
+            f"26.x refuses it, so on 26.x this line fails -- use another rule, or add its 26.x id to that table")
+
+
 def _coord(s):
     return bool(NUM.fullmatch(s[1:]) if s.startswith("~") and len(s) > 1 else s == "~" or NUM.fullmatch(s))
 
@@ -84,6 +112,9 @@ def lint(text):
                 steps.append("main"); in_step = True
             if t in ("/", ""):
                 probs.append((no, "an empty command"))
+            g = gamerule_problem(t)
+            if g:
+                probs.append((no, g))
             n += 1
             continue
         d, _, arg = t.partition(" ")
@@ -258,6 +289,14 @@ def self_check():
                       ("@step a\n@fight @e within 10t", "at least 1s")):
         p, _ = lint(bad)
         expect(any(want in m for _, m in p), f"{bad!r} -> a problem containing {want!r}: {p}")
+    # #396: a 1.21 gamerule name runs on 26.x only through the runner's table; one it lacks is refused here
+    rn = renamed_gamerules()
+    expect(rn.get("randomTickSpeed") == "random_tick_speed" and rn.get("doImmediateRespawn") == "immediate_respawn"
+           and rn.get("disableRaids") == "raids" and len(rn) >= 50, f"the runner's gamerule table is read: {len(rn)}")
+    p, _ = lint("@step a\ngamerule randomTickSpeed 400\n/gamerule doDaylightCycle false\ngamerule minecraft:random_tick_speed 3")
+    expect(p == [], f"gamerules the runner maps, and a 26.x id, are clean: {p}")
+    p, _ = lint("@step a\ngamerule doFireTick false")
+    expect(len(p) == 1 and "no 26.x id" in p[0][1] and p[0][0] == 2, f"a 1.21 gamerule with no 26.x id is named: {p}")
     p, s = lint("say hi\n@expect chat hi")
     expect(p == [] and s["steps"] == ["main"], "lines before any @step form step 'main'")
     p, _ = lint("@step a\n@wait 5x")

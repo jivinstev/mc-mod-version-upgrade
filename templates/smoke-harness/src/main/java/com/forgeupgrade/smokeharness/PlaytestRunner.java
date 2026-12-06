@@ -399,21 +399,65 @@ final class PlaytestRunner {
         }
     }
 
-    /** Game rules 1.21.11 renamed (ids read from 26.3's GameRules): a script written with the old name runs on every
-     *  version -- the old name is tried first, and only when the server rejects it is the new id tried. */
+    /** Every 1.21 gamerule name and the id 1.21.11/26.x gave the same rule (read from the 26.3 server's GameRules; the
+     *  1.21.10 names from its GameRules class). A command naming the old one is retried under the new id when it fails,
+     *  so one script runs on every carrier version. doFireTick and allowFireTicksAwayFromPlayer have none: 26.x replaced
+     *  them with a number (fire_spread_radius_around_player). tools/playtest-lint.py reads this table. */
     static final Map<String, String> RENAMED_GAMERULES = Map.ofEntries(
-        Map.entry("doDaylightCycle", "advance_time"), Map.entry("doWeatherCycle", "advance_weather"),
-        Map.entry("doMobSpawning", "spawn_mobs"), Map.entry("doImmediateRespawn", "immediate_respawn"),
-        Map.entry("keepInventory", "keep_inventory"), Map.entry("mobGriefing", "mob_griefing"),
-        Map.entry("doMobLoot", "mob_drops"), Map.entry("doTileDrops", "block_drops"), Map.entry("doEntityDrops", "entity_drops"),
-        Map.entry("doPatrolSpawning", "spawn_patrols"), Map.entry("doInsomnia", "spawn_phantoms"),
-        Map.entry("doTraderSpawning", "spawn_wandering_traders"), Map.entry("doWardenSpawning", "spawn_wardens"));
+        Map.entry("mobGriefing", "mob_griefing"), Map.entry("keepInventory", "keep_inventory"),
+        Map.entry("doMobSpawning", "spawn_mobs"), Map.entry("doMobLoot", "mob_drops"),
+        Map.entry("projectilesCanBreakBlocks", "projectiles_can_break_blocks"),
+        Map.entry("doTileDrops", "block_drops"), Map.entry("doEntityDrops", "entity_drops"),
+        Map.entry("commandBlockOutput", "command_block_output"),
+        Map.entry("naturalRegeneration", "natural_health_regeneration"),
+        Map.entry("doDaylightCycle", "advance_time"), Map.entry("logAdminCommands", "log_admin_commands"),
+        Map.entry("showDeathMessages", "show_death_messages"), Map.entry("randomTickSpeed", "random_tick_speed"),
+        Map.entry("sendCommandFeedback", "send_command_feedback"),
+        Map.entry("reducedDebugInfo", "reduced_debug_info"),
+        Map.entry("spectatorsGenerateChunks", "spectators_generate_chunks"),
+        Map.entry("spawnRadius", "respawn_radius"), Map.entry("disablePlayerMovementCheck", "player_movement_check"),
+        Map.entry("disableElytraMovementCheck", "elytra_movement_check"),
+        Map.entry("maxEntityCramming", "max_entity_cramming"), Map.entry("doWeatherCycle", "advance_weather"),
+        Map.entry("doLimitedCrafting", "limited_crafting"),
+        Map.entry("maxCommandChainLength", "max_command_sequence_length"),
+        Map.entry("maxCommandForkCount", "max_command_forks"),
+        Map.entry("commandModificationBlockLimit", "max_block_modifications"),
+        Map.entry("announceAdvancements", "show_advancement_messages"), Map.entry("disableRaids", "raids"),
+        Map.entry("doInsomnia", "spawn_phantoms"), Map.entry("doImmediateRespawn", "immediate_respawn"),
+        Map.entry("playersNetherPortalDefaultDelay", "players_nether_portal_default_delay"),
+        Map.entry("playersNetherPortalCreativeDelay", "players_nether_portal_creative_delay"),
+        Map.entry("drowningDamage", "drowning_damage"), Map.entry("fallDamage", "fall_damage"),
+        Map.entry("fireDamage", "fire_damage"), Map.entry("freezeDamage", "freeze_damage"),
+        Map.entry("doPatrolSpawning", "spawn_patrols"), Map.entry("doTraderSpawning", "spawn_wandering_traders"),
+        Map.entry("doWardenSpawning", "spawn_wardens"), Map.entry("forgiveDeadPlayers", "forgive_dead_players"),
+        Map.entry("universalAnger", "universal_anger"),
+        Map.entry("playersSleepingPercentage", "players_sleeping_percentage"),
+        Map.entry("blockExplosionDropDecay", "block_explosion_drop_decay"),
+        Map.entry("mobExplosionDropDecay", "mob_explosion_drop_decay"),
+        Map.entry("tntExplosionDropDecay", "tnt_explosion_drop_decay"),
+        Map.entry("snowAccumulationHeight", "max_snow_accumulation_height"),
+        Map.entry("waterSourceConversion", "water_source_conversion"),
+        Map.entry("lavaSourceConversion", "lava_source_conversion"),
+        Map.entry("globalSoundEvents", "global_sound_events"), Map.entry("doVinesSpread", "spread_vines"),
+        Map.entry("enderPearlsVanishOnDeath", "ender_pearls_vanish_on_death"),
+        Map.entry("minecartMaxSpeed", "max_minecart_speed"), Map.entry("tntExplodes", "tnt_explodes"),
+        Map.entry("locatorBar", "locator_bar"),
+        Map.entry("allowEnteringNetherUsingPortals", "allow_entering_nether_using_portals"),
+        Map.entry("spawnMonsters", "spawn_monsters"), Map.entry("commandBlocksEnabled", "command_blocks_work"),
+        Map.entry("spawnerBlocksEnabled", "spawner_blocks_work"));
+
+    /** The renamed rules whose meaning turned around (disableRaids true is raids false): the value is flipped. */
+    static final java.util.Set<String> INVERTED_GAMERULES = java.util.Set.of("disableRaids", "disablePlayerMovementCheck",
+        "disableElytraMovementCheck");
 
     /** The same gamerule command under the rule's newer id, or null when it names no renamed rule. */
     static String renamedGamerule(String cmd) {
         String[] t = cmd.trim().split("\\s+", 3);
         if (t.length < 2 || !t[0].equals("gamerule") || !RENAMED_GAMERULES.containsKey(t[1])) return null;
-        return "gamerule minecraft:" + RENAMED_GAMERULES.get(t[1]) + (t.length > 2 ? " " + t[2] : "");
+        String v = t.length > 2 ? t[2] : null;
+        if (v != null && INVERTED_GAMERULES.contains(t[1]) && (v.equals("true") || v.equals("false")))
+            v = v.equals("true") ? "false" : "true";
+        return "gamerule minecraft:" + RENAMED_GAMERULES.get(t[1]) + (v != null ? " " + v : "");
     }
 
     static final class CommandOp extends Op {
