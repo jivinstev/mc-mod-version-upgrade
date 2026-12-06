@@ -4,7 +4,7 @@
 
     python3 tools/promotion-review.py pack  --shards DIR --tag TAG --out ZIP [--run-url URL]
     python3 tools/promotion-review.py build --out DIR (--repo OWNER/REPO --tag TAG ... | --zip ZIP ...)
-                                            [--known-good TAG|ZIP] [--notes FILE]
+                                            [--known-good TAG|ZIP] [--notes FILE] [--single-file [--max-width PX]]
     python3 tools/promotion-review.py --self-check
 
 `pack` runs in playtest-ci's record job (templates/playtest-ci.yml). It reads the shards a run downloaded (each a
@@ -23,6 +23,9 @@ per version: the tag in gate-data's playtest/known-good/<mod>.json (a playtest-c
 verdict: a shot missing on a rung, a dark or flat frame, missing-texture magenta, a large tile difference from the
 known good (it is a number to look at: weather, mobs and anything a model made move between runs), and a playtest
 that failed. --notes FILE ({"<playtest>/<shot>": "note", ...}) adds the reviewer's words under a row.
+--single-file writes index.html alone, every image inside it as a data: URI (no img/ folder), so the page can be
+shared or published as one file: each frame scaled down to --max-width (default 480 px) as a JPEG when Pillow is
+importable, else embedded as it is; a frame is then not a link to a larger copy.
 
 Standard library only; Pillow is used when importable (in CI) to make the frames small JPEGs and to measure them fast.
 """
@@ -345,17 +348,43 @@ def page(title, cols, groups, notes):
                 fl = "".join(f"<div class='flag{' bad' if f.startswith(('dark', 'flat', 'magenta', 'missing', 'its step')) else ''}'>⚑ {e(f)}</div>"
                              for f in c.get("flags") or [])
                 d = f" · Δ {c['delta']}" if c.get("delta") is not None else ""
+                img = f"<img loading='lazy' src='{e(c['src'])}' alt='{e(r['key'])} on {e(c['col'])}'>"
                 body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])} <span class='muted'>"
-                            f"{e(step)}{d}</span></div><a href='{e(c['src'])}'><img loading='lazy' src='{e(c['src'])}'"
-                            f" alt='{e(r['key'])} on {e(c['col'])}'></a>{fl}</div>")
+                            f"{e(step)}{d}</span></div>"
+                            + (img if c.get("inline") else f"<a href='{e(c['src'])}'>{img}</a>") + f"{fl}</div>")
             body.append("</div></div>")
     return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width,initial-scale=1'><title>{e(title)}</title><style>{CSS}</style></head>"
             f"<body>{''.join(body)}</body></html>\n")
 
 
-def build(out, cols_zips, notes=None, title=None):
-    """cols_zips: [(column name, zip path or None)], the known good first when there is one."""
+SINGLE_FILE_WIDTH = 480
+
+
+def inline_image(data, name, max_width=SINGLE_FILE_WIDTH):
+    """A frame as a data: URI for --single-file: scaled down to max_width (a JPEG, quality 70) when Pillow is
+    importable, else as it is."""
+    import base64
+    mime = "image/png" if name.lower().endswith(".png") else "image/jpeg"
+    Image = None
+    if not os.environ.get("PROMOTION_REVIEW_NO_PIL"):
+        try:
+            from PIL import Image  # optional: present in CI
+        except ImportError:
+            Image = None
+    if Image is not None:
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        if im.width > max_width:
+            im = im.resize((max_width, max(1, round(im.height * max_width / im.width))))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=70, optimize=True)
+        data, mime = buf.getvalue(), "image/jpeg"
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+def build(out, cols_zips, notes=None, title=None, single_file=False, max_width=SINGLE_FILE_WIDTH):
+    """cols_zips: [(column name, zip path or None)], the known good first when there is one. single_file: every image
+    inside index.html (inline_image), no img/ folder."""
     out = pathlib.Path(out)
     out.mkdir(parents=True, exist_ok=True)
     cols, zips = [], {}
@@ -372,10 +401,14 @@ def build(out, cols_zips, notes=None, title=None):
             for c in r["cells"]:
                 if c["state"] != "shot":
                     continue
+                data = zips[c["col"]].read(c["shot"]["file"])
+                if single_file:
+                    c["src"], c["inline"] = inline_image(data, c["shot"]["file"], max_width), True
+                    continue
                 safe = re.sub(r"[^A-Za-z0-9_.-]", "_", c["col"])
                 dest = f"img/{safe}/{c['shot']['file'][4:]}"
                 (out / dest).parent.mkdir(parents=True, exist_ok=True)
-                (out / dest).write_bytes(zips[c["col"]].read(c["shot"]["file"]))
+                (out / dest).write_bytes(data)
                 c["src"] = dest
     notes = notes or {}
     mods = sorted({m["mod"] for _, m in cols if m})
@@ -384,7 +417,8 @@ def build(out, cols_zips, notes=None, title=None):
     review = {"schema": SCHEMA, "title": title,
               "columns": [{"name": n, "tag": m["tag"] if m else None, "run": m.get("run") if m else None}
                           for n, m in cols],
-              "flagged": [{"key": r["key"], "cells": [{"col": c["col"], "flags": c["flags"], "src": c.get("src")}
+              "flagged": [{"key": r["key"], "cells": [{"col": c["col"], "flags": c["flags"],
+                                                       "src": None if c.get("inline") else c.get("src")}
                                                       for c in r["cells"] if c.get("flags")]}
                           for g in groups for r in g["rows"] if any(c.get("flags") for c in r["cells"])],
               "shots": sum(len(g["rows"]) for g in groups)}
@@ -417,11 +451,12 @@ def cmd_build(a):
                       f"every frame shows as new")
             for t in a.tag:
                 cols.append((tag_parts(t)[2], fetch_zip(a.repo, t, tmp)))
-        review = build(a.out, cols, notes, a.title)
+        review = build(a.out, cols, notes, a.title, single_file=a.single_file, max_width=a.max_width)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    size = (pathlib.Path(a.out) / "index.html").stat().st_size
     print(f"promotion-review: {a.out}/index.html: {review['shots']} shot(s), {len(review['flagged'])} flagged"
-          f" (review.json lists them)")
+          f" (review.json lists them)" + (f"; one file, {size // 1024} KiB" if a.single_file else ""))
     return 0
 
 
@@ -514,6 +549,24 @@ def self_check():
                and "prefers-color-scheme" in h and "viewport" in h, "the page: notes, an empty rung, dark mode, phone")
         expect(all((td / "page" / c["src"]).is_file() for f in rev["flagged"] for c in f["cells"] if c.get("src")),
                "every flagged cell's image is on disk beside the page")
+        one = build(td / "page-one", [("known good", td / "kg.zip"), ("1.21.8", td / "r1.zip")], single_file=True)
+        h1 = (td / "page-one" / "index.html").read_text(encoding="utf-8")
+        expect(not (td / "page-one" / "img").exists() and "src='data:image/" in h1 and "src='img/" not in h1
+               and "<a href='data:" not in h1 and h1.count("src='data:image/") == 8
+               and all(c["src"] is None for f in one["flagged"] for c in f["cells"]),
+               "--single-file: every image inside index.html, no img/, no link to a copy, review.json without data")
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None
+        if Image is not None:       # with Pillow (CI), a wide frame is scaled down to --max-width as a JPEG
+            import base64
+            buf = io.BytesIO()
+            Image.new("RGB", (1920, 1080), (90, 140, 230)).save(buf, "PNG")
+            uri = inline_image(buf.getvalue(), "x.png", 480)
+            small = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
+            expect(uri.startswith("data:image/jpeg;base64,") and small.size == (480, 270),
+                   f"--single-file: a 1920x1080 frame becomes a 480x270 JPEG: {small.size}")
         os.environ["PROMOTION_REVIEW_NO_PIL"] = "1"
         try:
             plain = pack(_fake_run(td / "d", "examplemod-1.0.0-mc1.21.8", {"1-arrive": [("arrived", sky)]}),
@@ -548,6 +601,8 @@ def main(argv=None):
     s.add_argument("--known-good", help="the known good's tag (or zip, with --zip); default: gate-data's pointer")
     s.add_argument("--notes", help='JSON {"<playtest>/<shot>": "note"}: the reviewer\'s words under a row')
     s.add_argument("--title")
+    s.add_argument("--single-file", action="store_true", help="every image inside index.html (data: URIs), no img/")
+    s.add_argument("--max-width", type=int, default=SINGLE_FILE_WIDTH, help="--single-file: frames scaled to this width")
     a = ap.parse_args(argv)
     try:
         return {"pack": cmd_pack, "build": cmd_build}[a.cmd](a)
