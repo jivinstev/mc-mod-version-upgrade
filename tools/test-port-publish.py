@@ -347,6 +347,28 @@ def templated_toml():
                f"a templated mods.toml is read with gradle.properties' values: {got}")
 
 
+def auto_off():
+    """#382: with auto off, a promote run's publish (not manual) is a notice and exit 0, calling nothing; the manual
+    dispatch still publishes."""
+    pp = load("ppa")
+    with tempfile.TemporaryDirectory() as t:
+        d = pathlib.Path(t)
+        make_config(d, {"auto": False})
+        os.environ.update({"GITHUB_REPOSITORY": "o/m", "MODRINTH_TOKEN": "t", "CURSEFORGE_TOKEN": "t"})
+        calls, _up = fakes(pp, release(["m-2_mr.jar", "m-2_cf.jar"]),
+                           lambda repo, *a: R(0, "neoforge-1.21.1\n") if a[:2] == ("rev-parse", "--abbrev-ref") else R(0))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pp.publish(d, "m-2-mc1.21.1", manual=False)
+        expect(rc == 0 and "not published: auto is off" in buf.getvalue() and not calls,
+               f"auto off: a promote run's publish is a notice, exit 0, nothing called: {rc} {buf.getvalue()} {calls}")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pp.publish(d, "m-2-mc1.21.1", manual=True)
+        expect(rc == 0 and any(c[0] == "modrinth" for c in calls) and "auto is off" not in buf.getvalue(),
+               f"auto off: the manual dispatch still publishes: {rc} {buf.getvalue()[-400:]}")
+
+
 def main():
     global ok
     if "--regen" in sys.argv:
@@ -358,6 +380,7 @@ def main():
     want = GOLDEN.read_text(encoding="utf-8")
     expect(got == want, "single-version publish output/API calls differ from tools/golden/port-publish-single-version.txt")
     per_platform()
+    auto_off()
     owned_repo()
     templated_toml()
     print("test-port-publish:", "OK" if ok else "FAIL")
