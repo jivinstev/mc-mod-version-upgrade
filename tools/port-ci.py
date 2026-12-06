@@ -1197,8 +1197,10 @@ def branch_for(tag):
     return f"neoforge-{m['mc']}{m['suffix'] or ''}"
 
 
-def promote_dispatch(fork, tag, who, notes="", branch=None):
-    """The workflow dispatch that promotes `tag`: (ref, inputs). Refuses what the workflow would refuse, earlier."""
+def promote_dispatch(fork, tag, who, notes="", branch=None, accepted_by="played"):
+    """The workflow dispatch that promotes `tag`: (ref, inputs). Refuses what the workflow would refuse, earlier.
+    accepted_by "verified" (#382: an automated suite the maintainer authorized, named with its run in notes) is sent
+    only when given, so a workflow rendered before that input still takes a played promotion."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", fork or ""):
         raise SystemExit(f"--fork must be owner/repo, got {fork!r}")
     if not who or not LOGIN.fullmatch(who):
@@ -1206,7 +1208,14 @@ def promote_dispatch(fork, tag, who, notes="", branch=None):
                          "records who did, and nothing promotes without one")
     if "\n" in notes:
         raise SystemExit("--notes is one line")
-    return branch or branch_for(tag), {"promote": tag, "played_by": who, "played_notes": notes}
+    if accepted_by not in ("played", "verified"):
+        raise SystemExit("--accepted-by is played or verified")
+    if accepted_by == "verified" and not notes.strip():
+        raise SystemExit("--accepted-by verified needs --notes naming the suite that verified the build and its run")
+    inputs = {"promote": tag, "played_by": who, "played_notes": notes}
+    if accepted_by == "verified":
+        inputs["accepted_by"] = "verified"
+    return branch or branch_for(tag), inputs
 
 
 PIN_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/releases/download/([^/\"'\s]+)/")
@@ -1310,6 +1319,9 @@ def promote(argv):
     ap = argparse.ArgumentParser(prog="port-ci.py promote", description="promote a played pre-release to a Release")
     ap.add_argument("--fork", required=True); ap.add_argument("--tag", required=True)
     ap.add_argument("--played-by", required=True); ap.add_argument("--notes", default="")
+    ap.add_argument("--accepted-by", default="played", choices=["played", "verified"],
+                    help="verified: accepted by an automated suite the maintainer (--played-by) authorized; --notes "
+                    "names the suite and its run (the release says 'Verified on', not 'Played by')")
     ap.add_argument("--branch"); ap.add_argument("--print", action="store_true")
     ap.add_argument("--repo", help="a local clone of the fork, read when gh is not logged in (default: the current directory)")
     ap.add_argument("--with-dependency", action="append", default=[], metavar="OWNER/REPO",
@@ -1321,7 +1333,7 @@ def promote(argv):
     if a.mod and (not MOD_NAME.fullmatch(a.mod) or not re.match(re.escape(a.mod) + r"-[0-9]", a.tag)):
         sys.exit(f"--mod {a.mod}: {a.tag} is not one of its releases ({a.mod}-<version>-mc<minecraft>)")
     wname = wfile.rsplit("/", 1)[-1]
-    ref, inputs = promote_dispatch(a.fork, a.tag, a.played_by, a.notes, a.branch)
+    ref, inputs = promote_dispatch(a.fork, a.tag, a.played_by, a.notes, a.branch, a.accepted_by)
     import json
     # best effort, never a reason a fork without fork-port pins cannot promote: the workflow is read with gh or from a
     # local clone; when neither can, a note and the dispatch as before
@@ -2207,6 +2219,10 @@ def _without_reuse(wf):
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
     wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
     wf = wf.replace(OVERWRITE_LINES, "")                 # a later change: a re-run job replaces its artifact
+    if "      accepted_by:\n" in wf:                                      # a later change: accepted_by (#382)
+        wf = _cut(wf, "      accepted_by:\n", "      publish:\n")
+        wf = wf.replace("          HOW: ${{ inputs.accepted_by }}\n", "")
+        wf = _cut(wf, '          if os.environ.get("HOW", "played") == "verified":', '          open("notes.md"')
     if "          # publish refuses public notes that link" in wf:      # a later change: promote's note (#395)
         wf = _cut(wf.replace("import datetime, json, os, re, sys", "import datetime, json, os, sys"),
                   "          # publish refuses public notes that link", '          line += (f": {what}."')
@@ -3114,7 +3130,8 @@ def promote_note_check(workflow):
              ("reviewed carrier playtests and https://github.com/o/f/issues/7", False, True),
              ("beat the boss, see [the plan](https://github.com/o/f/issues/7#issuecomment-1)", True, True),
              ("the crash is gone", True, False)]
-    for what, publishes, promotes in cases + [("the crash is gone", False, None)]:
+    for what, publishes, promotes in cases + [("the crash is gone", False, None)] + [(v, True, "verified") for v in
+                                              ("the account suite, run https://github.com/o/f/actions/runs/3", "")]:
         d = pathlib.Path(tempfile.mkdtemp(prefix="promote-note-"))
         try:
             (d / "rel.json").write_text(json.dumps({"isPrerelease": True, "isDraft": False, "body": body,
@@ -3122,12 +3139,22 @@ def promote_note_check(workflow):
             if publishes:
                 (d / ".github").mkdir()
                 (d / ".github/port-publish.json").write_text("{}", encoding="utf-8")
-            env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9")
+            env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9",
+                       HOW="verified" if promotes == "verified" else "played")
             r = subprocess.run([sys.executable, "-c", script], cwd=d, env=env, capture_output=True, text=True, encoding="utf-8")
             notes_md = d / "notes.md"
             got = notes_md.read_text(encoding="utf-8") if notes_md.exists() else None
         finally:
             shutil.rmtree(d, ignore_errors=True)
+        if promotes == "verified":       # #382: accepted by a suite, said so; without notes naming it, refused
+            nt = pub.notes(cfg, "m-2-mc1.21.1", {"body": got or ""}, "o/f") if got else ""
+            ok &= want(f"promote note: accepted_by verified, notes {what!r}",
+                       (r.returncode == 0 and got and "Verified on " in got and f"by {what}; promoted with @someone's "
+                        "authorization" in got and "Played by" not in got and "Verified on" in nt
+                        and "played by a person" not in nt and pub.public_text_problems(nt, cfg["permission"]) == [])
+                       if what else (r.returncode != 0 and got is None and "accepted_by verified" in r.stdout + r.stderr),
+                       "verified line, published as such" if what else "refused", (r.returncode, r.stderr, got, nt if what else ""))
+            continue
         if promotes is None:     # a fork that does not publish: its words are its own, promoted as they are
             ok &= want(f"promote note: a fork that does not publish promotes {what!r}", r.returncode == 0 and got
                        and f": {what}." in got, "promoted", (r.returncode, r.stderr, got))
@@ -3217,6 +3244,12 @@ def self_check():
     ok &= branch_for("x_y-2.0+b3-mc1.21.1-release-r2") == "neoforge-1.21.1-release"
     ok &= promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "beat the boss") == (
         "neoforge-1.21.1", {"promote": "x-1.0-mc1.21.1", "played_by": "some-one", "played_notes": "beat the boss"})
+    ok &= promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "suite run https://r/1", accepted_by="verified")[1] == {
+        "promote": "x-1.0-mc1.21.1", "played_by": "some-one", "played_notes": "suite run https://r/1", "accepted_by": "verified"}
+    try:
+        promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "", accepted_by="verified"); ok = False
+    except SystemExit:
+        pass
     # don't exceed your dependency: the release (a pre-release) may pin a dependency's pre-release -- the workflow
     # renders it like any pin, and nothing on the release side reads the dependency's status -- but promote waits
     # while a pinned dependency is a pre-release, unless the person promotes it alongside (--with-dependency). A fork

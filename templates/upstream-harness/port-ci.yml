@@ -72,6 +72,11 @@ on:
         description: "With promote: optional one line on what was played or tested"
         type: string
         default: ""
+      accepted_by:
+        description: "With promote: played (a person played it) or verified (an automated suite the maintainer authorized; played_notes names it and its run)"
+        type: choice
+        options: [played, verified]
+        default: played
       publish:
         description: "Publish this already-promoted Release to Modrinth/CurseForge (no gates run)"
         type: string
@@ -340,6 +345,7 @@ jobs:
           TAG: ${{ inputs.promote }}
           WHO: ${{ inputs.played_by }}
           WHAT: ${{ inputs.played_notes }}
+          HOW: ${{ inputs.accepted_by }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -381,6 +387,12 @@ jobs:
               sys.exit(f"::error::will not promote {os.environ['TAG']}: played_notes names a defect ('{w.group(0)}'), "
                        "which the public release notes may not; dispatch again with other words. Nothing was changed")
           line += (f": {what}." if what else ".") + f" Promoted to a full Release by [this run]({os.environ['RUN_URL']})."
+          if os.environ.get("HOW", "played") == "verified":
+              # accepted by an automated suite the maintainer authorized, not played (#382): said so, not "Played by"
+              if not what:
+                  sys.exit("::error::accepted_by verified needs played_notes naming the suite and its run")
+              line = (f"Verified on {day} by {what}; promoted with @{os.environ['WHO']}'s authorization by "
+                      f"[this run]({os.environ['RUN_URL']}).")
           open("notes.md", "w").write(r["body"].replace(mark, line))
           PY
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest --notes-file notes.md

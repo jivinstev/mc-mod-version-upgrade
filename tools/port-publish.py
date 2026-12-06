@@ -519,22 +519,26 @@ def notes(cfg, tag, release, repo_slug, is_owned=False):
     work this is. Only differences a player would notice ("differences" in the config) are stated, neutrally.
     An owned repository's notes name the mod and its version, with no original, permission or "unofficial"."""
     body = release.get("body") or ""
-    m = re.search(r"Played by @[^\n]*", body)
+    m = re.search(r"(?:Played by @|Verified on )[^\n]*", body)
     played = played_line(m.group(0)) if m else ""     # a numbered-issue link in it becomes owner/repo#N (#395)
+    # accepted by an automated suite the maintainer authorized (Port CI's accepted_by: verified, #382): the notes say
+    # that, never "played by a person"; a played build's text is unchanged
+    by = ("is accepted before release by a verified suite run the maintainer authorized" if played.startswith("Verified")
+          else "is played by a person before release")
     if is_owned:
         return "\n".join([
             f"{cfg.get('original_name') or cfg.get('modid') or 'This mod'} "
             f"{version_of(tag, tag_prefix(cfg)).split('+')[0]} for NeoForge {minecraft_of(tag)}.", "",
-            f"Every build passes this mod's checks (it builds, loads on a server and in a real client) and is played by "
-            f"a person before release. {played}".strip(), "",
+            f"Every build passes this mod's checks (it builds, loads on a server and in a real client) and {by}. "
+            f"{played}".strip(), "",
             f"Report problems at https://github.com/{repo_slug}/issues."])
     out = [f"**Unofficial community port** of {cfg.get('original_name', 'the original mod')} to NeoForge "
            f"{minecraft_of(tag)}, based on the original's version {version_of(tag, tag_prefix(cfg)).split('+')[0]}.", ""]
     diffs = cfg.get("differences", [])
     if diffs:
         out += ["Differences from the original:", *[f"- {d}" for d in diffs], ""]
-    out += [f"Every build passes this port's checks (it builds, loads on a server and in a real client) and is "
-            f"played by a person before release. {played}".strip(), "",
+    out += [f"Every build passes this port's checks (it builds, loads on a server and in a real client) and "
+            f"{by}. {played}".strip(), "",
             f"Report problems with this port at https://github.com/{repo_slug}/issues, not to the original author.",
             f"Published with the original author's permission: {cfg['permission']}"]
     return "\n".join(out)
