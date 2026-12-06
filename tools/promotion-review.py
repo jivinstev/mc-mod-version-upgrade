@@ -381,9 +381,15 @@ SINGLE_FILE_WIDTH = 480
 
 
 def inline_image(data, name, max_width=SINGLE_FILE_WIDTH):
-    """A frame as a data: URI for --single-file: scaled down to max_width (a JPEG, quality 70) when Pillow is
-    importable, else as it is."""
+    """A frame as a data: URI for --single-file (small_image's bytes)."""
     import base64
+    mime, data = small_image(data, name, max_width)
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+def small_image(data, name, max_width=SINGLE_FILE_WIDTH):
+    """(mime, bytes) of a frame for --single-file: scaled down to max_width (a JPEG, quality 70) when Pillow is
+    importable, else as it is."""
     mime = "image/png" if name.lower().endswith(".png") else "image/jpeg"
     Image = None
     if not os.environ.get("PROMOTION_REVIEW_NO_PIL"):
@@ -398,7 +404,7 @@ def inline_image(data, name, max_width=SINGLE_FILE_WIDTH):
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=70, optimize=True)
         data, mime = buf.getvalue(), "image/jpeg"
-    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+    return mime, data
 
 
 def build(out, cols_zips, notes=None, title=None, single_file=False, max_width=SINGLE_FILE_WIDTH):
@@ -587,12 +593,12 @@ def self_check():
         except ImportError:
             Image = None
         if Image is not None:       # with Pillow (CI), a wide frame is scaled down to --max-width as a JPEG
-            import base64
             buf = io.BytesIO()
             Image.new("RGB", (1920, 1080), (90, 140, 230)).save(buf, "PNG")
-            uri = inline_image(buf.getvalue(), "x.png", 480)
-            small = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
-            expect(uri.startswith("data:image/jpeg;base64,") and small.size == (480, 270),
+            mime, data = small_image(buf.getvalue(), "x.png", 480)
+            small = Image.open(io.BytesIO(data))
+            expect(mime == "image/jpeg" and small.size == (480, 270)
+                   and inline_image(buf.getvalue(), "x.png", 480).startswith("data:image/jpeg;base64,"),
                    f"--single-file: a 1920x1080 frame becomes a 480x270 JPEG: {small.size}")
         os.environ["PROMOTION_REVIEW_NO_PIL"] = "1"
         try:
