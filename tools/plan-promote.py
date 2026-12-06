@@ -26,9 +26,12 @@ played_notes names the plan issue as text (`owner/repo#N`), never as its URL: pu
 numbered issue (port-publish.py public_text_problems), and the note is copied into them, so a URL here made every
 comment promotion fail to publish the release it had just promoted (#395). played_notes() is that text.
 
-Only the first line counts, and only a comment on an issue the plan workflow opened (written by github-actions[bot],
+Only the first non-blank line counts (leading blank lines and spaces are skipped: the workflow's `if` asks only that
+the body contain `/promote`), and only a comment on an issue the plan workflow opened (written by github-actions[bot],
 carrying the plan's marker and data block); any other comment is left alone, silently. Only the plan owner may
-promote: `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
+promote (the comment's author: a comment the owner's account posts through a GitHub App -- `performed_via_github_app`,
+`user.type` User -- is the owner's and promotes, and the reply names the app; an app's own `[bot]` account never
+does): `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
 the default token may not see team membership, and then nobody is let through), else the repository's owner when that
 is a user (known-issues.py resolve_owner, as the plan addresses it). Anyone else gets one reply saying who may
 promote, and nothing is dispatched.
@@ -295,8 +298,10 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
         lines.append(f"- {v}: `{tag}` -> Port CI promote on `{br}`: "
                      + (link or f"https://github.com/{slug}/actions/workflows/{PORT_CI} (its newest run)"))
     others = [f["repo"] for f in (cfg.get("forks") or [])[1:] if f.get("repo")]
-    out = [f"Promote requested by @{login} (" + ("every pre-release this round cut" if not versions else
-                                                  "Minecraft " + ", ".join(versions)) + "):", ""] + lines
+    app = (comment.get("performed_via_github_app") or {}).get("name") or ""
+    out = [f"Promote requested by @{login}" + (f" (posted through {app})" if app else "") + " ("
+           + ("every pre-release this round cut" if not versions else "Minecraft " + ", ".join(versions)) + "):",
+           ""] + lines
     out += ["", "Port CI's promote job checks each tag again (a pre-release it published from that branch), makes it a "
                 "full Release recording who played it, and, where the fork publishes, uploads it to Modrinth and "
                 "CurseForge in the same run."]
@@ -452,6 +457,20 @@ def self_check():
                                      "played_notes": "promoted from o/lib#7"}
            and "`examplemod-1.0.1-mc1.21.8-r2` -> Port CI promote on `neoforge-1.21.8`: https://github.com/o/lib/actions/runs/neoforge-1.21.8" in reply
            and "26.3: not promoted" in reply and "o/dep" in reply, f"owner, two versions: one dispatched, one refused: {rc} {reply} {d}")
+    # #395: the owner's comment posted through a GitHub App, its body starting with a blank line, promotes
+    api, log = fake(rel)
+    via = ev("\r\n  /promote 1.21.8\nplayed both")
+    via["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
+    reply, rc = handle(via, cfg, "o/lib", api, k, sleep=lambda s: None)
+    d = [x for x in log if x[1].endswith("/dispatches")]
+    expect(rc == 0 and len(d) == 1 and d[0][2]["inputs"]["promote"] == "examplemod-1.0.1-mc1.21.8-r2"
+           and reply.startswith("Promote requested by @someone (posted through Some App)"),
+           f"the owner's comment through an app, after a blank line, promotes and says so: {rc} {reply} {d}")
+    api, log = fake(rel)
+    bot = ev("/promote 1.21.8", login="some-app[bot]")
+    bot["comment"]["user"]["type"] = "Bot"
+    bot["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
+    expect(handle(bot, cfg, "o/lib", api, k) == (None, 0) and not log, "an app's own account never promotes")
     api, log = fake(rel)
     reply, rc = handle(ev("/promote 26.3", login="writer"), cfg, "o/lib", api, k)
     expect(reply.startswith("Only @someone") and not [x for x in log if x[0] == "POST"],
