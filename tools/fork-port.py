@@ -841,6 +841,11 @@ def layer_geckolib_assets(repo, tdir, target):
 
 
 CLIENT_WIDEN = re.compile(r"\b(?:Player|Level)\s+\w+\s*=\s*(?:net\.minecraft\.client\.)?Minecraft\.getInstance\(\)\.(?:player|level)\s*;")
+# a renderer registered from a common class: the provider lambda's `new SomeRenderer(...)` is checked against the
+# provider's return type when the class is verified, which loads the renderer and its client superclass (CATALOG M52)
+RENDERER_REG = re.compile(r"\b(?:EntityRenderers|BlockEntityRenderers)\.register\s*\(")
+CLIENT_IMPORT = re.compile(r"^\s*import\s+net\.minecraft\.client\.(?:[\w]+\.)*([A-Z]\w*)\s*;", re.M)
+METHOD_SIG = re.compile(r"\b\w+\s*\(([^()]*)\)\s*(?:throws\s+[\w.,\s]+)?\{")
 CLASS_ONLYIN = re.compile(r"@OnlyIn\(\s*(?:Dist\.)?CLIENT\s*\)\s*(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public\s+|final\s+|abstract\s+)*"
                           r"(?:class|interface|enum|record)\b")
 
@@ -903,28 +908,59 @@ def mixin_declarations(repo):
     return found
 
 
-def client_refs_in_common(repo, prepared):
-    """From 1.21.6 strip_onlyin removes @OnlyIn, so a former @OnlyIn(CLIENT) method of a COMMON class is verified on a
-    dedicated server, and `Player p = Minecraft.getInstance().player;` there loads LocalPlayer: NoClassDefFoundError in
-    RegisterEvent (CATALOG M52). The shared rows route that through ClientRefs, but rows never reach an overlay, and
-    Gate B names one class per run. -> ["<file>:<line>"] for every such assignment outside client code (a path with a
-    `client` segment, or a class the authors marked @OnlyIn(CLIENT) as a whole)."""
-    out = []
+def _common_sources(repo, prepared):
+    """(rel, text) for every prepared source a dedicated server can load: not under a `client` path segment, not a
+    class its authors marked @OnlyIn(CLIENT) as a whole, not registered for the client only, not a mixin into a client
+    class. Comments are blanked."""
     for f in sorted(pathlib.Path(prepared).rglob("*.java")):
         rel = f.relative_to(prepared).as_posix()
         if "/client/" in f"/{rel}":
             continue
         text = blank_comments(f.read_text(encoding="utf-8", errors="replace"))
-        if not CLIENT_WIDEN.search(text):
-            continue
         orig = repo / "src/main/java" / rel
         if orig.is_file() and CLASS_ONLYIN.search(orig.read_text(encoding="utf-8", errors="replace")):
             continue
         if CLIENT_ONLY_CLASS.search(text) or client_mixin(text):
             continue                # registered for the client only, or a mixin into a client class: never on a server
-        out += [f"{rel}:{text.count(chr(10), 0, m.start()) + 1}" for m in CLIENT_WIDEN.finditer(text)]
+        yield rel, text
+
+
+def _line(text, pos):
+    return text.count(chr(10), 0, pos) + 1
+
+
+def client_refs_in_common(repo, prepared):
+    """From 1.21.6 strip_onlyin removes @OnlyIn, so a former @OnlyIn(CLIENT) method of a COMMON class is verified on a
+    dedicated server, and `Player p = Minecraft.getInstance().player;` there loads LocalPlayer: NoClassDefFoundError in
+    RegisterEvent (CATALOG M52). The shared rows route that through ClientRefs, but rows never reach an overlay, and
+    Gate B names one class per run. The same verification loads a renderer registered from a common class
+    (`EntityRenderers.register(T, ctx -> new SomeRenderer(ctx))`: the lambda's result is checked against the provider's
+    return type). -> ["<file>:<line>"] for every such line outside client code (a path with a `client` segment, or a
+    class the authors marked @OnlyIn(CLIENT) as a whole)."""
+    out = []
+    for rel, text in _common_sources(repo, prepared):
+        hits = [m.start() for rx in (CLIENT_WIDEN, RENDERER_REG) for m in rx.finditer(text)]
+        out += [f"{rel}:{_line(text, p)}" for p in sorted(hits)]
     return out
 
+
+def client_params_in_common(repo, prepared):
+    """A method of a COMMON class taking a client type (`void heal(ClientLevel level, ...)`, the type imported from
+    net.minecraft.client): once strip_onlyin removes its @OnlyIn, passing that value where a common type is expected
+    (a `ClientLevel` to a `Level` parameter) loads the client class when the server verifies the class (CATALOG M52).
+    Not every such method does that, so this is a warning; the shipped gate's installed server is the proof.
+    -> ["<file>:<line>: <type>"]"""
+    out = []
+    for rel, text in _common_sources(repo, prepared):
+        types = set(CLIENT_IMPORT.findall(text))
+        if not types:
+            continue
+        typed = re.compile(r"\b(" + "|".join(sorted(map(re.escape, types))) + r")(?:<[^<>]*>)?\s+\w+\s*(?:,|$)")
+        for m in METHOD_SIG.finditer(text):
+            t = typed.search(m.group(1).strip())
+            if t:
+                out.append(f"{rel}:{_line(text, m.start())}: {t.group(1)}")
+    return out
 
 def zero_use_tiers(repo):
     """tools/audit-zero-uses.py over the repo's src/*/java trees (the one implementation the catalogue sweep and
@@ -2478,9 +2514,10 @@ class Run:
             if self.props().get("strip_onlyin") == "true":
                 hits = client_refs_in_common(base, prepared)
                 if hits:
-                    return {"stop": f"{len(hits)} client lookup(s) in common classes will crash a dedicated server once "
+                    return {"stop": f"{len(hits)} client lookup(s) or renderer registration(s) in common classes will crash a dedicated server once "
                                     "@OnlyIn is stripped (CATALOG M52)", "code": 13, "audit": hits, "detail": hits[:6],
-                            "choices": ["call <mv_package>.ClientRefs.player()/level(), or move the lookup into a client-only class"]}
+                            "choices": ["call <mv_package>.ClientRefs.player()/level(), or move the lookup (or the renderer registration) "
+                                        "into a client-only class"]}
             ev = self.audit_event_listeners(folder) if folder else self.audit_event_listeners()
             if ev.get("stop"):
                 return ev
@@ -2490,6 +2527,13 @@ class Run:
                 done["warnings"] = [f"0-use tier (CATALOG 177: breaks on its first hit unless it has no durability "
                                     f"components): {h}" for h in zero]
                 done["done"] += f"; WARNING {len(zero)} 0-use tier(s), CATALOG 177: {', '.join(zero[:4])}"
+            if self.props().get("strip_onlyin") == "true":
+                cp = client_params_in_common(base, prepared)
+                if cp:        # report only: a client-typed parameter crashes a server only when it is widened (M52)
+                    done.setdefault("warnings", []).extend(
+                        f"client-typed parameter in a common class (CATALOG M52: move the method into a client-only "
+                        f"class if it passes the value where a common type is expected): {h}" for h in cp)
+                    done["done"] += f"; WARNING {len(cp)} client-typed parameter(s), CATALOG M52: {', '.join(cp[:4])}"
             handled = zero_use_handled(base)
             if handled:       # not a warning: the mod removes the durability components itself (verify the items)
                 done["done"] += (f"; {len(handled)} 0-use tier(s) handled by a ModifyDefaultComponentsEvent handler "
@@ -3739,6 +3783,23 @@ def self_check():
         hits = client_refs_in_common(repo, repo / "build/mc1.21.8/mv/java")
         expect(hits == ["m/Doc.java:7", "m/EnMixin.java:3", "m/Item.java:3"],
                f"client lookups in common classes (comments and javadoc ignored, a string with /* kept as code): {hits}")
+    # ---- a renderer registered from a common class is a stop; a client-typed parameter there is a warning; client code is neither
+    with tempfile.TemporaryDirectory() as d:
+        repo = pathlib.Path(d); pr = repo / "build/mc1.21.8/mv/java/m"; (pr / "client").mkdir(parents=True)
+        (pr / "Ents.java").write_text("class Ents {\n static void initClient() {\n  EntityRenderers.register(T, c -> new R(c));\n"
+                                      "  BlockEntityRenderers.register(B, c -> new BR(c));\n }\n}\n", encoding="utf-8")
+        (pr / "client/EntsClient.java").write_text("class EntsClient { static void init() { EntityRenderers.register(T, c -> new R(c)); } }\n", encoding="utf-8")
+        (pr / "Block.java").write_text("import net.minecraft.client.multiplayer.ClientLevel;\nimport net.minecraft.world.level.Level;\n"
+                                       "class Block {\n public static void heal(ClientLevel level, Vec3 pos) {\n }\n"
+                                       " void ok(Level level) {\n }\n void two(int a, ClientLevel b) throws IOException {\n }\n}\n", encoding="utf-8")
+        (pr / "client/BlockClient.java").write_text("import net.minecraft.client.multiplayer.ClientLevel;\n"
+                                                    "class BlockClient { static void heal(ClientLevel level) { } }\n", encoding="utf-8")
+        (pr / "Plain.java").write_text("class Plain { void t(Level level) { } }\n", encoding="utf-8")
+        hits = client_refs_in_common(repo, repo / "build/mc1.21.8/mv/java")
+        expect(hits == ["m/Ents.java:3", "m/Ents.java:4"], f"renderer registrations in a common class stop; a client one does not: {hits}")
+        params = client_params_in_common(repo, repo / "build/mc1.21.8/mv/java")
+        expect(params == ["m/Block.java:4: ClientLevel", "m/Block.java:8: ClientLevel"],
+               f"client-typed parameters in a common class are warned (first or later parameter, with throws); a common type and client code are not: {params}")
     # ---- a 0-use tier is reported (CATALOG 177), a real one and a comment are not; report only
     with tempfile.TemporaryDirectory() as d:
         repo = pathlib.Path(d); jt = repo / "src/main/java"; (jt / "com/example/mod").mkdir(parents=True)
