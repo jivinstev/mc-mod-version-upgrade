@@ -532,7 +532,7 @@ def load_plan(a):
 def cmd_run(a):
     script = pathlib.Path(a.script)
     parsed = parse(script.read_text(encoding="utf-8"))
-    bad = [(n, m) for n, m in parsed["problems"] if not m.startswith("no @intent")]   # that one only warns
+    bad = [(n, m) for n, m in parsed["problems"] if not m.startswith(("no @intent", "warning:"))]   # those only warn
     for n, m in parsed["problems"]:
         print(f"{script}:{n}: {m}", file=sys.stderr)
     if bad:
@@ -592,7 +592,7 @@ def cmd_lint(a):
     steps = parsed["steps"]
     print(f"playtest lint: {'FAIL' if parsed['problems'] else 'PASS'} -- {len(steps)} step(s), "
           f"intent: {parsed['intent'] or '(none)'}")
-    return 1 if parsed["problems"] else 0
+    return 1 if [x for x in parsed["problems"] if not x[1].startswith("warning:")] else 0      # a warning only warns
 
 
 def self_check():

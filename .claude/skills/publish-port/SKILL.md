@@ -216,7 +216,7 @@ fix the cause (often a new CurseForge requirement -- the error names it) and dis
 Nothing to do once Part 1 is merged: the `publish` job runs `needs: promote`, in the same run as a
 `port-ci.py promote` -- a release edited with the workflow's own token starts no other workflow, so a separate
 "on release" workflow would never fire for it -- and also on a release promoted by hand in the GitHub UI.
-`"auto": false` in the config turns this off (then only `publish = <tag>` publishes).
+`"auto": false` in the config turns this off (then only `publish = <tag>` publishes; a promote run's publish job ends green with a notice saying so, not a failure).
 
 **keep-current must name ledger columns after release tags.** When its PR is merged and the release run has cut
 the pre-release, rename that reconcile's column (`keep-current/<date>`) to the tag, joined with ` + ` for a shared

@@ -42,6 +42,11 @@ Per-platform jars (both opt-in; without them the workflow is byte-for-byte what 
                                G:A:V), sha256-pinned; one more leg `gates (full, <label>)` runs the build and every
                                gate with it in mavenLocal instead of the default asset.
 
+With --kit-version N (an older kit, to keep a branch on its kit) the kit's own tools are read from its release (sha256
+checked) and the workflow is refused, nothing written, when it passes a kit tool an option that kit does not name
+(kit 64 and --port-ci: every gate red, #396); a kit that cannot be downloaded is a warning. MMVU_KIT_ARGS_CHECK=0 skips
+it (the self-checks' made-up kits).
+
     python3 tools/port-ci.py check --repo <fork checkout> [--kit-version N]
 
 `check` warns -- never blocks, exit 0 -- when the checkout's installed workflow pins a Port CI kit older than the newest
@@ -165,6 +170,96 @@ def probe_newest_kit(repo, floor, get=None, limit=200):
             continue
         best = n
     return best
+
+
+KIT_TOOL = re.compile(r"\.port-tools/tools/([\w.-]+\.py)")
+
+
+def kit_tool_args(workflow):
+    """{kit tool: the `--flags` the workflow passes it}: every command that runs `.port-tools/tools/<tool>.py`, its
+    backslash-continued lines joined, read up to the end of that command (`;`, `&&`, `||`, `|`, a newline)."""
+    text = re.sub(r"\\\n\s*", " ", workflow)
+    out = {}
+    for line in text.splitlines():
+        for m in KIT_TOOL.finditer(line):
+            cmd = re.split(r";|&&|\|\||\|", line[m.end():], maxsplit=1)[0]
+            out.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", cmd))
+    return out
+
+
+def kit_refusals(workflow, kit_text):
+    """What a kit would refuse in `workflow`: ["<tool> --<flag>", ...] for each argument (kit_tool_args) whose tool
+    the kit lacks or whose source never names it (argparse spells every option as a quoted literal). kit_text(tool)
+    -> the kit's tools/<tool> source, or None. The generator writes today's arguments; an older kit (--kit-version
+    N, to keep a branch on its kit) may not take them: kit 64 refused --port-ci and every gate went red (#396)."""
+    bad = []
+    for tool, flags in sorted(kit_tool_args(workflow).items()):
+        src = kit_text(tool)
+        if src is None:
+            # a tool the workflow only runs when the kit has it (`[ ! -f .port-tools/tools/<tool> ]` ... exit 0) is
+            # not a refusal: an older kit skips that step by design
+            if not re.search(r"\[\s*!?\s*-f\s+\S*\.port-tools/tools/" + re.escape(tool) + r"\b", workflow):
+                bad.append(f"{tool} (not in the kit)")
+            continue
+        bad += [f"{tool} {f}" for f in sorted(flags) if f'"{f}"' not in src and f"'{f}'" not in src]
+    return bad
+
+
+def kit_sources(repo, version, sha, get_bytes=None):
+    """tool name -> source text of Port CI kit `version`'s tools/, from its release tarball, checked against `sha`."""
+    import hashlib, io, tarfile, urllib.request
+    if get_bytes is None:
+        def get_bytes(url):
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "port-ci"}), timeout=60) as r:
+                return r.read()
+    data = get_bytes(f"https://github.com/{repo}/releases/download/port-ci-kit-v{version}/port-ci-kit-v{version}.tar.gz")
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError(f"port-ci-kit-v{version}.tar.gz does not match its sha256 {sha}")
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        for mem in tf.getmembers():
+            name = mem.name.lstrip("./")
+            if mem.isfile() and re.fullmatch(r"tools/[\w.-]+\.py", name):
+                out[name.split("/", 1)[1]] = tf.extractfile(mem).read().decode("utf-8", errors="replace")
+    return out
+
+
+def kit_args_check():
+    """#396 item 3: an older kit's refusal is found before the workflow is written."""
+    ok = True
+    for name, deps in GOLDEN_CASES:
+        wf = (GOLDEN / f"port-ci-{name}.yml").read_text(encoding="utf-8")
+        args = kit_tool_args(wf)
+        here = lambda tool: (ROOT / "tools" / tool).read_text(encoding="utf-8") if (ROOT / "tools" / tool).is_file() else None
+        ok &= want(f"kit args: {name} passes ci-gates.py its options", {"--repo", "--modid", "--base", "--port-ci"}
+                   <= args.get("ci-gates.py", set()), "the gate options", args)
+        ok &= want(f"kit args: today's tools take every argument {name} passes", kit_refusals(wf, here) == [], [],
+                   kit_refusals(wf, here))
+        old = lambda tool: here(tool).replace('"--port-ci"', '"--other"') if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without --port-ci is refused for {name}", kit_refusals(wf, old) == ["ci-gates.py --port-ci"],
+                   ["ci-gates.py --port-ci"], kit_refusals(wf, old))
+        nomani = lambda tool: None if tool == "port-manifest.py" else here(tool)
+        ok &= want(f"kit args: a kit without the guarded port-manifest.py is not refused for {name}",
+                   kit_refusals(wf, nomani) == [], [], kit_refusals(wf, nomani))
+        noci = lambda tool: None if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without ci-gates.py is refused for {name}",
+                   kit_refusals(wf, noci) == ["ci-gates.py (not in the kit)"], ["ci-gates.py (not in the kit)"],
+                   kit_refusals(wf, noci))
+    import hashlib, io, tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for n, body in (("tools/ci-gates.py", b'ap.add_argument("--repo")'), ("MANIFEST.txt", b"x")):
+            ti = tarfile.TarInfo(n); ti.size = len(body); tf.addfile(ti, io.BytesIO(body))
+    blob = buf.getvalue()
+    src = kit_sources("o/m", 3, hashlib.sha256(blob).hexdigest(), get_bytes=lambda u: blob)
+    ok &= want("kit args: kit_sources reads tools/ from the tarball", src == {"ci-gates.py": 'ap.add_argument("--repo")'},
+               "ci-gates.py only", src)
+    try:
+        kit_sources("o/m", 3, "0" * 64, get_bytes=lambda u: blob)
+        ok &= want("kit args: a kit whose sha256 differs is refused", False, "ValueError", "read")
+    except ValueError:
+        pass
+    return ok
 
 
 def kit_pin(repo, version=None, sha=None, floor=None, get=None, say=None):
@@ -1197,8 +1292,10 @@ def branch_for(tag):
     return f"neoforge-{m['mc']}{m['suffix'] or ''}"
 
 
-def promote_dispatch(fork, tag, who, notes="", branch=None):
-    """The workflow dispatch that promotes `tag`: (ref, inputs). Refuses what the workflow would refuse, earlier."""
+def promote_dispatch(fork, tag, who, notes="", branch=None, accepted_by="played"):
+    """The workflow dispatch that promotes `tag`: (ref, inputs). Refuses what the workflow would refuse, earlier.
+    accepted_by "verified" (#382: an automated suite the maintainer authorized, named with its run in notes) is sent
+    only when given, so a workflow rendered before that input still takes a played promotion."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", fork or ""):
         raise SystemExit(f"--fork must be owner/repo, got {fork!r}")
     if not who or not LOGIN.fullmatch(who):
@@ -1206,7 +1303,14 @@ def promote_dispatch(fork, tag, who, notes="", branch=None):
                          "records who did, and nothing promotes without one")
     if "\n" in notes:
         raise SystemExit("--notes is one line")
-    return branch or branch_for(tag), {"promote": tag, "played_by": who, "played_notes": notes}
+    if accepted_by not in ("played", "verified"):
+        raise SystemExit("--accepted-by is played or verified")
+    if accepted_by == "verified" and not notes.strip():
+        raise SystemExit("--accepted-by verified needs --notes naming the suite that verified the build and its run")
+    inputs = {"promote": tag, "played_by": who, "played_notes": notes}
+    if accepted_by == "verified":
+        inputs["accepted_by"] = "verified"
+    return branch or branch_for(tag), inputs
 
 
 PIN_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/releases/download/([^/\"'\s]+)/")
@@ -1310,6 +1414,9 @@ def promote(argv):
     ap = argparse.ArgumentParser(prog="port-ci.py promote", description="promote a played pre-release to a Release")
     ap.add_argument("--fork", required=True); ap.add_argument("--tag", required=True)
     ap.add_argument("--played-by", required=True); ap.add_argument("--notes", default="")
+    ap.add_argument("--accepted-by", default="played", choices=["played", "verified"],
+                    help="verified: accepted by an automated suite the maintainer (--played-by) authorized; --notes "
+                    "names the suite and its run (the release says 'Verified on', not 'Played by')")
     ap.add_argument("--branch"); ap.add_argument("--print", action="store_true")
     ap.add_argument("--repo", help="a local clone of the fork, read when gh is not logged in (default: the current directory)")
     ap.add_argument("--with-dependency", action="append", default=[], metavar="OWNER/REPO",
@@ -1321,7 +1428,7 @@ def promote(argv):
     if a.mod and (not MOD_NAME.fullmatch(a.mod) or not re.match(re.escape(a.mod) + r"-[0-9]", a.tag)):
         sys.exit(f"--mod {a.mod}: {a.tag} is not one of its releases ({a.mod}-<version>-mc<minecraft>)")
     wname = wfile.rsplit("/", 1)[-1]
-    ref, inputs = promote_dispatch(a.fork, a.tag, a.played_by, a.notes, a.branch)
+    ref, inputs = promote_dispatch(a.fork, a.tag, a.played_by, a.notes, a.branch, a.accepted_by)
     import json
     # best effort, never a reason a fork without fork-port pins cannot promote: the workflow is read with gh or from a
     # local clone; when neither can, a note and the dispatch as before
@@ -2207,6 +2314,16 @@ def _without_reuse(wf):
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
     wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
     wf = wf.replace(OVERWRITE_LINES, "")                 # a later change: a re-run job replaces its artifact
+    if "      accepted_by:\n" in wf:                                      # a later change: accepted_by (#382)
+        wf = _cut(wf, "      accepted_by:\n", "      publish:\n")
+        wf = wf.replace("          HOW: ${{ inputs.accepted_by }}\n", "")
+        wf = _cut(wf, '          if os.environ.get("HOW", "played") == "verified":', '          open("notes.md"')
+        wf = wf.replace('          if [ "${HOW:-played}" = verified ]; then\n            echo "Promoted $TAG (verified; promotion '
+                        'authorized by @$WHO)" >> "$GITHUB_STEP_SUMMARY"\n          else\n  ', "")
+        wf = wf.replace('"$GITHUB_STEP_SUMMARY"\n          fi\n', '"$GITHUB_STEP_SUMMARY"\n', 1)
+    if "          # publish refuses public notes that link" in wf:      # a later change: promote's note (#395)
+        wf = _cut(wf.replace("import datetime, glob, json, os, re, sys", "import datetime, json, os, sys"),
+                  "          # publish refuses public notes that link", '          line += (f": {what}."')
     wf = wf.replace(pre, "").replace(post, "").replace("            ${{ runner.temp }}/port-ci/cache-record.json\n", "")
     w = _cut(wf, "#\n# Every pre-release carries", "name: Port CI (")
     w = _cut(w, "      from_run:\n", "\npermissions:")
@@ -3084,7 +3201,101 @@ def run_blocks(text):
     return ["\n".join(b) for b in out]
 
 
+def _run_inline(script, cwd, env):
+    """Run a workflow step's python in this process (a subprocess per case cost Windows CI ~30 s): its cwd and
+    environment for the call, its exit as a returncode, its prints captured. -> an object like CompletedProcess."""
+    import contextlib, io, types
+    out, err, rc = io.StringIO(), io.StringIO(), 0
+    here, old_env = os.getcwd(), dict(os.environ)
+    try:
+        os.chdir(cwd)
+        os.environ.clear(); os.environ.update(env)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                exec(compile(script, "<promote step>", "exec"), {"__name__": "__main__"})
+            except SystemExit as e:
+                if isinstance(e.code, str):
+                    print(e.code, file=sys.stderr); rc = 1
+                else:
+                    rc = e.code or 0
+    finally:
+        os.chdir(here)
+        os.environ.clear(); os.environ.update(old_env)
+    return types.SimpleNamespace(returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
+
+
+def promote_note_check(workflow):
+    """#395, end to end: the note a `/promote` comment dispatches (plan-promote.py played_notes), and one typed by hand
+    with an issue URL, go through the rendered workflow's promote script and then publish's release notes
+    (port-publish.py notes, public_text_problems) with nothing refused -- a promotion never needs a hand edit of its
+    notes to publish. And a fork that publishes refuses, before promoting, a note naming a defect."""
+    import shutil, tempfile
+    pp, pub = _load_tool("plan_promote", "plan-promote.py"), _load_tool("port_publish", "port-publish.py")
+    job = workflow.split("\n  promote:\n", 1)[-1].split("\n  publish:\n", 1)[0]
+    m = re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", job, re.S)
+    if not m:
+        return want("promote note: the promote script", False, "a python heredoc", job[:200])
+    script = "\n".join(x[10:] for x in m.group(1).splitlines())
+    import ast
+    tree = ast.parse(script)
+    loops = [ast.literal_eval(n.iter) for n in ast.walk(tree) if isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple)]
+    words = [ast.literal_eval(n.args[0]) for n in ast.walk(tree) if isinstance(n, ast.Call) and n.args
+             and getattr(n.func, "attr", "") == "compile"]
+    ok = want("promote note: the step's link rewrites are publish's", loops == [pub.PLAYED_LINK_REWRITES],
+              pub.PLAYED_LINK_REWRITES, loops)
+    ok &= want("promote note: the step's defect words are publish's", words == [pub.PUBLIC_WORDS.pattern],
+               pub.PUBLIC_WORDS.pattern, words)
+    cfg = {"permission": "https://example.invalid/ok", "modid": "m", "original_name": "M"}
+    body = "Built by Port CI.\n\nPre-release until played by a person.\n"
+    cases = [(pp.played_notes("o/f", 7), False, True), (pp.played_notes("o/f", 7, "https://github.com/o/f/actions/runs/2"), True, True),
+             ("reviewed carrier playtests and https://github.com/o/f/issues/7", False, True),
+             ("beat the boss, see [the plan](https://github.com/o/f/issues/7#issuecomment-1)", True, True),
+             ("the crash is gone", True, False), ("the crash is gone", "alpha", False)]   # alpha: one mod of several
+    for what, publishes, promotes in cases + [("the crash is gone", False, None)] + [(v, True, "verified") for v in
+                                              ("the account suite, run https://github.com/o/f/actions/runs/3", "")]:
+        d = pathlib.Path(tempfile.mkdtemp(prefix="promote-note-"))
+        try:
+            (d / "rel.json").write_text(json.dumps({"isPrerelease": True, "isDraft": False, "body": body,
+                                                    "author": {"login": "github-actions[bot]"}}), encoding="utf-8")
+            if publishes:
+                (d / ".github").mkdir()
+                name = "port-publish.json" if publishes is True else f"port-publish-{publishes}.json"
+                (d / ".github" / name).write_text("{}", encoding="utf-8")
+            env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9",
+                       HOW="verified" if promotes == "verified" else "played")
+            r = _run_inline(script, d, env)
+            notes_md = d / "notes.md"
+            got = notes_md.read_text(encoding="utf-8") if notes_md.exists() else None
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if promotes == "verified":       # #382: accepted by a suite, said so; without notes naming it, refused
+            nt = pub.notes(cfg, "m-2-mc1.21.1", {"body": got or ""}, "o/f") if got else ""
+            ok &= want(f"promote note: accepted_by verified, notes {what!r}",
+                       (r.returncode == 0 and got and "Verified on " in got and f"by {what}; promoted with @someone's "
+                        "authorization" in got and "Played by" not in got and "Verified on" in nt
+                        and "played by a person" not in nt and pub.public_text_problems(nt, cfg["permission"]) == [])
+                       if what else (r.returncode != 0 and got is None and "accepted_by verified" in r.stdout + r.stderr),
+                       "verified line, published as such" if what else "refused", (r.returncode, r.stderr, got, nt if what else ""))
+            continue
+        if promotes is None:     # a fork that does not publish: its words are its own, promoted as they are
+            ok &= want(f"promote note: a fork that does not publish promotes {what!r}", r.returncode == 0 and got
+                       and f": {what}." in got, "promoted", (r.returncode, r.stderr, got))
+            continue
+        if not promotes:
+            ok &= want(f"promote note: a publishing fork refuses {what!r} before promoting", r.returncode != 0 and got is None
+                       and "names a defect" in r.stdout + r.stderr, "refused, nothing written", (r.returncode, r.stderr, got))
+            continue
+        for owned in (False, True):
+            nt = pub.notes(cfg, "m-2-mc1.21.1", {"body": got or ""}, "o/f", is_owned=owned) if got else ""
+            ok &= want(f"promote note: {what!r} promotes and then publishes (owned={owned})", r.returncode == 0 and got
+                       and "Played by @someone on" in got and "/issues/7" not in got
+                       and "o/f#7" in got and pub.public_text_problems(nt, cfg["permission"]) == [],
+                       "promoted, no issue URL, publish finds nothing", (r.returncode, r.stderr, got, nt))
+    return ok
+
+
 def self_check():
+    os.environ["MMVU_KIT_ARGS_CHECK"] = "0"      # the fixtures pin made-up kits: no kit download from a self-check
     t = TEMPLATE.read_text(encoding="utf-8")
     v = {k: f"<{k}>" for k in set(re.findall(r"(?<!\$)\{\{([A-Z0-9_]+)\}\}", t))}
     v["PRE_BUILD"] = pre_build(["owner/lib@neoforge-1.21.1"])
@@ -3132,6 +3343,7 @@ def self_check():
         ok &= 'port-manifest.py refresh --repo . --tag "$TAG" --commit' in refresh and "grep -Eq '^[A-Za-z0-9._+-]+$'" in refresh
         ok &= 'git push -q origin "HEAD:refs/heads/neoforge-1.21.1"' in refresh and "refs/heads/neoforge-1.21.x" not in w
     ok &= "Pre-release until played by a person." in out          # the marker promote rewrites
+    ok &= promote_note_check(out)                                  # #395: what it promotes, publish takes as it is
     # publish: runs in the promote's own run (GITHUB_TOKEN edits start no other workflow), never gates on a
     # release event, takes its tag only through env, and the tokens reach only that job
     pub = out.split("\n  publish:\n", 1)[-1].split("\n  publish-setup:\n", 1)[0]
@@ -3155,6 +3367,12 @@ def self_check():
     ok &= branch_for("x_y-2.0+b3-mc1.21.1-release-r2") == "neoforge-1.21.1-release"
     ok &= promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "beat the boss") == (
         "neoforge-1.21.1", {"promote": "x-1.0-mc1.21.1", "played_by": "some-one", "played_notes": "beat the boss"})
+    ok &= promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "suite run https://r/1", accepted_by="verified")[1] == {
+        "promote": "x-1.0-mc1.21.1", "played_by": "some-one", "played_notes": "suite run https://r/1", "accepted_by": "verified"}
+    try:
+        promote_dispatch("o/r", "x-1.0-mc1.21.1", "some-one", "", accepted_by="verified"); ok = False
+    except SystemExit:
+        pass
     # don't exceed your dependency: the release (a pre-release) may pin a dependency's pre-release -- the workflow
     # renders it like any pin, and nothing on the release side reads the dependency's status -- but promote waits
     # while a pinned dependency is a pre-release, unless the person promotes it alongside (--with-dependency). A fork
@@ -3291,6 +3509,7 @@ def self_check():
     ok &= gradle_cache_check()
     ok &= records_check()
     ok &= kit_probe_check()
+    ok &= kit_args_check()           # #396: an older kit's refusal, before writing
     ok &= workflow_check_check()
     ok &= reuse_check()
     ok &= default_branch_check()
@@ -3408,6 +3627,19 @@ def main():
     values = mod_values(values, mod_dir, name, also)
     values = gatec_values(values, fork_gatec_at(proj, mc))      # .port/<mc>/gate-c.json: the fork's own Gate C job
     out = mod_push(render(TEMPLATE.read_text(encoding="utf-8"), values), values)
+    if a.kit_version is not None and os.environ.get("MMVU_KIT_ARGS_CHECK") != "0":
+        # an older kit, chosen by hand: refuse to write a workflow that kit cannot run (#396 item 3)
+        try:
+            src = kit_sources(mrepo, kver, ksha)
+            bad = kit_refusals(out, src.get)
+        except Exception as e:      # noqa: BLE001 -- said; the workflow is written as before
+            print(f"port-ci: WARNING: could not read Port CI kit v{kver} to check the arguments the workflow passes it "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            bad = []
+        if bad:
+            sys.exit(f"port-ci: Port CI kit v{kver} does not take what this workflow passes it: {', '.join(bad)}. "
+                     f"Render it at a kit that does (drop --kit-version for the newest), or use the port-ci.py of "
+                     f"the commit that published kit v{kver}. Nothing was written.")
     if a.print:
         print(out); return 0
     wfile = mod_workflow(name)
@@ -3434,7 +3666,11 @@ def main():
     if a.trailer:
         msg += "\n" + "\n".join(a.trailer) + "\n"
     r = git(repo, "commit", "-q", "-m", msg)
-    print(r.stdout + r.stderr or f"committed {wfile} on {branch}")
+    who = git(repo, "log", "-1", "--format=%an <%ae>").stdout.strip() if r.returncode == 0 else ""
+    # the identity is the checkout's git config (user.name/user.email, or GIT_AUTHOR_*): said, so a wrong one is seen
+    # before the push, not after (#396); trailers only with --trailer
+    print(r.stdout + r.stderr or f"committed {wfile} on {branch} as {who}"
+          + ("" if a.trailer else " (no --trailer: add the session's attribution trailers with --trailer, or amend)"))
     return r.returncode
 
 

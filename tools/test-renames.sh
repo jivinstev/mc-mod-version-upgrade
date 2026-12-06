@@ -265,6 +265,30 @@ got = (t / "out/a/G.java").read_text(encoding="utf-8")
 sys.exit(0 if got == src.replace("mulPose(q)", "rotate(q)") else 1)
 PY
 
+# 1.21.9's authlib 7: GameProfile is a record, so getName()/getId()/getProperties() on ANY receiver of getGameProfile()
+# become name()/id()/properties() (#400: rows for named receivers only missed `sp.`); a bare getName() is never touched
+mkdir -p "$T/gp/src/a"
+cat > "$T/gp/src/a/Who.java" <<'JAVA'
+package a;
+class Who {
+    String a(ServerPlayer sp) { return sp.getGameProfile().getName(); }
+    java.util.UUID b() { return this.owner().getGameProfile().getId(); }
+    Object c(Player p) { return p.getGameProfile().getProperties(); }
+    String d(Block b) { return b.getName().getString(); }
+}
+JAVA
+python3 templates/fork-layer/tools/prepare-sources.py --src "$T/gp/src" --renames templates/fork-layer/shared/1.21.10/renames.tsv --out "$T/gp/out" >/dev/null 2>&1
+python3 - "$T/gp/out/a/Who.java" <<'PY' && ok "1.21.10: getGameProfile().getName()/getId()/getProperties() on any receiver become the record accessors; a bare getName() is kept" || bad "the 1.21.10 GameProfile rows rewrote the wrong thing or missed one"
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+want = ["sp.getGameProfile().name();", "this.owner().getGameProfile().id();", "p.getGameProfile().properties();",
+        "b.getName().getString();"]
+miss = [w for w in want if w not in t]
+for m in miss:
+    print("  missing: " + m, file=sys.stderr)
+sys.exit(1 if miss else 0)
+PY
+
 echo
 echo "renames self-test: $pass passed, $fail failed"
 [ "$fail" = 0 ] || exit 1

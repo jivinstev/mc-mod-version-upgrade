@@ -16,15 +16,25 @@ data, so nothing from the comment reaches a shell. --config is `.github/weekly-p
                              since the plan issue opened, and of every pre-release tag a comment on the issue names
                              (the round's closing comment lists them); each version's newest tag is promoted
   /promote 1.21.8 26.3       those Minecraft versions only
+  /promote verified [...]    accepted by the carrier playtests rather than played (needs "playtest_gate": true):
+                             Port CI's accepted_by = verified, so the release says "Verified on <day> by the carrier
+                             playtests, run <url>", not "Played by" (#382)
 
 With `"playtest_gate": true` in the config, a version is promoted only when its tag has a GREEN carrier-playtest
 record (`playtest/<tag>.json` on the repository's gate-data branch, written by the playtest-ci workflow that
 tools/playtest-ci.py installs); a missing or red record refuses that version, naming what failed, and
 played_notes says "reviewed carrier playtests, run <url>". Without the key nothing is read.
 
-Only the first line counts, and only a comment on an issue the plan workflow opened (written by github-actions[bot],
+played_notes names the plan issue as text (`owner/repo#N`), never as its URL: publish refuses public notes that link a
+numbered issue (port-publish.py public_text_problems), and the note is copied into them, so a URL here made every
+comment promotion fail to publish the release it had just promoted (#395). played_notes() is that text.
+
+Only the first non-blank line counts (leading blank lines and spaces are skipped: the workflow's `if` asks only that
+the body contain `/promote`), and only a comment on an issue the plan workflow opened (written by github-actions[bot],
 carrying the plan's marker and data block); any other comment is left alone, silently. Only the plan owner may
-promote: `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
+promote (the comment's author: a comment the owner's account posts through a GitHub App -- `performed_via_github_app`,
+`user.type` User -- is the owner's and promotes, and the reply names the app; an app's own `[bot]` account never
+does): `plan_owner` in the config (a login; for `@org/team`, an active member of that team, read from the API --
 the default token may not see team membership, and then nobody is let through), else the repository's owner when that
 is a user (known-issues.py resolve_owner, as the plan addresses it). Anyone else gets one reply saying who may
 promote, and nothing is dispatched.
@@ -33,7 +43,7 @@ Per version: the newest non-draft release whose tag ends `-mc<version>` or `-mc<
 time, then N). It is promoted only when it is a pre-release published by Port CI (github-actions[bot]): a newest
 build that is already a full Release, or not Port CI's, is refused -- an older pre-release is never promoted over it.
 Port CI (.github/workflows/port-ci.yml) is dispatched on `neoforge-<version>` (the head's own version on the head
-branch the config names) with promote=<tag>, played_by=<the commenter>, played_notes="promoted from <issue url>";
+branch the config names) with promote=<tag>, played_by=<the commenter>, played_notes="promoted from <owner/repo>#<N>";
 a dispatch made with the workflow's token does start the run, and Port CI's promote job then checks the tag again and
 its publish job uploads it in the same run, as with `port-ci.py promote`. The token reaches this repository only:
 the set's other forks are named with the `port-ci.py promote` command to run for them. One reply lists what was
@@ -73,18 +83,43 @@ def mc_key(v):
 
 # ---------------------------------------------------------------- the pure parts
 
+def played_notes(slug, number, rec_url=None):
+    """What Port CI records after "Played by @<login> on <day>:" -- the plan issue as `owner/repo#N`, never a URL, and
+    no link to a numbered issue anywhere (the playtest run link is an Actions run, kept)."""
+    note = f"promoted from {slug}#{number}"
+    if rec_url and not re.search(r"/(?:issues|pull)/\d+", rec_url):
+        note = f"reviewed carrier playtests, run {rec_url}; {note}"
+    elif rec_url:
+        note = f"reviewed carrier playtests; {note}"
+    return note
+
+
+INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060"))   # BOM, zero-width space/joiners, word joiner
+
+
+def clean(body):
+    """A comment's text without the invisible characters an app or a paste can put first (strip() keeps them)."""
+    return (body or "").translate(INVISIBLE)
+
+
 def parse_command(body):
     """The comment's first line -> None (not a /promote), [] (every version the round cut) or the versions named.
     Bad for a /promote whose arguments are not Minecraft versions."""
-    first = ((body or "").strip().splitlines() or [""])[0].strip()
+    first = ((clean(body)).strip().splitlines() or [""])[0].strip()
     m = re.match(r"^/promote(?=\s|$)(.*)$", first)
     if not m:
         return None
-    words = [w for w in re.split(r"[\s,]+", m.group(1).strip()) if w]
+    words = [w for w in re.split(r"[\s,]+", m.group(1).strip()) if w and w.lower() != "verified"]
     bad = [w for w in words if not VERSION_RE.match(w)]
     if bad:
         raise Bad(f"`{bad[0][:40]}` is not a Minecraft version")
     return sorted(set(words), key=mc_key)
+
+
+def wants_verified(body):
+    """`/promote verified [versions]`: accepted by the carrier playtests rather than played (#382)."""
+    first = (clean(body).strip().splitlines() or [""])[0]
+    return bool(re.match(r"^/promote(?=\s|$)", first.strip())) and "verified" in [w.lower() for w in re.split(r"[\s,]+", first)]
 
 
 def is_plan_issue(issue, k):
@@ -243,8 +278,12 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
                 f"this issue{note}. Nothing was dispatched."), 0
     if bad or not LOGIN_RE.match(login):
         return f"Nothing was promoted: {bad or 'the commenter is not a GitHub login'}. Write {USAGE}.", 0
+    verified = wants_verified(comment.get("body"))
+    if verified and not cfg.get("playtest_gate"):
+        return ("Nothing was promoted: `/promote verified` names the carrier playtests as what accepted the build, and "
+                "this plan has no `\"playtest_gate\": true` to read their record from. Promote what you played with "
+                f"{USAGE}."), 0
     releases = k.gh_pages(f"/repos/{slug}/releases", api)
-    url = issue.get("html_url") or f"https://github.com/{slug}/issues/{issue.get('number')}"
     asked = versions
     if not asked:
         comments = k.gh_pages(f"/repos/{slug}/issues/{issue['number']}/comments", api)
@@ -268,9 +307,11 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
         br = branch_for(v, head)
         since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
         since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        notes = (f"reviewed carrier playtests, run {rec_url}; promoted from {url}" if rec_url
-                 else f"promoted from {url}")
+        notes = played_notes(slug, issue.get("number"), rec_url)
         inputs = {"promote": tag, "played_by": login, "played_notes": notes}
+        if verified:            # "Verified on <day> by the carrier playtests, run <url>; ..." (Port CI's accepted_by)
+            inputs.update(played_notes=notes.replace("reviewed carrier playtests", "the carrier playtests", 1),
+                          accepted_by="verified")
         try:
             got = dispatch(api, slug, br, inputs)
         except Exception as e:  # noqa: BLE001
@@ -282,8 +323,10 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
         lines.append(f"- {v}: `{tag}` -> Port CI promote on `{br}`: "
                      + (link or f"https://github.com/{slug}/actions/workflows/{PORT_CI} (its newest run)"))
     others = [f["repo"] for f in (cfg.get("forks") or [])[1:] if f.get("repo")]
-    out = [f"Promote requested by @{login} (" + ("every pre-release this round cut" if not versions else
-                                                  "Minecraft " + ", ".join(versions)) + "):", ""] + lines
+    app = (comment.get("performed_via_github_app") or {}).get("name") or ""
+    out = [f"Promote requested by @{login}" + (f" (posted through {app})" if app else "") + " ("
+           + ("every pre-release this round cut" if not versions else "Minecraft " + ", ".join(versions)) + "):",
+           ""] + lines
     out += ["", "Port CI's promote job checks each tag again (a pre-release it published from that branch), makes it a "
                 "full Release recording who played it, and, where the fork publishes, uploads it to Modrinth and "
                 "CurseForge in the same run."]
@@ -436,9 +479,23 @@ def self_check():
     d = [x for x in log if x[1].endswith("/dispatches")]
     expect(rc == 0 and len(d) == 1 and d[0][2]["ref"] == "neoforge-1.21.8"
            and d[0][2]["inputs"] == {"promote": "examplemod-1.0.1-mc1.21.8-r2", "played_by": "someone",
-                                     "played_notes": "promoted from https://github.com/o/lib/issues/7"}
+                                     "played_notes": "promoted from o/lib#7"}
            and "`examplemod-1.0.1-mc1.21.8-r2` -> Port CI promote on `neoforge-1.21.8`: https://github.com/o/lib/actions/runs/neoforge-1.21.8" in reply
            and "26.3: not promoted" in reply and "o/dep" in reply, f"owner, two versions: one dispatched, one refused: {rc} {reply} {d}")
+    # #395: the owner's comment posted through a GitHub App, its body starting with a blank line, promotes
+    api, log = fake(rel)
+    via = ev("\ufeff\r\n \u200b /promote 1.21.8\nplayed both")
+    via["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
+    reply, rc = handle(via, cfg, "o/lib", api, k, sleep=lambda s: None)
+    d = [x for x in log if x[1].endswith("/dispatches")]
+    expect(rc == 0 and len(d) == 1 and d[0][2]["inputs"]["promote"] == "examplemod-1.0.1-mc1.21.8-r2"
+           and reply.startswith("Promote requested by @someone (posted through Some App)"),
+           f"the owner's comment through an app, after a blank line, promotes and says so: {rc} {reply} {d}")
+    api, log = fake(rel)
+    bot = ev("/promote 1.21.8", login="some-app[bot]")
+    bot["comment"]["user"]["type"] = "Bot"
+    bot["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
+    expect(handle(bot, cfg, "o/lib", api, k) == (None, 0) and not log, "an app's own account never promotes")
     api, log = fake(rel)
     reply, rc = handle(ev("/promote 26.3", login="writer"), cfg, "o/lib", api, k)
     expect(reply.startswith("Only @someone") and not [x for x in log if x[0] == "POST"],
@@ -491,9 +548,24 @@ def self_check():
     api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
     reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
     d = [x for x in log if x[1].endswith("/dispatches")]
-    expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"].startswith("reviewed carrier playtests, run https://r/2")
+    expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"] == "reviewed carrier playtests, run https://r/2; promoted from o/lib#7"
            and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
            f"playtest_gate: a green record of the tag promotes, the run in the notes: {d} {log}")
+    # #382: `/promote verified` -- Port CI's accepted_by verified, the playtest run as the suite; refused without the gate
+    api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
+    reply, rc = handle(ev("/promote verified 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
+    d = [x for x in log if x[1].endswith("/dispatches")]
+    expect(len(d) == 1 and d[0][2]["inputs"]["accepted_by"] == "verified"
+           and d[0][2]["inputs"]["played_notes"] == "the carrier playtests, run https://r/2; promoted from o/lib#7",
+           f"/promote verified: accepted_by verified, the playtest run named: {d}")
+    api, log = fake(rel)
+    reply, rc = handle(ev("/promote verified 1.21.8"), cfg, "o/lib", api, k)
+    expect("playtest_gate" in reply and not [x for x in log if x[1].endswith("/dispatches")],
+           f"/promote verified without the playtest gate: refused, nothing dispatched: {reply}")
+    api, log = fake(rel)
+    handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None)
+    expect(all("accepted_by" not in x[2]["inputs"] for x in log if x[1].endswith("/dispatches")),
+           "a played /promote sends no accepted_by (a workflow without the input still takes it)")
     api, log = fake(rel)
     handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None,
            fetch=lambda *a: log.append(("RAW", "/".join(a), None)) or "{}")
