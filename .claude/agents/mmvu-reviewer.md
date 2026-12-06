@@ -97,3 +97,6 @@ Then:
   - *WRONG FIX*: say what the right fix is.
 
 Be specific and terse. No praise, no restating the diff. A clean review is a short one.
+
+This is the PR's only review (CLAUDE.md: one review, one fix pass, then CI). Make it complete: put everything
+you would want to say in this one report, because nobody will ask you again.

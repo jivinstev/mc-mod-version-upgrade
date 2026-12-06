@@ -73,7 +73,10 @@ the maintainer (its first "ready" comment, or a summary that says it is green), 
 - fix every *wrong* and *risk* finding (or answer it in the PR with the evidence that it does not apply), and say in
   the PR what the review found and what changed; a *design* finding the author disagrees with goes to the maintainer,
   stated plainly, never silently dropped;
-- after fixes that change behaviour, review again.
+- **one review, one fix pass, then CI.** The reviewer gets one shot per PR. The author makes one pass over its
+  findings (fix, or answer with evidence), then the PR goes to CI. There is no re-review, and no second fix pass
+  driven by review: fixer loops that keep going cost more than they find. After that pass, only CI failures and the
+  maintainer's own comments start more work.
 
 The review informs the maintainer; it never approves or merges (see "Merging").
 
