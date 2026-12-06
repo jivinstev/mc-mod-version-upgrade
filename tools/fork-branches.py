@@ -4606,7 +4606,7 @@ def add_target(repo, t, parent=None, allow_undone_parent=False, port_branch=None
             base = export(repo, start, pathlib.Path(d) / "b")
             inv = li.build_inventory(base)
         inv["base"] = base_mc
-        inv["src_tree"] = git(repo, "rev-parse", f"{start}:src").stdout.strip() or None
+        inv["src_tree"] = li.src_tree_of(repo, start)
         files[f"{REC}/INVENTORY.json"] = (json.dumps(inv, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     c = commit_tree(repo, files, modes, start,
                     f"Version branch {branch_name(t)}: Minecraft {t} from {branch_name(parent) if parent else pb}\n\n"
