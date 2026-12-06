@@ -39,7 +39,8 @@ the default token may not see team membership, and then nobody is let through), 
 is a user (known-issues.py resolve_owner, as the plan addresses it). Anyone else gets one reply saying who may
 promote, and nothing is dispatched.
 
-Per version: the newest non-draft release whose tag ends `-mc<version>` or `-mc<version>-rN` (newest by creation
+Per version (and, in a repository of several mods -- port-ci-<mod>.yml each, no port-ci.yml -- per mod, its tags
+`<mod>-...`, dispatched on its own workflow): the newest non-draft release whose tag ends `-mc<version>` or `-mc<version>-rN` (newest by creation
 time, then N). It is promoted only when it is a pre-release published by Port CI (github-actions[bot]): a newest
 build that is already a full Release, or not Port CI's, is refused -- an older pre-release is never promoted over it.
 Port CI (.github/workflows/port-ci.yml) is dispatched on `neoforge-<version>` (the head's own version on the head
@@ -161,12 +162,27 @@ def tag_mc(tag):
     return (m.group("mc"), int(m.group("r") or 0)) if m else (None, 0)
 
 
-def select_tag(releases, version):
-    """(tag, None) to promote, or (None, why). The newest non-draft release for `version`; only a Port CI
-    pre-release is promoted."""
-    rows = [r for r in releases if not r.get("draft") and tag_mc(r.get("tag_name"))[0] == version]
+def mod_workflows(api, slug):
+    """[(mod name, workflow file)] Port CI runs as: [("", "port-ci.yml")] for one mod -- also when the list cannot be
+    read -- or, for a repository of several mods (no port-ci.yml, one port-ci-<name>.yml per mod, port-ci.py
+    --mod-dir), each mod's. Audit 2026-12-06: /promote dispatched port-ci.yml there (404) and picked one mod's tag."""
+    try:
+        rows = (api(f"/repos/{slug}/actions/workflows?per_page=100") or {}).get("workflows") or []
+    except Exception:       # noqa: BLE001 -- unreadable: the one-mod default, as before
+        return [("", PORT_CI)]
+    names = sorted({pathlib.PurePosixPath(r.get("path") or "").name for r in rows
+                    if isinstance(r, dict) and r.get("state") != "deleted"})       # a removed file is listed too
+    mods = [(n[len("port-ci-"):-len(".yml")], n) for n in names if re.fullmatch(r"port-ci-[\w.-]+\.yml", n)]
+    return mods if mods and PORT_CI not in names else [("", PORT_CI)]
+
+
+def select_tag(releases, version, mod=""):
+    """(tag, None) to promote, or (None, why). The newest non-draft release for `version` (of `mod`, its tags
+    `<mod>-<version>-mc...`, in a repository of several mods); only a Port CI pre-release is promoted."""
+    rows = [r for r in releases if not r.get("draft") and tag_mc(r.get("tag_name"))[0] == version
+            and (not mod or re.match(re.escape(mod) + r"-[0-9]", r.get("tag_name") or ""))]
     if not rows:
-        return None, f"no release tagged `…-mc{version}` or `…-mc{version}-rN`"
+        return None, (f"no release tagged `{mod + '-' if mod else '…'}…-mc{version}` or `…-mc{version}-rN`")
     r = max(rows, key=lambda r: (r.get("created_at") or r.get("published_at") or "", tag_mc(r["tag_name"])[1]))
     t = r["tag_name"]
     if not r.get("prerelease"):
@@ -176,13 +192,17 @@ def select_tag(releases, version):
     return t, None
 
 
-def round_versions(releases, comments, since):
-    """The Minecraft versions of the pre-releases the round cut: published since the plan issue opened, or named by
-    a comment on it (the closing comment lists them)."""
+def round_tags(releases, comments, since):
+    """The pre-release tags the round cut: published since the plan issue opened, or named by a comment on it (the
+    closing comment lists them)."""
     pre = {r["tag_name"]: r for r in releases if r.get("prerelease") and not r.get("draft") and tag_mc(r.get("tag_name"))[0]}
     named = {w for c in comments for w in TAG_WORD.findall(c.get("body") or "")}
-    vs = {tag_mc(t)[0] for t, r in pre.items() if (r.get("created_at") or "") >= (since or "") or t in named}
-    return sorted(vs, key=mc_key)
+    return {t for t, r in pre.items() if (r.get("created_at") or "") >= (since or "") or t in named}
+
+
+def round_versions(releases, comments, since):
+    """The Minecraft versions of the pre-releases the round cut (round_tags)."""
+    return sorted({tag_mc(t)[0] for t in round_tags(releases, comments, since)}, key=mc_key)
 
 
 def branch_for(version, head):
@@ -221,10 +241,10 @@ def playtest_record(slug, tag, fetch=raw_file):
 
 # ---------------------------------------------------------------- GitHub
 
-def dispatch(api, slug, branch, inputs):
-    """Dispatch Port CI; -> the run's details when GitHub returns them, else {}. A 4xx refusal of the
-    return_run_details flag (older API) is retried once without it; nothing else is retried."""
-    path = f"/repos/{slug}/actions/workflows/{PORT_CI}/dispatches"
+def dispatch(api, slug, branch, inputs, wf=PORT_CI):
+    """Dispatch Port CI (workflow file `wf`); -> the run's details when GitHub returns them, else {}. A 4xx refusal
+    of the return_run_details flag (older API) is retried once without it; nothing else is retried."""
+    path = f"/repos/{slug}/actions/workflows/{wf}/dispatches"
     try:
         return api(path, "POST", {"ref": branch, "inputs": inputs, "return_run_details": True}) or {}
     except Exception as e:      # noqa: BLE001
@@ -233,11 +253,11 @@ def dispatch(api, slug, branch, inputs):
     return api(path, "POST", {"ref": branch, "inputs": inputs}) or {}
 
 
-def run_link(api, slug, branch, since, taken, sleep=time.sleep, tries=6):
+def run_link(api, slug, branch, since, taken, sleep=time.sleep, tries=6, wf=PORT_CI):
     """The workflow_dispatch run of Port CI on `branch` created at or after `since` (not one already linked)."""
     for i in range(tries):
         try:
-            rows = api(f"/repos/{slug}/actions/workflows/{PORT_CI}/runs?event=workflow_dispatch&branch={branch}"
+            rows = api(f"/repos/{slug}/actions/workflows/{wf}/runs?event=workflow_dispatch&branch={branch}"
                        "&per_page=10").get("workflow_runs") or []
         except Exception:       # noqa: BLE001 -- the link is a convenience: the generic one stands in
             rows = []
@@ -284,44 +304,54 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
                 "this plan has no `\"playtest_gate\": true` to read their record from. Promote what you played with "
                 f"{USAGE}."), 0
     releases = k.gh_pages(f"/repos/{slug}/releases", api)
-    asked = versions
+    asked, cut = versions, None
     if not asked:
         comments = k.gh_pages(f"/repos/{slug}/issues/{issue['number']}/comments", api)
         asked = round_versions(releases, comments, issue.get("created_at") or "")
+        cut = round_tags(releases, comments, issue.get("created_at") or "")
         if not asked:
             return (f"Nothing was promoted: no pre-release was published since this plan opened and no comment here "
                     f"names one. Name the versions: `/promote 1.21.8 26.3`."), 0
     head = ((cfg.get("forks") or [{}])[0]).get("head") or ""
     lines, rc, taken = [], 0, set()
+    wfs = mod_workflows(api, slug)          # [("", port-ci.yml)], or each mod's in a repository of several
     for v in asked:
-        tag, why = select_tag(releases, v)
-        if not tag:
-            lines.append(f"- {v}: not promoted: {why}")
-            continue
-        rec_url = None
-        if cfg.get("playtest_gate"):
-            ok, why, rec_url = playtest_record(slug, tag, fetch)
-            if not ok:
-                lines.append(f"- {v}: `{tag}`: not promoted: its carrier playtests are not green ({why})")
+        for mname, wf in wfs:
+            label = f"{v} ({mname})" if mname else v
+            if cut is not None and mname and not any(tag_mc(t)[0] == v and re.match(re.escape(mname) + r"-[0-9]", t)
+                                                     for t in cut):
+                # a bare /promote is "every pre-release the round cut": a mod the round did not cut at v keeps its
+                # older pre-release unpromoted (#411 review: it would have promoted a build nobody played this round)
+                lines.append(f"- {label}: nothing this round cut")
                 continue
-        br = branch_for(v, head)
-        since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
-        since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        notes = played_notes(slug, issue.get("number"), rec_url)
-        inputs = {"promote": tag, "played_by": login, "played_notes": notes}
-        if verified:            # "Verified on <day> by the carrier playtests, run <url>; ..." (Port CI's accepted_by)
-            inputs.update(played_notes=notes.replace("reviewed carrier playtests", "the carrier playtests", 1),
-                          accepted_by="verified")
-        try:
-            got = dispatch(api, slug, br, inputs)
-        except Exception as e:  # noqa: BLE001
-            lines.append(f"- {v}: `{tag}`: the dispatch of Port CI on `{br}` failed: {str(e)[:200]}")
-            rc = 1
-            continue
-        link = got.get("html_url") or run_link(api, slug, br, since, taken, sleep)
-        taken.add(link)
-        lines.append(f"- {v}: `{tag}` -> Port CI promote on `{br}`: "
-                     + (link or f"https://github.com/{slug}/actions/workflows/{PORT_CI} (its newest run)"))
+            tag, why = select_tag(releases, v, mname)
+            if not tag:
+                lines.append(f"- {label}: not promoted: {why}")
+                continue
+            rec_url = None
+            if cfg.get("playtest_gate"):
+                ok, why, rec_url = playtest_record(slug, tag, fetch)
+                if not ok:
+                    lines.append(f"- {label}: `{tag}`: not promoted: its carrier playtests are not green ({why})")
+                    continue
+            br = branch_for(v, head)
+            since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
+            since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+            notes = played_notes(slug, issue.get("number"), rec_url)
+            inputs = {"promote": tag, "played_by": login, "played_notes": notes}
+            if verified:            # "Verified on <day> by the carrier playtests, run <url>; ..." (Port CI's accepted_by)
+                inputs.update(played_notes=notes.replace("reviewed carrier playtests", "the carrier playtests", 1),
+                              accepted_by="verified")
+            try:
+                got = dispatch(api, slug, br, inputs, wf)
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"- {label}: `{tag}`: the dispatch of Port CI ({wf}) on `{br}` failed: {str(e)[:200]}")
+                rc = 1
+                continue
+            link = got.get("html_url") or run_link(api, slug, br, since, taken, sleep, wf=wf)
+            taken.add(link)
+            lines.append(f"- {label}: `{tag}` -> Port CI promote on `{br}`: "
+                         + (link or f"https://github.com/{slug}/actions/workflows/{wf} (its newest run)"))
     others = [f["repo"] for f in (cfg.get("forks") or [])[1:] if f.get("repo")]
     app = (comment.get("performed_via_github_app") or {}).get("name") or ""
     out = [f"Promote requested by @{login}" + (f" (posted through {app})" if app else "") + " ("
@@ -453,12 +483,14 @@ def self_check():
            "neoforge-26.3" and branch_for("1.21.1", "main-port") == "neoforge-1.21.1", "the branch per version")
 
     # end to end against a fake GitHub
-    def fake(releases, refuse_details=False, runs=None):
+    def fake(releases, refuse_details=False, runs=None, workflows=None):
         log = []
 
         def api(path, method="GET", data=None):
             log.append((method, path, data))
             p = path.split("?")[0]
+            if p == "/repos/o/lib/actions/workflows" and workflows is not None:
+                return {"workflows": [{"path": f".github/workflows/{w}"} for w in workflows]}
             if p == "/repos/o/lib/releases":
                 return releases if "page=1" in path else []
             if p == "/repos/o/lib/issues/7/comments" and method == "GET":
@@ -496,6 +528,31 @@ def self_check():
     bot["comment"]["user"]["type"] = "Bot"
     bot["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
     expect(handle(bot, cfg, "o/lib", api, k) == (None, 0) and not log, "an app's own account never promotes")
+    # audit 2026-12-06: a repository of several mods (port-ci-<mod>.yml each, no port-ci.yml): each mod's newest tag
+    # of the version, dispatched on its own workflow; one mod with nothing to promote says so, the other goes on
+    mrel = [R("alpha-1.0-mc1.21.8", "2026-11-26T00:00:00Z"), R("zeta-2.0-mc1.21.8", "2026-11-27T00:00:00Z"),
+            R("alpha-1.0-mc26.3", "2026-11-27T00:00:00Z")]
+    api, log = fake(mrel, workflows=["gates.yml", "port-ci-alpha.yml", "port-ci-zeta.yml", "weekly-plan.yml"])
+    reply, rc = handle(ev("/promote 1.21.8 26.3"), cfg, "o/lib", api, k, sleep=lambda s: None)
+    d = sorted((x[1].split("/")[-2], x[2]["inputs"]["promote"]) for x in log if x[1].endswith("/dispatches"))
+    expect(rc == 0 and d == [("port-ci-alpha.yml", "alpha-1.0-mc1.21.8"), ("port-ci-alpha.yml", "alpha-1.0-mc26.3"),
+                             ("port-ci-zeta.yml", "zeta-2.0-mc1.21.8")]
+           and "26.3 (zeta): not promoted" in reply and "1.21.8 (alpha)" in reply,
+           f"several mods: each mod's tag on its own workflow: {d} {reply}")
+    # #411 review: a bare /promote takes only what the round cut, per mod -- zeta's older, never-promoted pre-release
+    # at the same version stays as it is
+    plan_open = plan.get("created_at") or ""
+    old_z = R("zeta-2.0-mc1.21.8", "2000-01-01T00:00:00Z")
+    new_a = R("alpha-1.1-mc1.21.8", "2099-01-01T00:00:00Z")
+    api, log = fake([old_z, new_a], workflows=["port-ci-alpha.yml", "port-ci-zeta.yml"])
+    reply, rc = handle(ev("/promote"), cfg, "o/lib", api, k, sleep=lambda s: None)
+    d = [x[2]["inputs"]["promote"] for x in log if x[1].endswith("/dispatches")]
+    expect(rc == 0 and d == ["alpha-1.1-mc1.21.8"] and "1.21.8 (zeta): nothing this round cut" in reply,
+           f"bare /promote, several mods: only what the round cut: {d} {reply} (plan opened {plan_open})")
+    api, log = fake(rel, workflows=["port-ci.yml", "port-ci-kit-release.yml"])
+    handle(ev("/promote 1.21.8"), cfg, "o/lib", api, k, sleep=lambda s: None)
+    expect([x[1].split("/")[-2] for x in log if x[1].endswith("/dispatches")] == ["port-ci.yml"],
+           "one mod (port-ci.yml present): port-ci.yml, as before")
     api, log = fake(rel)
     reply, rc = handle(ev("/promote 26.3", login="writer"), cfg, "o/lib", api, k)
     expect(reply.startswith("Only @someone") and not [x for x in log if x[0] == "POST"],

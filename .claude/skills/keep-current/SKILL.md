@@ -1103,7 +1103,8 @@ workflow or the round task by hand: a schedule change is a change to `tools/week
    a port, for a head that is its own upstream, and for a key with no dotted-number version). Ask the owner at stop 1.
    With it, a round that takes the default branch first checks whether that branch names a version past the head's;
    when it does not, the driver opens a PR on the default branch moving only that line to the next patch (1.0.10 ->
-   1.0.11), merges it once its CI is green -- the `bump` step needs `merge-fork-prs` and the fork's `automerge`, else
+   1.0.11), merges it once its CI is green (when no workflow on the default branch runs on `pull_request`, once GitHub says
+   it can be merged, and the step says so) -- the `bump` step needs `merge-fork-prs` and the fork's `automerge`, else
    it is asked on the plan issue like any merge -- and the head takes that merge commit, so the head's release names
    the new version. A version a person already bumped past the head's is taken as it is. The plan shows, under the
    authors' box, the version the take ships. Re-running setup without it warns and drops it unless `--keep-existing`.

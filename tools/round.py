@@ -2461,6 +2461,21 @@ def take_commit(st, it):
     return ((b or {}).get("result") or {}).get("merge_sha") or it["extra"].get("upstream_commit")
 
 
+def pr_ci_expected(d, ref):
+    """Does any workflow at commit `ref` of checkout d trigger on pull_request (or its _target variant)? True when
+    the list cannot be read, so the round waits as it always did; False only when every workflow plainly has none."""
+    r = git(d, "ls-tree", "--name-only", f"{ref}:.github/workflows")
+    if r.returncode:
+        return r.returncode != 128 or git(d, "cat-file", "-e", f"{ref}^{{commit}}").returncode != 0
+    for name in r.stdout.split():
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        text = git(d, "show", f"{ref}:.github/workflows/{name}").stdout
+        if re.search(r"\bpull_request\w*", text):           # pull_request and its _target variant
+            return True
+    return False
+
+
 def t_bump(st, it, log):
     """An OWNED fork's release bump, before its head takes its own default branch: KEY in FILE (the fork's
     `release_bump`) is read at the head and at the plan's frozen commit; when the default branch names no version past
@@ -2539,16 +2554,27 @@ def t_bump(st, it, log):
                      + "".join(f"- {k}\n" for k in kept)
                      + "\nOnly the version lines change. Opened and merged by the keep-current round once CI is green; "
                      "the head then takes this merge.")})["number"]
-    ok, text = wait_runs(slug, sha, log, event="pull_request")
-    if not ok:
-        raise StepError(f"the version PR #{n}'s CI: {text}")
-    ok, why = pr_runs_green(slug, sha)
-    if not ok:
-        raise StepError(f"the version PR #{n}'s CI at {sha[:12]} is not green ({why}): not merged")
+    no_ci = ""
+    if pr_ci_expected(d, up):
+        ok, text = wait_runs(slug, sha, log, event="pull_request")
+        if not ok:
+            raise StepError(f"the version PR #{n}'s CI: {text}")
+        ok, why = pr_runs_green(slug, sha)
+        if not ok:
+            raise StepError(f"the version PR #{n}'s CI at {sha[:12]} is not green ({why}): not merged")
+    else:
+        # audit 2026-12-06: Port CI runs on neoforge-* only, and an owned mod's default branch may have no PR CI at
+        # all; waiting 45 min for a run that never comes failed every attempt. No workflow there triggers on
+        # pull_request: merged once GitHub says it can be, and said so
+        pr_ = gh(f"repos/{slug}/pulls/{n}")
+        if isinstance(pr_, dict) and pr_.get("mergeable") is False:
+            raise StepError(f"the version PR #{n} cannot be merged ({pr_.get('mergeable_state')}): not merged")
+        no_ci = f" (no workflow on {ub} runs on pull_request: merged without waiting for CI)"
+        say_to(log)(f"round: bump: #{n}{no_ci}")
     m = gh(f"repos/{slug}/pulls/{n}/merge", "PUT", {"merge_method": "merge", "sha": sha})
     if not m.get("sha"):
         raise StepError(f"the version PR #{n} was not merged: {m}")
-    return f"#{n} merged ({m['sha'][:12]}): {ub} moves {said}", dict({"pr": n, "merge_sha": m["sha"]},
+    return f"#{n} merged ({m['sha'][:12]}): {ub} moves {said}{no_ci}", dict({"pr": n, "merge_sha": m["sha"]},
                                                                       **({"version": to} if to else {"versions": versions}))
 
 
@@ -2590,6 +2616,21 @@ def t_sync(st, it, log):
     return f"sync-shared committed {after[:12]} on {b}", {"commit": after}
 
 
+def kept_before(st, it, d, v):
+    """The version branch's tip as it was before this step's FIRST attempt, kept in the item's result: a retry after a
+    partial failure (a red post-merge command, a restart) still sees what the merge changed. Recomputed from the
+    already-moved branch, a retry saw nothing changed and skipped the fork's post-merge commands and REVIEW_AGAIN
+    (audit 2026-12-06; t_nochange keeps pre_push the same way)."""
+    before = (it.get("result") or {}).get("pre_merge")
+    if before is None:
+        before = git(d, "rev-parse", "--verify", "--quiet", f"refs/heads/neoforge-{v}").stdout.strip()
+        if getattr(st, "path", None):
+            with State.tx(st.path) as s2:
+                s2.item(it["id"]).setdefault("result", {})["pre_merge"] = before
+        it.setdefault("result", {})["pre_merge"] = before
+    return before
+
+
 def t_mergeup(st, it, log):
     F, x = st.fork(it["fork"]), it["extra"]
     if not x.get("from"):
@@ -2598,7 +2639,7 @@ def t_mergeup(st, it, log):
     d, v = F["dir"], it["version"]
     git(d, "fetch", "-q", "origin", check=True)
     frm = x["from"]
-    before = git(d, "rev-parse", "--verify", "--quiet", f"refs/heads/neoforge-{v}").stdout.strip()
+    before = kept_before(st, it, d, v)
     cmd = [sys.executable, TOOLS / "fork-branches.py", "cascade", "--repo", d]
     dec = st.rdir / "round/decisions" / (it["fork"].replace("/", "__") + ".decisions.json")
     if x.get("decisions_file") and dec.is_file():
@@ -2616,7 +2657,7 @@ def t_mergeup(st, it, log):
             heavy_sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "cascade", "--repo", d, f"{frm}..{v}", "--port-ref",
                               r, "--gates", "ab", "--untaken-ok", st.data["frozen"]], log)
         pn, pr_ = post_merge(st, it, before, log)
-        return f"{', '.join(refs)} carried into neoforge-{v} (--port-ref), A/B green" + pn, pr_
+        return f"{', '.join(refs)} carried into neoforge-{v} (--port-ref), A/B green" + pn, {**pr_, "pre_merge": None}
     try:
         heavy_sh(st, it, cmd + ["--gates", "ab", "--untaken-ok", st.data["frozen"]], log)
     except StepError as e:
@@ -2626,7 +2667,7 @@ def t_mergeup(st, it, log):
                             + "; ".join(open_[:6]))      # weekly round 2026-10-30: two fixers fixed the build only)
         raise
     pn, pr_ = post_merge(st, it, before, log)
-    return f"{frm} merged into neoforge-{v}, A/B green" + pn, pr_
+    return f"{frm} merged into neoforge-{v}, A/B green" + pn, {**pr_, "pre_merge": None}      # done: a later run starts afresh
 
 
 def owns(path, owned):
@@ -2709,14 +2750,14 @@ def t_resync(st, it, log):
     F, v, frm = st.fork(it["fork"]), it["version"], it["extra"]["from"]
     d = F["dir"]
     git(d, "fetch", "-q", "origin", check=True)
-    before = git(d, "rev-parse", f"refs/heads/neoforge-{v}").stdout.strip()
+    before = kept_before(st, it, d, v)
     heavy_sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "cascade", "--repo", d, f"{frm}..{v}", "--gates", "ab",
                       "--untaken-ok", st.data["frozen"]] + (["--reuse-ab"] if mod("fb").reuse_on() else []), log)
     pn, pr_ = post_merge(st, it, before, log)          # #325: what the merge brought into a path a command owns
     after = git(d, "rev-parse", f"refs/heads/neoforge-{v}").stdout.strip()
     moved = shipped_changes(d, before, after, v) if before and after and before != after else []
     return (f"{frm} brought up again: " + (f"{len(moved)} shipped file(s) changed ({', '.join(moved[:4])})" if moved
-                                           else "nothing shipped changed") + pn), {"moved": moved, **pr_}
+                                           else "nothing shipped changed") + pn), {"moved": moved, **pr_, "pre_merge": None}
 
 
 NOT_SHIPPED = (".port/", ".github/", "docs/")
@@ -2896,9 +2937,9 @@ def t_repin(st, it, log):
                 sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "ci", "--repo", d, "--target", v, "--run",
                             *kit_args(st, it)], log)
             else:
-                modid = fb.parse_props(fb.read_file(pathlib.Path(d) / "gradle.properties")).get("mod_id")
+                modid = version_modid(d)
                 if not modid:
-                    raise StepError("no mod_id in gradle.properties: run fork-branches.py ci --target <v> --modid ID --run")
+                    raise StepError(NO_MODID)
                 sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "ci", "--repo", d, "--target", v, "--modid",
                             modid, "--run", *kit_args(st, it)], log)
         after_repin(st, it, d, log)     # the fork's own derived pin files, from the version's workflows, in the commit
@@ -3110,6 +3151,24 @@ def release_gated(wf):
     return "release-gate" in needs and "needs.release-gate.result == 'success'" in rel.split("\n    steps:", 1)[0]
 
 
+def version_modid(d):
+    """The one mod's id for `fork-branches.py ci --modid` on version branch checkout d: the --modid its own Port CI
+    workflow passes ci-gates.py (what the gates step reads), else gradle.properties' mod_id. A fork whose
+    gradle.properties names the id otherwise (modid=, or only mods.toml) re-pinned with "no mod_id" every week
+    (audit 2026-12-06). None when neither names one."""
+    wf = pathlib.Path(d) / PORT_CI_WF
+    if wf.is_file():
+        m = re.search(r'--modid\s+"?([A-Za-z0-9_.-]+)"?', wf.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    fb = mod("fb")
+    return fb.parse_props(fb.read_file(pathlib.Path(d) / "gradle.properties")).get("mod_id") or None
+
+
+NO_MODID = ("no --modid in .github/workflows/port-ci.yml and no mod_id in gradle.properties: run fork-branches.py ci "
+            "--target <v> --modid ID --run")
+
+
 def render_version_ci(st, it, d, v, log):
     """Version branch v's Port CI workflows rendered again from its own checkout d (fork-branches.py ci --target v
     --run, each mod's in a repository of several, at the round's kit) -- what a re-pin does; the caller commits."""
@@ -3118,9 +3177,9 @@ def render_version_ci(st, it, d, v, log):
         sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "ci", "--repo", d, "--target", v, "--run",
                     *kit_args(st, it)], log)
         return
-    modid = fb.parse_props(fb.read_file(pathlib.Path(d) / "gradle.properties")).get("mod_id")
+    modid = version_modid(d)
     if not modid:
-        raise StepError("no mod_id in gradle.properties: run fork-branches.py ci --target <v> --modid ID --run")
+        raise StepError(NO_MODID)
     sh(st, it, [sys.executable, TOOLS / "fork-branches.py", "ci", "--repo", d, "--target", v, "--modid", modid, "--run",
                 *kit_args(st, it)], log)
 
@@ -6324,7 +6383,7 @@ def cmd_retry(a, out=print):
         # so a retried release waits for a run it already started instead of dispatching a second one
         it["result"] = {k: v for k, v in it.get("result", {}).items() if k in ("dispatching_at", "dispatched_at",
                                                                                          "dispatched_for", "pre_push",
-                                                                                         "refused_disproofs")}
+                                                                                         "pre_merge", "refused_disproofs")}
         it.pop("fixing", None)
         if a.allow:
             it["allow_once"] = True
@@ -8107,6 +8166,63 @@ def self_check_owned_round(expect):
         G.update(keep)
 
 
+def self_check_kept_before(expect):
+    """Audit 2026-12-06: a retried merge-up or resync sees what the FIRST attempt's merge changed (kept_before), so its
+    post-merge commands and REVIEW_AGAIN still run; a finished step starts afresh; the retry keeps the key."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as t_:
+        d = pathlib.Path(t_)
+        git(d, "init", "-q", "-b", "neoforge-1.21.10")
+        for k_, v_ in (("user.email", "t@example.com"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(d, "config", k_, v_)
+        (d / "a.txt").write_text("1\n", encoding="utf-8"); git(d, "add", "-A"); git(d, "commit", "-qm", "one")
+        first = git(d, "rev-parse", "HEAD").stdout.strip()
+
+        class _S:
+            path = None
+        it = {"id": "x@1.21.10:mergeup", "result": {}}
+        expect(kept_before(_S(), it, d, "1.21.10") == first, "kept_before: the tip before the first attempt")
+        (d / "a.txt").write_text("2\n", encoding="utf-8"); git(d, "commit", "-qam", "the merge")   # the attempt moved it
+        expect(kept_before(_S(), it, d, "1.21.10") == first,
+               "kept_before: a retry after the branch moved still sees the first attempt's start")
+        it["result"].update({"pre_merge": None})            # what a finished step returns
+        expect(kept_before(_S(), it, d, "1.21.10") == git(d, "rev-parse", "HEAD").stdout.strip(),
+               "kept_before: a finished step's next run starts from the branch as it is")
+    # audit 2026-12-06: the re-pin's --modid comes from the version's own workflow before gradle.properties
+    with tempfile.TemporaryDirectory() as t_:
+        d = pathlib.Path(t_)
+        (d / "gradle.properties").write_text("modid=examplemod\n", encoding="utf-8")
+        expect(version_modid(d) is None, "version_modid: neither names an id: None")
+        (d / ".github/workflows").mkdir(parents=True)
+        (d / PORT_CI_WF).write_text('      - run: |\n          python3 .port-tools/tools/ci-gates.py --repo . '
+                                    '--modid "examplemod" --base "origin/main" \\\n            --gatec "launch"\n',
+                                    encoding="utf-8")
+        expect(version_modid(d) == "examplemod", f"version_modid: read from the workflow: {version_modid(d)}")
+        (d / PORT_CI_WF).unlink()
+        (d / "gradle.properties").write_text("mod_id=examplemod\n", encoding="utf-8")
+        expect(version_modid(d) == "examplemod", "version_modid: gradle.properties' mod_id as the fallback")
+    # audit 2026-12-06: an owned fork's bump waits for PR CI only where a workflow at the frozen commit runs on it
+    with tempfile.TemporaryDirectory() as t_:
+        d = pathlib.Path(t_)
+        git(d, "init", "-q", "-b", "main")
+        for k_, v_ in (("user.email", "t@example.com"), ("user.name", "t"), ("core.autocrlf", "false")):
+            git(d, "config", k_, v_)
+        (d / "README.md").write_text("x\n", encoding="utf-8"); git(d, "add", "-A"); git(d, "commit", "-qm", "none")
+        bare = git(d, "rev-parse", "HEAD").stdout.strip()
+        (d / ".github/workflows").mkdir(parents=True)
+        (d / ".github/workflows/build.yml").write_text("on:\n  push:\n    branches: [main]\n", encoding="utf-8")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "push only")
+        push_only = git(d, "rev-parse", "HEAD").stdout.strip()
+        (d / ".github/workflows/pr.yml").write_text("on: [push, pull_request]\n", encoding="utf-8")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "pr")
+        expect(pr_ci_expected(d, bare) is False and pr_ci_expected(d, push_only) is False
+               and pr_ci_expected(d, "HEAD") is True and pr_ci_expected(d, "0" * 40) is True,
+               "pr_ci_expected: no workflows / push only: no wait; a pull_request trigger or an unreadable ref: wait")
+    import inspect
+    src = inspect.getsource(t_mergeup) + inspect.getsource(t_resync)
+    expect(src.count("kept_before(st, it, d, v)") == 2, "t_mergeup and t_resync take before from kept_before")
+
+
 def self_check_post_merge(expect):
     """#325: post_merge runs the fork's command in the version's checkout only when the merge changed a path it owns,
     templated with {mc} and the version's values, and commits what it wrote as one commit; an undefined {key} stops it."""
@@ -9423,6 +9539,7 @@ def self_check():
     self_check_settings_state(expect)
     self_check_narrowed_guard(expect)
     self_check_post_merge(expect)
+    self_check_kept_before(expect)
     self_check_owned_round(expect)
     self_check_gate_b_and_findings(expect)
     self_check_kit_pin(expect)
