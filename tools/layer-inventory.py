@@ -200,6 +200,67 @@ def _sets(repo):
     return sorted(d.name for d in src.iterdir() if d.is_dir()) if src.is_dir() else []
 
 
+NOT_MODULE = {"build", "buildSrc", "gradle", "run", "runs"}
+GRADLE_FILES = ("build.gradle", "build.gradle.kts", "gradle.properties")     # a module is a Gradle project
+
+
+def modules(repo):
+    """The top-level folders that are Gradle projects (GRADLE_FILES) holding their own src/ (a build of one module per
+    folder, or several mods: #390), sorted;
+    [] for the one-root layout. Hidden folders and Gradle's own (build, buildSrc, gradle, run) are not modules."""
+    repo = pathlib.Path(repo)
+    return sorted(d.name for d in repo.iterdir() if d.is_dir() and not d.name.startswith(".")
+                  and d.name not in NOT_MODULE and (d / "src").is_dir()
+                  and any((d / f).is_file() for f in GRADLE_FILES)) if repo.is_dir() else []
+
+
+def source_sets(repo):
+    """{set key: (java dir or None, resources dir or None, the java dir's path from the root)} of every source set:
+    the root's src/<set> keyed `<set>` (as it always was, so a one-root repository's inventory is unchanged), and each
+    module's <module>/src/<set> keyed `<module>/<set>`."""
+    repo = pathlib.Path(repo)
+    out = {}
+    for m in [""] + modules(repo):
+        base = repo / m if m else repo
+        for sset in _sets(base):
+            j, r = base / "src" / sset / "java", base / "src" / sset / "resources"
+            key = f"{m}/{sset}" if m else sset
+            out[key] = (j if j.is_dir() else None, r if r.is_dir() else None, f"{m + '/' if m else ''}src/{sset}/java")
+    return out
+
+
+def src_prefixes(repo, ref):
+    """The source trees of commit ref, by path: `src` and each `<module>/src` (modules() read from git)."""
+    r = subprocess.run(["git", "-C", str(repo), "ls-tree", "-d", "--name-only", ref], capture_output=True, text=True,
+                       encoding="utf-8")
+    tops = sorted(r.stdout.split()) if r.returncode == 0 else []
+    out = ["src"] if "src" in tops else []
+    for t in tops:
+        if t.startswith(".") or t in NOT_MODULE or t == "src":
+            continue
+        has = lambda rel: subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}:{t}/{rel}"],
+                                         capture_output=True, text=True, encoding="utf-8").returncode == 0
+        if has("src") and any(has(f) for f in GRADLE_FILES):
+            out.append(f"{t}/src")
+    return out
+
+
+def src_tree_of(repo, ref):
+    """What the inventory records as its sources' identity at ref: the src tree's id (as always), or, where modules
+    hold sources, `<path>:<tree id>` per source tree joined by commas; None when there is none."""
+    ids = []
+    for pre in src_prefixes(repo, ref):
+        r = subprocess.run(["git", "-C", str(repo), "rev-parse", f"{ref}:{pre}"], capture_output=True, text=True,
+                           encoding="utf-8")
+        if r.returncode == 0 and r.stdout.strip():
+            ids.append((pre, r.stdout.strip()))
+    if not ids:
+        return None
+    if [p for p, _ in ids] == ["src"]:
+        return ids[0][1]
+    return ",".join(f"{p}:{h}" for p, h in ids)
+
+
 def _rels(root, pattern):
     return sorted(p.relative_to(root).as_posix() for p in root.rglob(pattern) if p.is_file()) if root.is_dir() else []
 
@@ -236,15 +297,13 @@ def item_id(sset, file, kind, key):
 
 
 def src_tree(repo):
-    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:src"], capture_output=True, text=True, encoding="utf-8")
-    return r.stdout.strip() if r.returncode == 0 else None
+    return src_tree_of(repo, "HEAD")
 
 
 def build_inventory(repo):
     repo = pathlib.Path(repo)
-    sets = _sets(repo)
-    found = scan_tree({s: repo / "src" / s / "java" for s in sets if (repo / "src" / s / "java").is_dir()},
-                      {s: [repo / "src" / s / "resources"] for s in sets if (repo / "src" / s / "resources").is_dir()})
+    ss = source_sets(repo)
+    found = scan_tree({k: j for k, (j, _r, _p) in ss.items() if j}, {k: [r] for k, (_j, r, _p) in ss.items() if r})
     items = [{"id": item_id(s, f, k, key), "set": s, "file": f, "kind": k, "key": key}
              for (s, f), lst in sorted(found.items()) for k, key in lst]
     counts = {k: sum(1 for i in items if i["kind"] == k) for k in KINDS}
@@ -533,21 +592,35 @@ def account_branch(repo, root, target, mechanical, inv=None, ref="HEAD"):
         inv = json.loads(_read(p))
     fb = _fb()
     names = fb.chain(root, target)
-    sets = _sets(root)
-    pdirs = {s: root / "src" / s / "java" for s in sets if (root / "src" / s / "java").is_dir()}
-    res = {s: [root / "src" / s / "resources"] for s in sets if (root / "src" / s / "resources").is_dir()}
+    ss = source_sets(root)
+    sets = sorted(ss)
+    pdirs = {k: j for k, (j, _r, _p) in ss.items() if j}
+    res = {k: [r] for k, (_j, r, _p) in ss.items() if r}
     now = scan_tree(pdirs, {})
+    pr = fb.port_ref_of(repo, root, target, ref)
+    port_blobs = {}
+
+    def mechanical_module(path, local):
+        """A module file (<module>/src/...): the version-branch rows walk only the root src/ (fork-branches.py
+        rows_tree), so the rows alone leave a module file as the port branch has it -- mechanical when identical,
+        overlaid when a person changed it (#401 review: otherwise every module hook read as changed)."""
+        if not pr:
+            return False
+        if path not in port_blobs:
+            r = subprocess.run(["git", "-C", str(repo), "show", f"{pr}:{path}"], capture_output=True)
+            port_blobs[path] = r.stdout if r.returncode == 0 else None
+        return port_blobs[path] is not None and port_blobs[path] == local.read_bytes()
+
     overlaid = {(s, rel) for s, d in pdirs.items() for rel in _rels(d, "*.java")
-                if f"src/{s}/java/{rel}" not in mechanical}
+                if f"{ss[s][2]}/{rel}" not in mechanical
+                and not ("/" in s and mechanical_module(f"{ss[s][2]}/{rel}", d / rel))}
     dir_of = lambda t: rec / t
     drops = _drops(names, dir_of)
     stubs = _stub_files(rec / target)
     review_p = rec / target / "REVIEW.md"
     review = review_ok_names(_read(review_p)) if review_p.is_file() else {}
     beh, notes = _behaviour(root, names, dir_of)
-    pr = fb.port_ref_of(repo, root, target, ref)
-    now_src = subprocess.run(["git", "-C", str(repo), "rev-parse", f"{pr}:src"], capture_output=True, text=True,
-                             encoding="utf-8").stdout.strip() if pr else ""
+    now_src = (src_tree_of(repo, pr) or "") if pr else ""
     src_moved = bool(inv.get("src_tree") and now_src and inv["src_tree"] != now_src)
     return _account(target, inv, pdirs, res, sets, now, overlaid, drops, stubs, review, beh, notes, src_moved)
 
@@ -592,14 +665,16 @@ def inventory_of_commit(repo, c, base_label=""):
     fb = _fb()
     with tempfile.TemporaryDirectory() as d:
         base = pathlib.Path(d) / "base"
-        for path, data in fb.ref_files(repo, c, "src").items():
-            f = base / path
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(data)
+        pres = src_prefixes(repo, c)                   # src/ and each module's <module>/src/ (#390), with the Gradle
+        mods_ = [x[:-4] for x in pres if x != "src"]   # file that makes the folder a module
+        for pre in pres + [f"{m_}/{f_}" for m_ in mods_ for f_ in GRADLE_FILES]:
+            for path, data in fb.ref_files(repo, c, pre).items():
+                f = base / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(data)
         inv = build_inventory(base)
     inv["base"] = base_label
-    inv["src_tree"] = subprocess.run(["git", "-C", str(repo), "rev-parse", f"{c}:src"], capture_output=True, text=True,
-                                     encoding="utf-8").stdout.strip() or None
+    inv["src_tree"] = src_tree_of(repo, c)
     return inv
 
 
@@ -700,6 +775,30 @@ def self_check():
         expect(inv["counts"]["mixin"] == 2 and inv["counts"]["injection"] == 3 and inv["counts"]["shader-sampler"] == 2
                and inv["counts"]["registry"] == 2 and not any(i["file"].endswith("Plain.java") for i in inv["items"]),
                f"inventory counts: {inv['counts']}")
+        # #390: a repository whose sources sit in modules (<module>/src, each a Gradle project) is inventoried per module,
+        # keyed <module>/<set>; a one-root repository keeps its keys (`main`), so its inventory does not change; a
+        # folder with a src/ that is no Gradle project, and Gradle's own folders, are not modules
+        multi = d / "multi"
+        for m in ("alpha", "beta"):
+            w(multi / m / "build.gradle", "plugins {}\n")
+            w(multi / m / "src/main/java/com/example/mod/mixin/LevelRendererMixin.java", mixin)
+        w(multi / "docs/src/main/java/X.java", mixin)
+        w(multi / "buildSrc/build.gradle", "")
+        w(multi / "buildSrc/src/main/java/Y.java", mixin)
+        mi = build_inventory(multi)
+        expect(modules(multi) == ["alpha", "beta"] and sorted({i["set"] for i in mi["items"]}) == ["alpha/main", "beta/main"]
+               and mi["counts"]["mixin"] == 2 and mi["counts"]["injection"] == 4,
+               f"modules: each module's sources inventoried, keyed <module>/<set>: {modules(multi)} {mi['counts']}")
+        expect(modules(base) == [] and {i["set"] for i in inv["items"]} == {"main"}, "one root: keys unchanged")
+        g = lambda *a_: subprocess.run(["git", "-C", str(multi), *a_], capture_output=True, text=True, encoding="utf-8")
+        g("init", "-q"); g("add", "-A")
+        g("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")
+        st = src_tree_of(multi, "HEAD")
+        expect(src_prefixes(multi, "HEAD") == ["alpha/src", "beta/src"] and st and st.startswith("alpha/src:")
+               and ",beta/src:" in st, f"src_tree_of: the module trees, from git: {st}")
+        ic = inventory_of_commit(multi, "HEAD")
+        expect([i["id"] for i in ic["items"]] == [i["id"] for i in mi["items"]] and ic["src_tree"] == st,
+               "inventory_of_commit exports the modules' sources: the same inventory as the checkout's")
         # version 1.21.4: LevelRendererMixin renamed by the rows only (LevelRenderer -> LevelRenderer2: a mechanical file);
         # GlowRenderer changed by hand and lost the setShader use; OptMixin dropped (drops.txt, under a comment)
         v4 = version(d / "v4", "1.21.4", inv=inv)

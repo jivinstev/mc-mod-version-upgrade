@@ -42,6 +42,11 @@ Per-platform jars (both opt-in; without them the workflow is byte-for-byte what 
                                G:A:V), sha256-pinned; one more leg `gates (full, <label>)` runs the build and every
                                gate with it in mavenLocal instead of the default asset.
 
+With --kit-version N (an older kit, to keep a branch on its kit) the kit's own tools are read from its release (sha256
+checked) and the workflow is refused, nothing written, when it passes a kit tool an option that kit does not name
+(kit 64 and --port-ci: every gate red, #396); a kit that cannot be downloaded is a warning. MMVU_KIT_ARGS_CHECK=0 skips
+it (the self-checks' made-up kits).
+
     python3 tools/port-ci.py check --repo <fork checkout> [--kit-version N]
 
 `check` warns -- never blocks, exit 0 -- when the checkout's installed workflow pins a Port CI kit older than the newest
@@ -165,6 +170,96 @@ def probe_newest_kit(repo, floor, get=None, limit=200):
             continue
         best = n
     return best
+
+
+KIT_TOOL = re.compile(r"\.port-tools/tools/([\w.-]+\.py)")
+
+
+def kit_tool_args(workflow):
+    """{kit tool: the `--flags` the workflow passes it}: every command that runs `.port-tools/tools/<tool>.py`, its
+    backslash-continued lines joined, read up to the end of that command (`;`, `&&`, `||`, `|`, a newline)."""
+    text = re.sub(r"\\\n\s*", " ", workflow)
+    out = {}
+    for line in text.splitlines():
+        for m in KIT_TOOL.finditer(line):
+            cmd = re.split(r";|&&|\|\||\|", line[m.end():], maxsplit=1)[0]
+            out.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", cmd))
+    return out
+
+
+def kit_refusals(workflow, kit_text):
+    """What a kit would refuse in `workflow`: ["<tool> --<flag>", ...] for each argument (kit_tool_args) whose tool
+    the kit lacks or whose source never names it (argparse spells every option as a quoted literal). kit_text(tool)
+    -> the kit's tools/<tool> source, or None. The generator writes today's arguments; an older kit (--kit-version
+    N, to keep a branch on its kit) may not take them: kit 64 refused --port-ci and every gate went red (#396)."""
+    bad = []
+    for tool, flags in sorted(kit_tool_args(workflow).items()):
+        src = kit_text(tool)
+        if src is None:
+            # a tool the workflow only runs when the kit has it (`[ ! -f .port-tools/tools/<tool> ]` ... exit 0) is
+            # not a refusal: an older kit skips that step by design
+            if not re.search(r"\[\s*!?\s*-f\s+\S*\.port-tools/tools/" + re.escape(tool) + r"\b", workflow):
+                bad.append(f"{tool} (not in the kit)")
+            continue
+        bad += [f"{tool} {f}" for f in sorted(flags) if f'"{f}"' not in src and f"'{f}'" not in src]
+    return bad
+
+
+def kit_sources(repo, version, sha, get_bytes=None):
+    """tool name -> source text of Port CI kit `version`'s tools/, from its release tarball, checked against `sha`."""
+    import hashlib, io, tarfile, urllib.request
+    if get_bytes is None:
+        def get_bytes(url):
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "port-ci"}), timeout=60) as r:
+                return r.read()
+    data = get_bytes(f"https://github.com/{repo}/releases/download/port-ci-kit-v{version}/port-ci-kit-v{version}.tar.gz")
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError(f"port-ci-kit-v{version}.tar.gz does not match its sha256 {sha}")
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        for mem in tf.getmembers():
+            name = mem.name.lstrip("./")
+            if mem.isfile() and re.fullmatch(r"tools/[\w.-]+\.py", name):
+                out[name.split("/", 1)[1]] = tf.extractfile(mem).read().decode("utf-8", errors="replace")
+    return out
+
+
+def kit_args_check():
+    """#396 item 3: an older kit's refusal is found before the workflow is written."""
+    ok = True
+    for name, deps in GOLDEN_CASES:
+        wf = (GOLDEN / f"port-ci-{name}.yml").read_text(encoding="utf-8")
+        args = kit_tool_args(wf)
+        here = lambda tool: (ROOT / "tools" / tool).read_text(encoding="utf-8") if (ROOT / "tools" / tool).is_file() else None
+        ok &= want(f"kit args: {name} passes ci-gates.py its options", {"--repo", "--modid", "--base", "--port-ci"}
+                   <= args.get("ci-gates.py", set()), "the gate options", args)
+        ok &= want(f"kit args: today's tools take every argument {name} passes", kit_refusals(wf, here) == [], [],
+                   kit_refusals(wf, here))
+        old = lambda tool: here(tool).replace('"--port-ci"', '"--other"') if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without --port-ci is refused for {name}", kit_refusals(wf, old) == ["ci-gates.py --port-ci"],
+                   ["ci-gates.py --port-ci"], kit_refusals(wf, old))
+        nomani = lambda tool: None if tool == "port-manifest.py" else here(tool)
+        ok &= want(f"kit args: a kit without the guarded port-manifest.py is not refused for {name}",
+                   kit_refusals(wf, nomani) == [], [], kit_refusals(wf, nomani))
+        noci = lambda tool: None if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without ci-gates.py is refused for {name}",
+                   kit_refusals(wf, noci) == ["ci-gates.py (not in the kit)"], ["ci-gates.py (not in the kit)"],
+                   kit_refusals(wf, noci))
+    import hashlib, io, tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for n, body in (("tools/ci-gates.py", b'ap.add_argument("--repo")'), ("MANIFEST.txt", b"x")):
+            ti = tarfile.TarInfo(n); ti.size = len(body); tf.addfile(ti, io.BytesIO(body))
+    blob = buf.getvalue()
+    src = kit_sources("o/m", 3, hashlib.sha256(blob).hexdigest(), get_bytes=lambda u: blob)
+    ok &= want("kit args: kit_sources reads tools/ from the tarball", src == {"ci-gates.py": 'ap.add_argument("--repo")'},
+               "ci-gates.py only", src)
+    try:
+        kit_sources("o/m", 3, "0" * 64, get_bytes=lambda u: blob)
+        ok &= want("kit args: a kit whose sha256 differs is refused", False, "ValueError", "read")
+    except ValueError:
+        pass
+    return ok
 
 
 def kit_pin(repo, version=None, sha=None, floor=None, get=None, say=None):
@@ -3200,6 +3295,7 @@ def promote_note_check(workflow):
 
 
 def self_check():
+    os.environ["MMVU_KIT_ARGS_CHECK"] = "0"      # the fixtures pin made-up kits: no kit download from a self-check
     t = TEMPLATE.read_text(encoding="utf-8")
     v = {k: f"<{k}>" for k in set(re.findall(r"(?<!\$)\{\{([A-Z0-9_]+)\}\}", t))}
     v["PRE_BUILD"] = pre_build(["owner/lib@neoforge-1.21.1"])
@@ -3413,6 +3509,7 @@ def self_check():
     ok &= gradle_cache_check()
     ok &= records_check()
     ok &= kit_probe_check()
+    ok &= kit_args_check()           # #396: an older kit's refusal, before writing
     ok &= workflow_check_check()
     ok &= reuse_check()
     ok &= default_branch_check()
@@ -3530,6 +3627,19 @@ def main():
     values = mod_values(values, mod_dir, name, also)
     values = gatec_values(values, fork_gatec_at(proj, mc))      # .port/<mc>/gate-c.json: the fork's own Gate C job
     out = mod_push(render(TEMPLATE.read_text(encoding="utf-8"), values), values)
+    if a.kit_version is not None and os.environ.get("MMVU_KIT_ARGS_CHECK") != "0":
+        # an older kit, chosen by hand: refuse to write a workflow that kit cannot run (#396 item 3)
+        try:
+            src = kit_sources(mrepo, kver, ksha)
+            bad = kit_refusals(out, src.get)
+        except Exception as e:      # noqa: BLE001 -- said; the workflow is written as before
+            print(f"port-ci: WARNING: could not read Port CI kit v{kver} to check the arguments the workflow passes it "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            bad = []
+        if bad:
+            sys.exit(f"port-ci: Port CI kit v{kver} does not take what this workflow passes it: {', '.join(bad)}. "
+                     f"Render it at a kit that does (drop --kit-version for the newest), or use the port-ci.py of "
+                     f"the commit that published kit v{kver}. Nothing was written.")
     if a.print:
         print(out); return 0
     wfile = mod_workflow(name)
@@ -3556,7 +3666,11 @@ def main():
     if a.trailer:
         msg += "\n" + "\n".join(a.trailer) + "\n"
     r = git(repo, "commit", "-q", "-m", msg)
-    print(r.stdout + r.stderr or f"committed {wfile} on {branch}")
+    who = git(repo, "log", "-1", "--format=%an <%ae>").stdout.strip() if r.returncode == 0 else ""
+    # the identity is the checkout's git config (user.name/user.email, or GIT_AUTHOR_*): said, so a wrong one is seen
+    # before the push, not after (#396); trailers only with --trailer
+    print(r.stdout + r.stderr or f"committed {wfile} on {branch} as {who}"
+          + ("" if a.trailer else " (no --trailer: add the session's attribution trailers with --trailer, or amend)"))
     return r.returncode
 
 
