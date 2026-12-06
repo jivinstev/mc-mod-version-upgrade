@@ -400,7 +400,7 @@ final class PlaytestRunner {
     }
 
     /** Every 1.21 gamerule name and the id 1.21.11/26.x gave the same rule (read from the 26.3 server's GameRules; the
-     *  1.21.10 names from its GameRules class). A command naming the old one is retried under the new id when it fails,
+     *  1.21.10 names from its GameRules class; checked against 1.21.11's own world-upgrade fixer, which maps the same pairs). A command naming the old one is retried under the new id when it fails,
      *  so one script runs on every carrier version. doFireTick and allowFireTicksAwayFromPlayer have none: 26.x replaced
      *  them with a number (fire_spread_radius_around_player). tools/playtest-lint.py reads this table. */
     static final Map<String, String> RENAMED_GAMERULES = Map.ofEntries(
@@ -444,6 +444,7 @@ final class PlaytestRunner {
         Map.entry("locatorBar", "locator_bar"),
         Map.entry("allowEnteringNetherUsingPortals", "allow_entering_nether_using_portals"),
         Map.entry("spawnMonsters", "spawn_monsters"), Map.entry("commandBlocksEnabled", "command_blocks_work"),
+        Map.entry("enableCommandBlocks", "command_blocks_work"),
         Map.entry("spawnerBlocksEnabled", "spawner_blocks_work"));
 
     /** The renamed rules whose meaning turned around (disableRaids true is raids false): the value is flipped. */
