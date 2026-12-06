@@ -221,6 +221,37 @@ def kit_sources(repo, version, sha, get_bytes=None):
     return out
 
 
+def kit_args_check():
+    """#396 item 3: an older kit's refusal is found before the workflow is written."""
+    ok = True
+    for name, deps in GOLDEN_CASES:
+        wf = (GOLDEN / f"port-ci-{name}.yml").read_text(encoding="utf-8")
+        args = kit_tool_args(wf)
+        here = lambda tool: (ROOT / "tools" / tool).read_text(encoding="utf-8") if (ROOT / "tools" / tool).is_file() else None
+        ok &= want(f"kit args: {name} passes ci-gates.py its options", {"--repo", "--modid", "--base", "--port-ci"}
+                   <= args.get("ci-gates.py", set()), "the gate options", args)
+        ok &= want(f"kit args: today's tools take every argument {name} passes", kit_refusals(wf, here) == [], [],
+                   kit_refusals(wf, here))
+        old = lambda tool: here(tool).replace('"--port-ci"', '"--other"') if tool == "ci-gates.py" else here(tool)
+        ok &= want(f"kit args: a kit without --port-ci is refused for {name}", kit_refusals(wf, old) == ["ci-gates.py --port-ci"],
+                   ["ci-gates.py --port-ci"], kit_refusals(wf, old))
+    import hashlib, io, tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for n, body in (("tools/ci-gates.py", b'ap.add_argument("--repo")'), ("MANIFEST.txt", b"x")):
+            ti = tarfile.TarInfo(n); ti.size = len(body); tf.addfile(ti, io.BytesIO(body))
+    blob = buf.getvalue()
+    src = kit_sources("o/m", 3, hashlib.sha256(blob).hexdigest(), get_bytes=lambda u: blob)
+    ok &= want("kit args: kit_sources reads tools/ from the tarball", src == {"ci-gates.py": 'ap.add_argument("--repo")'},
+               "ci-gates.py only", src)
+    try:
+        kit_sources("o/m", 3, "0" * 64, get_bytes=lambda u: blob)
+        ok &= want("kit args: a kit whose sha256 differs is refused", False, "ValueError", "read")
+    except ValueError:
+        pass
+    return ok
+
+
 def kit_pin(repo, version=None, sha=None, floor=None, get=None, say=None):
     """(version, sha256) of the Port CI kit the workflow downloads: the newest published kit unless a version is
     given, and the sha256 its release's own SHA256SUMS states unless one is given. A fork's CI then trusts a
@@ -3136,37 +3167,6 @@ def run_blocks(text):
         elif cur is not None:
             cur.append(line)
     return ["\n".join(b) for b in out]
-
-
-def kit_args_check():
-    """#396 item 3: an older kit's refusal is found before the workflow is written."""
-    ok = True
-    for name, deps in GOLDEN_CASES:
-        wf = (GOLDEN / f"port-ci-{name}.yml").read_text(encoding="utf-8")
-        args = kit_tool_args(wf)
-        here = lambda tool: (ROOT / "tools" / tool).read_text(encoding="utf-8") if (ROOT / "tools" / tool).is_file() else None
-        ok &= want(f"kit args: {name} passes ci-gates.py its options", {"--repo", "--modid", "--base", "--port-ci"}
-                   <= args.get("ci-gates.py", set()), "the gate options", args)
-        ok &= want(f"kit args: today's tools take every argument {name} passes", kit_refusals(wf, here) == [], [],
-                   kit_refusals(wf, here))
-        old = lambda tool: here(tool).replace('"--port-ci"', '"--other"') if tool == "ci-gates.py" else here(tool)
-        ok &= want(f"kit args: a kit without --port-ci is refused for {name}", kit_refusals(wf, old) == ["ci-gates.py --port-ci"],
-                   ["ci-gates.py --port-ci"], kit_refusals(wf, old))
-    import hashlib, io, tarfile
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for n, body in (("tools/ci-gates.py", b'ap.add_argument("--repo")'), ("MANIFEST.txt", b"x")):
-            ti = tarfile.TarInfo(n); ti.size = len(body); tf.addfile(ti, io.BytesIO(body))
-    blob = buf.getvalue()
-    src = kit_sources("o/m", 3, hashlib.sha256(blob).hexdigest(), get_bytes=lambda u: blob)
-    ok &= want("kit args: kit_sources reads tools/ from the tarball", src == {"ci-gates.py": 'ap.add_argument("--repo")'},
-               "ci-gates.py only", src)
-    try:
-        kit_sources("o/m", 3, "0" * 64, get_bytes=lambda u: blob)
-        ok &= want("kit args: a kit whose sha256 differs is refused", False, "ValueError", "read")
-    except ValueError:
-        pass
-    return ok
 
 
 def self_check():
