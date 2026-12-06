@@ -3103,6 +3103,29 @@ def run_blocks(text):
     return ["\n".join(b) for b in out]
 
 
+def _run_inline(script, cwd, env):
+    """Run a workflow step's python in this process (a subprocess per case cost Windows CI ~30 s): its cwd and
+    environment for the call, its exit as a returncode, its prints captured. -> an object like CompletedProcess."""
+    import contextlib, io, types
+    out, err, rc = io.StringIO(), io.StringIO(), 0
+    here, old_env = os.getcwd(), dict(os.environ)
+    try:
+        os.chdir(cwd)
+        os.environ.clear(); os.environ.update(env)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                exec(compile(script, "<promote step>", "exec"), {"__name__": "__main__"})
+            except SystemExit as e:
+                if isinstance(e.code, str):
+                    print(e.code, file=sys.stderr); rc = 1
+                else:
+                    rc = e.code or 0
+    finally:
+        os.chdir(here)
+        os.environ.clear(); os.environ.update(old_env)
+    return types.SimpleNamespace(returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
+
+
 def promote_note_check(workflow):
     """#395, end to end: the note a `/promote` comment dispatches (plan-promote.py played_notes), and one typed by hand
     with an issue URL, go through the rendered workflow's promote script and then publish's release notes
@@ -3141,7 +3164,7 @@ def promote_note_check(workflow):
                 (d / ".github/port-publish.json").write_text("{}", encoding="utf-8")
             env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9",
                        HOW="verified" if promotes == "verified" else "played")
-            r = subprocess.run([sys.executable, "-c", script], cwd=d, env=env, capture_output=True, text=True, encoding="utf-8")
+            r = _run_inline(script, d, env)
             notes_md = d / "notes.md"
             got = notes_md.read_text(encoding="utf-8") if notes_md.exists() else None
         finally:
