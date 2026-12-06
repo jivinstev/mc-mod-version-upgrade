@@ -57,6 +57,26 @@ Only the repository's human maintainer merges pull requests into main. An agent 
 drives it to green (CI, review comments), but never merges, approves or enables auto-merge on this repository -- even
 when every check is green and even when the merge is needed to publish a kit.
 
+## Every change gets an independent correctness review
+
+The maintainer's standing rule: get the codebase right rather than move fast. Green CI shows a change does what
+its own tests say, not that it is the right fix or that it works for every kind of fork. So before a PR is handed to
+the maintainer (its first "ready" comment, or a summary that says it is green), the agent that wrote it runs the
+`mmvu-reviewer` agent (`.claude/agents/mmvu-reviewer.md`) on it:
+
+- give the reviewer the PR (or branch) and the issues it claims to fix, never your own reasoning or conclusions, so
+  it is not anchored on them; one reviewer per PR, and they may run in parallel;
+- it reviews design (the right fix, at the root cause, the simplest that meets the need, compatible with forks on
+  older kits and workflows) and implementation, across the cases MMVU supports: single-version and version-branch
+  forks, ports and owned mods, one mod / several mods / multi-module repositories, libraries and dependents, 1.21.x
+  and 26.x, Linux / macOS / Windows, CI / a person's machine / a cloud session, first runs and re-runs;
+- fix every *wrong* and *risk* finding (or answer it in the PR with the evidence that it does not apply), and say in
+  the PR what the review found and what changed; a *design* finding the author disagrees with goes to the maintainer,
+  stated plainly, never silently dropped;
+- after fixes that change behaviour, review again.
+
+The review informs the maintainer; it never approves or merges (see "Merging").
+
 ## Driving a real client: there is already a scripting language — do not write a second one
 
 **PLAYTEST** runs a script of Minecraft commands and `@` directives in a REAL client, on every
