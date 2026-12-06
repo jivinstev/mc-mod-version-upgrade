@@ -340,6 +340,34 @@ re-merge here: git's own merge does it, with the rename rows applied as a tool.
    pre-release when the gates are green at the tag (marked in the dependent's DEPS.md), never `--allow-undone-library`;
    the dependent's version is done, and may be promoted, only once the library's is.
 
+
+### A port fix on one version (no ladder run)
+
+When the owner wants ONE version fixed and re-verified -- a defect found at 26.3 in a promotion review, say -- and not
+the whole ladder run again (#396). It works on either kind of fork; on a version-branch fork it touches only
+`neoforge-<v>`, never the versions above or below (carry the fix up later with the plain cascade, step 3 above, if
+they need it too).
+
+1. **A PR into that version's branch** on each repository the fix touches (a library first): a work branch cut from
+   `origin/neoforge-<v>`, the fix, its gates (`fork-port.py --repo DIR --target <v> --from-stage measure`, or the
+   single-version gates), and when the workflow must change, `fork-branches.py ci --repo DIR --target <v> --here
+   --trailer "..."` renders it on that work branch (`--modid ID` for one mod). The PR merges by step 6's rule.
+2. **A re-cut release of that version**: Port CI with `release=true` on `neoforge-<v>` after the merge. The tag is
+   `<mod>-<ver>-mc<v>-rN` (Port CI counts N up when the plain tag already exists at another commit).
+3. **The dependent's re-pin is its own step, after the library's `-rN`.** A dependent's Gate B and Gate C load the
+   library's RELEASED jar that its version branch pins, so a fix in the library is invisible to the dependent until
+   the library's `-rN` is released and the dependent re-pinned to it (`layer-deps.py resolve` only warns about a newer
+   re-cut; nothing re-pins by itself). On the dependent: a work branch from `origin/neoforge-<v>`, `layer-deps.py
+   resolve --repo DEP --target <v> --port-release owner/lib@<the library's -rN tag>`, then `fork-branches.py ci --repo
+   DEP --target <v> --here` (the workflow's pin), its gates, a PR, merged, and its own `-rN` release (step 2). A
+   single-version dependent re-pins its head with `layer-deps.py head-repin --repo DEP --port-release
+   owner/lib@<tag> --branch <head>` instead.
+4. **That version's playtest** of the new tag (playtest-run, or the carrier playtests' CI record), and only then
+   **promote** it (`/promote <v>` on the plan issue, or `port-ci.py promote --tag <tag> --played-by LOGIN`), the library
+   before its dependent. Publishing follows the promotion in the same run.
+
+The round's state, its other versions and its ledger are untouched; say in each PR that it is a one-version fix.
+
 ## The weekly cycle (both halves installed only by "Setup" below)
 
 The cycle is weekly, not nightly, for every fork set (a library and its dependents, or one fork alone), single-version
