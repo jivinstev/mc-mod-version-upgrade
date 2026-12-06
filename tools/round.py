@@ -2462,7 +2462,7 @@ def take_commit(st, it):
 
 
 def pr_ci_expected(d, ref):
-    """Does any workflow at commit `ref` of checkout d trigger on pull_request (or pull_request_target)? True when
+    """Does any workflow at commit `ref` of checkout d trigger on pull_request (or its _target variant)? True when
     the list cannot be read, so the round waits as it always did; False only when every workflow plainly has none."""
     r = git(d, "ls-tree", "--name-only", f"{ref}:.github/workflows")
     if r.returncode:
@@ -2471,7 +2471,7 @@ def pr_ci_expected(d, ref):
         if not name.endswith((".yml", ".yaml")):
             continue
         text = git(d, "show", f"{ref}:.github/workflows/{name}").stdout
-        if re.search(r"\bpull_request(?:_target)?\b", text):
+        if re.search(r"\bpull_request\w*", text):           # pull_request and its _target variant
             return True
     return False
 
