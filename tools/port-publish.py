@@ -723,6 +723,12 @@ def publish(repo, tag, dry=False, manual=False, platform=None):
     mod_ledger(repo, cfg.get("modid"))
     repo_slug = slug_of(repo)
     cfg["port_branch"] = checked_out_branch(repo)       # where a port dependency's own config is read (port_config)
+    if not manual and not cfg.get("auto", False):
+        # a promote run (or a release promoted in the UI) on a fork that publishes only by hand: not a failure, so a
+        # good promote does not read as a red run (#382); the manual dispatch is unchanged
+        print(f"::notice::{tag} not published: auto is off in the config -- publish it with the manual dispatch "
+              f"(publish = {tag})")
+        return 0
     release = gh("GET", f"/repos/{repo_slug}/releases/tags/{tag}")
     why = gate(repo, cfg, tag, release, manual)
     if why:
