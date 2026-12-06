@@ -393,7 +393,7 @@ A command that fails fails its step. The directives are:
   a step aside when walking makes no headway; with a box he does not walk out of it, and walks back in if a hit knocks
   him out. Who is left is the server's answer, not the client's view. It fails at the time limit naming each one left
   and where, and fails when it matches nothing alive at all;
-- control and evidence: `@wait`, `@allow error <regex>`, `@shot <name>`, `@continue-on-fail` and `@end`.
+- control and evidence: `@wait`, `@allow error <regex>`, `@shot <name>` (a name starting `hero`, `@shot hero-boss-down`, is a hero shot the promotion review pins first), `@continue-on-fail` and `@end`.
 - header only: `@world [flat|normal] [structures] [seed=<n>]` (default flat, seed 0; `structures` adds the flat world's villages and strongholds) and `@continue-on-fail`. An `@intent` inside a
   step is that step's purpose.
 
@@ -482,7 +482,7 @@ the mod's KNOWN GOOD (`playtest/known-good/<mod>.json` on `gate-data`): one per 
 `python3 tools/promotion-review.py build --repo OWNER/REPO --tag TAG [--tag TAG ...] --out DIR` writes a static review
 page: per playtest a row per shot, the known good on the left and a column per rung, with flags for a person to look
 at (a shot missing on a rung, with why: the playtest did not run there, it failed at an earlier step, or that step took no such frame; a dark or flat frame, more missing-texture magenta than the known good's frame shows (a mod's own pink text
-reads as magenta too), a large difference from the known good, a failed step) and a reviewer's notes (`--notes`). Flags are triage, never a verdict: `/promote` stays the only gate. `--single-file` writes `index.html` alone, every frame inside it scaled to `--max-width` (480 px, a JPEG when Pillow is installed), so the page is shared or published as one file.
+reads as magenta too), a large difference from the known good, a failed step) and a reviewer's notes (`--notes`). Flags are triage, never a verdict: `/promote` stays the only gate. The page has one section per playtest headed by its verdict on each rung (open when one failed or a shot is flagged), the playtest's hero shots first, then a slider that shows the same shot on every rung at once (arrow keys step; a flagged shot's button jumps to it; "show all" lists every shot, as the page does without JavaScript); `review.json` gives each playtest's verdicts and heroes. `--single-file` writes `index.html` alone, every frame inside it scaled to `--max-width` (480 px, a JPEG when Pillow is installed), so the page is shared or published as one file.
 
 ## Skills: in Claude Code, or from the command line
 

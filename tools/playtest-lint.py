@@ -31,6 +31,8 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
                                    match = case-insensitive substring of the text or of a translation key, or /regex/;
                                    chat counts from the step's start (the first step's: from the join)
     @shot <name>                   a screenshot <out>/<NN>-<name>.png
+                                   (a name starting `hero` -- `@shot hero-boss-down` -- is the playtest's hero
+                                   shot: promotion-review.py pins it above the rest)
     @goto structure <id | #tag> [in <dimension>]   travel to the nearest naturally generated one (/locate), inside its start piece
     @fight <selector | UUID> within <duration> [inside <x0> <z0> <x1> <z1>]   (block columns; ~ relative to him at
                                    the start; within at least 1s) beat every entity it matches with what is in his hand:
