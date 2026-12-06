@@ -210,7 +210,8 @@ version was set up); and a fork's **generated files** -- what its build makes fr
   place of the pinned jar with the same coordinates, and such a run never releases; its later steps get
   `PORT_CI_DEP_OVERRIDE=group:artifact[,...]`, the coordinates it replaced, so a build that checks its own pin's
   sha256 can accept exactly those on that run. A workflow rendered before these
-  two inputs is reported stale by `port-ci.py check` and `fork-branches.py ci-check`, like an older kit. Once a person
+  two inputs is reported stale by `port-ci.py check` and `fork-branches.py ci-check`, like an older kit. `port-ci.py --kit-version N` (an older kit) reads that kit's tools first and refuses, writing
+  nothing, a workflow that passes a kit tool an option the kit does not take. Once a person
   has played it, `port-ci.py promote` makes it a full Release that records who played it; the newest full Release
   is the fork's official baseline.
 - **Defects the authors' original already has** are proved pre-existing (their branch, their commit), then
