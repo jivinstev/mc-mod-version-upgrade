@@ -497,7 +497,7 @@ jobs:
             echo "::error::$TAG was not built from ${GITHUB_REF_NAME}; promote it from the branch it was built on"; exit 1
           fi
           python3 - <<'PY'
-          import datetime, json, os, re, sys
+          import datetime, glob, json, os, re, sys
           r = json.load(open("rel.json"))
           why = ("it is already a full Release" if not r["isPrerelease"] else
                  "it is a draft" if r["isDraft"] else
@@ -513,14 +513,14 @@ jobs:
           # publish refuses public notes that link a numbered issue, and this note is copied into them: an issue or
           # pull request link becomes owner/repo#N text, so a promotion never needs its notes edited to publish
           for pat, to in ((r"\[([^\]]*)\]\((https?://[^\s)]*/(?:issues|pull)/\d+[^\s)]*)\)", r"\1 (\2)"),
-                          (r"https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"\1#\2"),
-                          (r"https?://[^\s)\]]*/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"#\1")):
+                          (r"(?i:(?:https?://)?(?:www\.)?github\.com)/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"\1#\2"),
+                          (r"(?:https?://)?[\w.-]+\.\w+(?:/[^\s)\]]*)?/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"#\1")):
               what = re.sub(pat, to, what)
           # and a fork that publishes refuses, before promoting, a note publish would refuse for naming a defect
           words = re.compile(r"\b(pre-existing|defects?|bugs?|bugfix|crash\w*|broken|disconnect\w*|hangs?|"
                              r"workaround|fixes|fixed)\b", re.I)
           w = words.search(what)
-          if w and os.path.exists(".github/port-publish.json"):
+          if w and glob.glob(".github/port-publish*.json"):   # one mod's, or each mod's of several
               sys.exit(f"::error::will not promote {os.environ['TAG']}: played_notes names a defect ('{w.group(0)}'), "
                        "which the public release notes may not; dispatch again with other words. Nothing was changed")
           line += (f": {what}." if what else ".") + f" Promoted to a full Release by [this run]({os.environ['RUN_URL']})."
@@ -533,7 +533,11 @@ jobs:
           open("notes.md", "w").write(r["body"].replace(mark, line))
           PY
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest --notes-file notes.md
-          echo "Promoted $TAG (played by @$WHO)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${HOW:-played}" = verified ]; then
+            echo "Promoted $TAG (verified; promotion authorized by @$WHO)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Promoted $TAG (played by @$WHO)" >> "$GITHUB_STEP_SUMMARY"
+          fi
       # The install manifest (.github/port-install.json, what install-port.py installs) then names the promoted jar and
       # the sibling jars this workflow pins: tools/port-manifest.py refresh, committed as data ([skip ci]) to the port
       # branch only, and only where the branch has a manifest. The commit sits on top of the

@@ -644,9 +644,9 @@ def tag_version(tag, target):
 
 
 def pinned_url(url):
-    """A download URL as a pin stores it: the asset's real name (`+`, not the API's %2B), so a stored pin is one
+    """A download URL as a pin stores it: `+` for the API's %2B (the asset's real name, as Port CI spells it), so a stored pin is one
     canonical string, the one Port CI's workflows spell; readers still decode an older %2B pin (#385, #393)."""
-    return urllib.parse.unquote(url)
+    return re.sub(r"%2[Bb]", "+", url)       # only `+`: a decoded %20 would split the "<url> <sha256>" pin
 
 
 def recut_number(tag):
@@ -1008,7 +1008,10 @@ def resolve(repo, target, checkouts, lookups=None, dry_run=False, pins=None, all
             row["role"] = roles.get(f"port:{spec['repo']}", "required")
             pin = pins.get(ga)
             co = checkouts.get(spec["repo"])
-            ver = f"{ga}:{release_port_version(spec, target, co)[0]}"     # a --port-release tag's own version (#393)
+            # the version a --port-release tag carries (#393); with no sibling named this run, the tag of the release the
+            # kept pin downloads from, so an earlier re-pin to a newer tag is kept, not dropped
+            kept_tag = re.search(r"/releases/download/([^/\s]+)/", (pin or ("", ""))[1] or "") if co is None else None
+            ver = f"{ga}:{release_port_version(spec, target, co if co is not None else (kept_tag.group(1) if kept_tag else None))[0]}"
             if co is not None:
                 # library first: the dependent's target T builds only against a library T that is done
                 done, why, notes = lk["library_done"](spec["repo"], co, target)
@@ -1960,6 +1963,15 @@ def self_check():
         expect(not ported and current_pins(repo, "1.21.4") == {"com.example:lib": pin},
                f"an earlier port_jar pin is kept: {current_pins(repo, '1.21.4')} {ported}")
         expect(pinned == [("com.example:lib", "1.0-mc1.21.4", pin[1])], f"a kept pin is installed into mavenLocal: {pinned}")
+        # #393 review: a pin an earlier --port-release moved to a NEWER tag's version is kept too (the version read
+        # from the tag in its URL, not the workflow's older one), not dropped as a required miss
+        newer = ("com.example:lib:1.3-mc1.21.4",
+                 "https://github.com/owner/lib/releases/download/lib-1.3-mc1.21.4-r2/lib-1.3_a-mc1.21.4.jar " + "c" * 64)
+        ported[:] = []
+        rows, stop = resolve(repo, "1.21.4", {}, lk_p, pins={"com.example:lib": newer})
+        lib_ = rows[[r["module"] for r in rows].index("lib")]
+        expect(stop is None and not ported and lib_.get("pin") == newer[1] and lib_.get("to") == newer[0],
+               f"a newer-tag pin is kept by a resolve that does not name the sibling: {stop} {ported} {lib_}")
         # a kept pin that was a library pre-release stays marked (review of #147: a later resolve that did not name the
         # library dropped the DEPS.md mark, and the dependent read done)
         rows, stop = resolve(repo, "1.21.4", {}, lk_p, pins={"com.example:lib": pin})

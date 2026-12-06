@@ -94,10 +94,18 @@ def played_notes(slug, number, rec_url=None):
     return note
 
 
+INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060"))   # BOM, zero-width space/joiners, word joiner
+
+
+def clean(body):
+    """A comment's text without the invisible characters an app or a paste can put first (strip() keeps them)."""
+    return (body or "").translate(INVISIBLE)
+
+
 def parse_command(body):
     """The comment's first line -> None (not a /promote), [] (every version the round cut) or the versions named.
     Bad for a /promote whose arguments are not Minecraft versions."""
-    first = ((body or "").strip().splitlines() or [""])[0].strip()
+    first = ((clean(body)).strip().splitlines() or [""])[0].strip()
     m = re.match(r"^/promote(?=\s|$)(.*)$", first)
     if not m:
         return None
@@ -110,7 +118,7 @@ def parse_command(body):
 
 def wants_verified(body):
     """`/promote verified [versions]`: accepted by the carrier playtests rather than played (#382)."""
-    first = ((body or "").strip().splitlines() or [""])[0]
+    first = (clean(body).strip().splitlines() or [""])[0]
     return bool(re.match(r"^/promote(?=\s|$)", first.strip())) and "verified" in [w.lower() for w in re.split(r"[\s,]+", first)]
 
 
@@ -476,7 +484,7 @@ def self_check():
            and "26.3: not promoted" in reply and "o/dep" in reply, f"owner, two versions: one dispatched, one refused: {rc} {reply} {d}")
     # #395: the owner's comment posted through a GitHub App, its body starting with a blank line, promotes
     api, log = fake(rel)
-    via = ev("\r\n  /promote 1.21.8\nplayed both")
+    via = ev("\ufeff\r\n \u200b /promote 1.21.8\nplayed both")
     via["comment"]["performed_via_github_app"] = {"slug": "some-app", "name": "Some App"}
     reply, rc = handle(via, cfg, "o/lib", api, k, sleep=lambda s: None)
     d = [x for x in log if x[1].endswith("/dispatches")]

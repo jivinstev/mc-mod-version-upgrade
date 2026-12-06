@@ -549,8 +549,8 @@ def notes(cfg, tag, release, repo_slug, is_owned=False):
 # GitHub issue or pull request URL becomes owner/repo#N, any other issue URL #N.
 PLAYED_LINK_REWRITES = (
     (r"\[([^\]]*)\]\((https?://[^\s)]*/(?:issues|pull)/\d+[^\s)]*)\)", r"\1 (\2)"),
-    (r"https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"\1#\2"),
-    (r"https?://[^\s)\]]*/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"#\1"),
+    (r"(?i:(?:https?://)?(?:www\.)?github\.com)/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"\1#\2"),
+    (r"(?:https?://)?[\w.-]+\.\w+(?:/[^\s)\]]*)?/(?:issues|pull)/(\d+)(?:[#?/][^\s)\]]*[^\s)\].,;:])?", r"#\1"),
 )
 
 
@@ -1161,7 +1161,8 @@ def self_check():
     # a release promoted with a link to a numbered issue in its Played-by line (a comment promotion before #395)
     # publishes as it is: the link becomes owner/repo#N text, nobody edits the notes
     for link in ("https://github.com/o/f/issues/7", "[the plan](https://github.com/o/f/issues/7)",
-                 "https://github.com/o/f/pull/7#issuecomment-1", "https://example.invalid/t/issues/7"):
+                 "https://github.com/o/f/pull/7#issuecomment-1", "https://example.invalid/t/issues/7",
+                 "github.com/o/f/issues/7", "https://GitHub.com/o/f/issues/7", "example.invalid/t/issues/7"):
         pb = {"body": f"x\n\nPlayed by @someone on 2026-12-06: reviewed carrier playtests and {link}. Promoted to a "
                       "full Release by [this run](https://github.com/o/f/actions/runs/9)."}
         for owned in (False, True):

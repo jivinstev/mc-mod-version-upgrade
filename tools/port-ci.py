@@ -2223,8 +2223,11 @@ def _without_reuse(wf):
         wf = _cut(wf, "      accepted_by:\n", "      publish:\n")
         wf = wf.replace("          HOW: ${{ inputs.accepted_by }}\n", "")
         wf = _cut(wf, '          if os.environ.get("HOW", "played") == "verified":', '          open("notes.md"')
+        wf = wf.replace('          if [ "${HOW:-played}" = verified ]; then\n            echo "Promoted $TAG (verified; promotion '
+                        'authorized by @$WHO)" >> "$GITHUB_STEP_SUMMARY"\n          else\n  ', "")
+        wf = wf.replace('"$GITHUB_STEP_SUMMARY"\n          fi\n', '"$GITHUB_STEP_SUMMARY"\n', 1)
     if "          # publish refuses public notes that link" in wf:      # a later change: promote's note (#395)
-        wf = _cut(wf.replace("import datetime, json, os, re, sys", "import datetime, json, os, sys"),
+        wf = _cut(wf.replace("import datetime, glob, json, os, re, sys", "import datetime, json, os, sys"),
                   "          # publish refuses public notes that link", '          line += (f": {what}."')
     wf = wf.replace(pre, "").replace(post, "").replace("            ${{ runner.temp }}/port-ci/cache-record.json\n", "")
     w = _cut(wf, "#\n# Every pre-release carries", "name: Port CI (")
@@ -3152,7 +3155,7 @@ def promote_note_check(workflow):
     cases = [(pp.played_notes("o/f", 7), False, True), (pp.played_notes("o/f", 7, "https://github.com/o/f/actions/runs/2"), True, True),
              ("reviewed carrier playtests and https://github.com/o/f/issues/7", False, True),
              ("beat the boss, see [the plan](https://github.com/o/f/issues/7#issuecomment-1)", True, True),
-             ("the crash is gone", True, False)]
+             ("the crash is gone", True, False), ("the crash is gone", "alpha", False)]   # alpha: one mod of several
     for what, publishes, promotes in cases + [("the crash is gone", False, None)] + [(v, True, "verified") for v in
                                               ("the account suite, run https://github.com/o/f/actions/runs/3", "")]:
         d = pathlib.Path(tempfile.mkdtemp(prefix="promote-note-"))
@@ -3161,7 +3164,8 @@ def promote_note_check(workflow):
                                                     "author": {"login": "github-actions[bot]"}}), encoding="utf-8")
             if publishes:
                 (d / ".github").mkdir()
-                (d / ".github/port-publish.json").write_text("{}", encoding="utf-8")
+                name = "port-publish.json" if publishes is True else f"port-publish-{publishes}.json"
+                (d / ".github" / name).write_text("{}", encoding="utf-8")
             env = dict(os.environ, TAG="m-2-mc1.21.1", WHO="someone", WHAT=what, RUN_URL="https://github.com/o/f/actions/runs/9",
                        HOW="verified" if promotes == "verified" else "played")
             r = _run_inline(script, d, env)
