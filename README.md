@@ -470,7 +470,7 @@ artifact store can still see the run. A run dispatched by hand with `known_good`
 the mod's KNOWN GOOD (`playtest/known-good/<mod>.json` on `gate-data`): one per mod, not per version.
 `python3 tools/promotion-review.py build --repo OWNER/REPO --tag TAG [--tag TAG ...] --out DIR` writes a static review
 page: per playtest a row per shot, the known good on the left and a column per rung, with flags for a person to look
-at (a shot missing on a rung, a dark or flat frame, more missing-texture magenta than the known good's frame shows (a mod's own pink text
+at (a shot missing on a rung, with why: the playtest did not run there, it failed at an earlier step, or that step took no such frame; a dark or flat frame, more missing-texture magenta than the known good's frame shows (a mod's own pink text
 reads as magenta too), a large difference from the known good, a failed step) and a reviewer's notes (`--notes`). Flags are triage, never a verdict: `/promote` stays the only gate. `--single-file` writes `index.html` alone, every frame inside it scaled to `--max-width` (480 px, a JPEG when Pillow is installed), so the page is shared or published as one file.
 
 ## Skills: in Claude Code, or from the command line

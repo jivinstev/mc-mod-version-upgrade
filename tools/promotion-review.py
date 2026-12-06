@@ -254,6 +254,22 @@ def frame_flags(s, base=None):
     return f
 
 
+def why_missing(meta, playtest, ref):
+    """Why a rung has no frame for a shot another column has (#391): from the rung's own shots.json alone.
+    ref: that shot as another column has it (its step)."""
+    mine = [s for s in meta["shots"] if s["playtest"] == playtest]
+    if not mine:
+        return "the playtest did not run on this rung (no frame of it)"
+    failed = sorted({s["step"] for s in mine if s.get("step_verdict") == "FAIL" and s.get("step")})
+    want = (ref or {}).get("step")
+    if failed and (want is None or want > failed[0]):
+        name = next((s.get("step_name") for s in mine if s.get("step") == failed[0]), None) or ""
+        return f"not reached: the playtest failed at step {failed[0]}" + (f" ({name})" if name else "")
+    if want is not None and not any(s.get("step") == want for s in mine):
+        return f"step {want} took no frame on this rung"
+    return "its step ran on this rung and took no frame by this name"
+
+
 def compare(cols):
     """cols: [(name, meta)] with the known good first (or None). -> rows grouped by playtest, flags per cell."""
     kg = cols[0][1] if cols and cols[0][0] == "known good" else None
@@ -278,8 +294,10 @@ def compare(cols):
                     continue
                 s = shots.get(key)
                 if s is None:
-                    cells.append({"col": name, "state": "missing", "flags": ["missing on this rung"]
-                                  if name != "known good" else []})
+                    ref = next((by[n_][key] for n_, _m in cols if by[n_] and key in by[n_]), None)
+                    why = why_missing(dict(cols)[name], pt, ref)
+                    cells.append({"col": name, "state": "missing", "why": why,
+                                  "flags": [f"missing on this rung: {why}"] if name != "known good" else []})
                     continue
                 flags = frame_flags(s, base if name != "known good" else None)
                 d = None
@@ -341,7 +359,8 @@ def page(title, cols, groups, notes):
                 kgc = " kg" if c["col"] == "known good" else ""
                 if c["state"] != "shot":
                     body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])}</div>"
-                                f"<div class='missing'>{e(c['state'])}</div></div>")
+                                f"<div class='missing'>{e(c['state'])}" + (f": {e(c['why'])}" if c.get("why") else "")
+                                + "</div></div>")
                     continue
                 s = c["shot"]
                 step = f"step {s['step']} {s.get('step_name') or ''}" if s.get("step") else ""
@@ -542,7 +561,15 @@ def self_check():
                f"no known good: a missing texture still is: {fa}")
         expect("its step failed" in fl.get(("2-wish/made", "1.21.8"), []), "a failed step is flagged")
         expect(any(x.startswith("changed") for x in fl.get(("1-arrive/arrived", "26.3"), [])), "a changed frame")
-        expect("missing on this rung" in fl.get(("1-arrive/step-1-end", "26.3"), []), "a frame a rung did not shoot")
+        miss = fl.get(("1-arrive/step-1-end", "26.3"), [])
+        expect(any(x.startswith("missing on this rung: ") for x in miss), f"a frame a rung did not shoot, and why: {miss}")
+        expect(any(x == "missing on this rung: the playtest did not run on this rung (no frame of it)"
+                   for x in fl.get(("2-wish/made", "26.3"), [])), f"a playtest a rung did not run: {fl.get(('2-wish/made', '26.3'))}")
+        expect("not reached: the playtest failed at step 2 (fight)" == why_missing(
+                   {"shots": [{"playtest": "p", "step": 1, "step_verdict": "PASS"},
+                              {"playtest": "p", "step": 2, "step_name": "fight", "step_verdict": "FAIL"}]}, "p", {"step": 3})
+               and why_missing({"shots": [{"playtest": "p", "step": 1, "step_verdict": "PASS"}]}, "p", {"step": 2})
+               == "step 2 took no frame on this rung", "why_missing: a failed earlier step, a step with no frame")
         expect("new: no known-good frame" in fl.get(("3-new/first", "26.3"), []), "a frame with no known good")
         h = (td / "page" / "index.html").read_text(encoding="utf-8")
         expect("a cow moved; fine" in h and "no screenshots for this rung" in h and "known good" in h
