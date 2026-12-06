@@ -13,6 +13,8 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
     @wait <N>t | <N>s              ticks or seconds (a second is 20 ticks)
     @aim entity <type id | selector> [if-present] | @aim pos <x> <y> <z> (~ relative) | @aim look <yaw> <pitch>
                                    (if-present: no such entity passes -- a repeated strike after the kill)
+    (before any input line -- @key, @click, @type, @aim, @fight -- the runner waits up to 60s while a vanilla loading
+     screen is up, so an input is never lost to the level still loading)
     @key <mapping name> [hold <duration>]   a key mapping by name (key.attack, key.hotbar.1, a mod's own), or a raw
                                    key by its name (key.keyboard.escape, key.mouse.left); default hold 2t
     @click slot <N> | @click button "<text>" | @click item "<name>"   (item: the open menu's slot whose item's name

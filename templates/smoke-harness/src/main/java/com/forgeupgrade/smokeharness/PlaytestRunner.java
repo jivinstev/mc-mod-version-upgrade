@@ -1929,6 +1929,25 @@ final class PlaytestRunner {
     static final int SETTLE_TICKS = 10;
     private int settle = 0;
 
+    /** Before an input line (a key, click, typing, aim or fight), a loading screen still up (the level loading after
+     *  the join, a dimension change) is waited out, up to LOAD_WAIT_TICKS: on a busy runner the first key.use landed on
+     *  the level screen and the press was lost (#396). Only a loading screen: a menu a script opened stays its own. */
+    static final int LOAD_WAIT_TICKS = 1200;
+    private int loadWait = 0;
+
+    static boolean isInput(Op op) {
+        return op instanceof KeyOp || op instanceof ClickOp || op instanceof TypeOp || op instanceof AimOp || op instanceof FightOp;
+    }
+
+    static boolean loadingScreen(Screen sc) {
+        return sc != null && sc.getClass().getName().startsWith("net.minecraft.client.gui.screens.")
+                && LOADING_SCREEN.matcher(sc.getClass().getSimpleName()).matches();
+    }
+
+    /** Vanilla's loading screens across 1.21.x and 26.x; a mod's screen never matches (its package is its own). */
+    static final Pattern LOADING_SCREEN = Pattern.compile(
+            "(?:LevelLoading|ReceivingLevel|DownloadingTerrain|Progress|GenericMessage|GenericDirtMessage|Connect)Screen");
+
     private void lines(Minecraft mc) {
         Step s = steps.get(stepIdx);
         // a few ops finish in start(): run up to 16 such in one tick, so header-ish lines cost nothing
@@ -1943,7 +1962,19 @@ final class PlaytestRunner {
                     endStep(mc);
                     return;
                 }
-                current = s.ops.get(opIdx);
+                Op next = s.ops.get(opIdx);
+                if (isInput(next) && (mc.player == null || loadingScreen(mc.screen)) && loadWait < LOAD_WAIT_TICKS) {
+                    if (loadWait++ == 0)
+                        say(TAG + ":   [" + next.no + "] waiting for " + (mc.screen == null ? "the player" : mc.screen.getClass().getSimpleName())
+                                + " before this input (up to " + LOAD_WAIT_TICKS / 20 + "s)");
+                    return;
+                }
+                if (loadWait > 0) {
+                    say(TAG + ":   [" + next.no + "] " + (loadWait >= LOAD_WAIT_TICKS ? "still loading after " : "loaded after ")
+                            + loadWait + " ticks");
+                    loadWait = 0;
+                }
+                current = next;
                 lineStartMs = worldMs();
                 say(TAG + ":   [" + current.no + "] " + current.text);
                 Res r;
