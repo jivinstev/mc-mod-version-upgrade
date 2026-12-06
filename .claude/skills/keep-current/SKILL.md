@@ -393,7 +393,7 @@ and version-branch forks alike:
   plan opened and of the pre-release tags a comment on it names. Per version it picks the newest non-draft release
   tagged `-mc<v>` or `-mc<v>-rN` and promotes it only when that is a Port CI pre-release (a full Release newer than any
   pre-release is refused, never skipped over), by dispatching this repository's Port CI on `neoforge-<v>` (the head
-  branch for the head's version) with promote, played_by = the commenter and played_notes = "promoted from <issue>";
+  branch for the head's version) with promote, played_by = the commenter and played_notes = "promoted from <owner/repo>#<N>" (text, never the issue URL: publish refuses a linked numbered issue);
   Port CI's promote and same-run publish then run as for `port-ci.py promote`. It replies once, tag -> run link. The
   token reaches only the library's repository: the reply names the `port-ci.py promote` command for the dependents.
   `plan_owner` is read from the head branch's `.github/weekly-plan.json`, so whoever can push to the head branch can

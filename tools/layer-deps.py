@@ -628,6 +628,27 @@ def is_version_tag(tag, target):
     return bool(re.search(r"-mc" + re.escape(target) + r"(?:-r\d+)?$", tag or ""))
 
 
+def tag_version(tag, target):
+    """The mod version a version branch's release tag carries: `1.2` of examplelib-1.2-mc1.21.8 (or -r<N>),
+    `1.1.9-fix` of examplelib-1.1.9-fix-mc26.3: what follows the first `-<digit>` of the part before -mc<target>.
+    None for a tag of another shape."""
+    m = re.match(r"^(.+?)-mc" + re.escape(target) + r"(?:-r\d+)?$", tag or "")
+    if not m:
+        return None
+    parts = m.group(1).split("-")
+    for i in range(1, len(parts)):
+        if parts[i][:1].isdigit():
+            v = "-".join(parts[i:])
+            return v if re.fullmatch(r"[A-Za-z0-9._+-]+", v) else None
+    return None
+
+
+def pinned_url(url):
+    """A download URL as a pin stores it: `+` for the API's %2B (the asset's real name, as Port CI spells it), so a stored pin is one
+    canonical string, the one Port CI's workflows spell; readers still decode an older %2B pin (#385, #393)."""
+    return re.sub(r"%2[Bb]", "+", url)       # only `+`: a decoded %20 would split the "<url> <sha256>" pin
+
+
 def recut_number(tag):
     """The re-cut number of a release tag: N for <...>-r<N>, 1 for the plain tag (the first cut)."""
     m = re.search(r"-r(\d+)$", tag or "")
@@ -684,11 +705,23 @@ def release_assets(repo, tag, get=None):
         return None, f"cannot list {repo}'s release {tag} ({type(e).__name__}: {e})"
 
 
+def release_port_version(spec, target, co):
+    """(coordinate version, note) of a sibling's jar for `target`: the spec's own version, or, when --port-release
+    names a version branch's release, the version that tag carries -- re-pinning to examplelib-<NEW>-mc<t> installs
+    and substitutes <NEW>-mc<t>, not the workflow's older <OLD>-mc<t> (#393). note says the move, as a --bump does."""
+    ver = port_version(spec["version"], target)
+    tv = tag_version(co, target) if isinstance(co, str) and is_version_tag(co, target) else None
+    if tv and port_version(tv, target) != ver:
+        return port_version(tv, target), f"version from the release tag: {ver} -> {port_version(tv, target)}"
+    return ver, ""
+
+
 def resolve_port(ga, spec, target, checkouts):
     repo = spec["repo"]
     stem = spec["asset"][:-4]
-    ver = port_version(spec["version"], target)
     co = checkouts.get(repo)
+    ver, moved = release_port_version(spec, target, co)
+    moved = f"; {moved}" if moved else ""
     list_err = None
     if isinstance(co, str) and is_version_tag(co, target):
         # a version branch's release (<mod>-<ver>-mc<t>): its jars are named as the build names them, often with a
@@ -705,7 +738,8 @@ def resolve_port(ga, spec, target, checkouts):
                 return {"missing": f"{repo}'s release {co}: cannot download {name} ({e})", "source": repo}
             install_m2(ga, ver, data)
             sha = hashlib.sha256(data).hexdigest()
-            return {"to": f"{ga}:{ver}", "pin": f"{url} {sha}", "source": f"{repo} release {co}: {name} (sha256 {sha[:16]}…)"}
+            return {"to": f"{ga}:{ver}", "pin": f"{pinned_url(url)} {sha}",
+                    "source": f"{repo} release {co}: {name} (sha256 {sha[:16]}…){moved}"}
     if isinstance(co, str) and not is_version_tag(co, target):
         return {"missing": f"{repo}'s release {co} is not a version branch's release for {target} (a tag ending "
                            f"-mc{target})", "source": repo}
@@ -722,7 +756,8 @@ def resolve_port(ga, spec, target, checkouts):
                                    + (f"; and {list_err}" if list_err else ""), "source": repo}
         install_m2(ga, ver, data)
         sha = hashlib.sha256(data).hexdigest()
-        return {"to": f"{ga}:{ver}", "pin": f"{url} {sha}", "source": f"{repo} release {co}: {url.rsplit('/', 1)[1]} (sha256 {sha[:16]}…)"}
+        return {"to": f"{ga}:{ver}", "pin": f"{pinned_url(url)} {sha}",
+                "source": f"{repo} release {co}: {url.rsplit('/', 1)[1]} (sha256 {sha[:16]}…){moved}"}
     if not co:
         return {"missing": f"no --port-checkout {repo}=DIR or --port-release {repo}@TAG to take its {target} jar from",
                 "source": repo}
@@ -972,8 +1007,11 @@ def resolve(repo, target, checkouts, lookups=None, dry_run=False, pins=None, all
             spec = ports[ga]
             row["role"] = roles.get(f"port:{spec['repo']}", "required")
             pin = pins.get(ga)
-            ver = f"{ga}:{port_version(spec['version'], target)}"
             co = checkouts.get(spec["repo"])
+            # the version a --port-release tag carries (#393); with no sibling named this run, the tag of the release the
+            # kept pin downloads from, so an earlier re-pin to a newer tag is kept, not dropped
+            kept_tag = re.search(r"/releases/download/([^/\s]+)/", (pin or ("", ""))[1] or "") if co is None else None
+            ver = f"{ga}:{release_port_version(spec, target, co if co is not None else (kept_tag.group(1) if kept_tag else None))[0]}"
             if co is not None:
                 # library first: the dependent's target T builds only against a library T that is done
                 done, why, notes = lk["library_done"](spec["repo"], co, target)
@@ -1012,8 +1050,10 @@ def resolve(repo, target, checkouts, lookups=None, dry_run=False, pins=None, all
                     ok, msg = lk["pin_jar"](ga, ver.split(":", 2)[2], pin[1])
                     row["source"] += f"; {msg}" if ok else f"; NOT installed into mavenLocal: {msg}"
             elif dry_run and isinstance(checkouts.get(spec["repo"]), str):
-                row.update({"to": ver, "source": f"{spec['repo']}: would fetch release {checkouts[spec['repo']]}'s "
-                                                 f"asset for {spec['asset']}, pin and install it (dry run)"})
+                tv, moved = release_port_version(spec, target, checkouts[spec["repo"]])
+                row.update({"to": f"{ga}:{tv}", "source": f"{spec['repo']}: would fetch release "
+                            f"{checkouts[spec['repo']]}'s asset for {spec['asset']}, pin and install it (dry run)"
+                            + (f"; {moved}" if moved else "")})
             elif dry_run and isinstance(checkouts.get(spec["repo"]), pathlib.Path):
                 co = checkouts[spec["repo"]]
                 row.update({"to": ver, "source": f"{spec['repo']}: would copy {co}'s built {spec['asset']} (version "
@@ -1923,6 +1963,15 @@ def self_check():
         expect(not ported and current_pins(repo, "1.21.4") == {"com.example:lib": pin},
                f"an earlier port_jar pin is kept: {current_pins(repo, '1.21.4')} {ported}")
         expect(pinned == [("com.example:lib", "1.0-mc1.21.4", pin[1])], f"a kept pin is installed into mavenLocal: {pinned}")
+        # #393 review: a pin an earlier --port-release moved to a NEWER tag's version is kept too (the version read
+        # from the tag in its URL, not the workflow's older one), not dropped as a required miss
+        newer = ("com.example:lib:1.3-mc1.21.4",
+                 "https://github.com/owner/lib/releases/download/lib-1.3-mc1.21.4-r2/lib-1.3_a-mc1.21.4.jar " + "c" * 64)
+        ported[:] = []
+        rows, stop = resolve(repo, "1.21.4", {}, lk_p, pins={"com.example:lib": newer})
+        lib_ = rows[[r["module"] for r in rows].index("lib")]
+        expect(stop is None and not ported and lib_.get("pin") == newer[1] and lib_.get("to") == newer[0],
+               f"a newer-tag pin is kept by a resolve that does not name the sibling: {stop} {ported} {lib_}")
         # a kept pin that was a library pre-release stays marked (review of #147: a later resolve that did not name the
         # library dropped the DEPS.md mark, and the dependent read done)
         rows, stop = resolve(repo, "1.21.4", {}, lk_p, pins={"com.example:lib": pin})
@@ -2079,9 +2128,37 @@ def self_check():
             g_.update(saved)
         expect("blocked by the proxy" in miss.get("missing", "") and "cannot list" in miss.get("missing", ""),
                f"a release that cannot be listed or fetched names the real error: {miss}")
-        expect(got.get("to") == "com.example:lib:1.1-mc1.21.8" and got.get("pin", "").startswith("https://dl.example/examplelib-1.2_cf.jar ")
-               and m2 == [("com.example:lib", "1.1-mc1.21.8", b"examplelib-1.2_cf.jar")],
-               f"--port-release of a version branch's release: its _cf asset, one -mc suffix: {got} {m2}")
+        expect(got.get("to") == "com.example:lib:1.2-mc1.21.8" and got.get("pin", "").startswith("https://dl.example/examplelib-1.2_cf.jar ")
+               and m2 == [("com.example:lib", "1.2-mc1.21.8", b"examplelib-1.2_cf.jar")]
+               and "version from the release tag: 1.1-mc1.21.8 -> 1.2-mc1.21.8" in got.get("source", ""),
+               f"--port-release of a version branch's release: its _cf asset, one -mc suffix, the tag's version: {got} {m2}")
+        # #393: the pin stores the asset's real name (`+`, not the API's %2B), and the coordinate (substitute and the
+        # ~/.m2 install) follows the release being pinned, re-cuts included; the same release's version is no move
+        m2[:] = []
+        plus_api = json.dumps({"assets": [{"name": "examplelib-1.3+mc1.21.8.jar",
+                                           "browser_download_url": "https://dl.example/t/examplelib-1.3%2Bmc1.21.8.jar"}]}).encode()
+        fetched = []
+        try:
+            g_["_get"] = lambda url, h=None: (plus_api if "/releases/tags/" in url else fetched.append(url) or b"jar")
+            g_["install_m2"] = lambda ga, ver, data: m2.append((ga, ver, data))
+            spec_p = {"repo": "owner/lib", "asset": "examplelib-1.1+mc1.21.8.jar", "version": "1.1"}
+            gp = resolve_port("com.example:lib", spec_p, "1.21.8", {"owner/lib": "examplelib-1.3-mc1.21.8-r2"})
+            same = resolve_port("com.example:lib", dict(spec_p, version="1.3-mc1.21.8"), "1.21.8",
+                                {"owner/lib": "examplelib-1.3-mc1.21.8"})
+        finally:
+            g_.update(saved)
+        expect(gp.get("pin", "").startswith("https://dl.example/t/examplelib-1.3+mc1.21.8.jar ") and "%2B" not in gp["pin"]
+               and fetched[0] == "https://dl.example/t/examplelib-1.3%2Bmc1.21.8.jar"
+               and gp.get("to") == "com.example:lib:1.3-mc1.21.8" and m2[0] == ("com.example:lib", "1.3-mc1.21.8", b"jar")
+               and "1.1-mc1.21.8 -> 1.3-mc1.21.8" in gp.get("source", "")
+               and same.get("to") == "com.example:lib:1.3-mc1.21.8" and "->" not in same.get("source", ""),
+               f"--port-release: the decoded URL stored, the tag's version substituted and installed: {gp} {same} {m2}")
+        expect(tag_version("examplelib-1.2-mc1.21.8", "1.21.8") == "1.2"
+               and tag_version("examplelib-1.1.9-fix-mc26.3-r9", "26.3") == "1.1.9-fix"
+               and tag_version("example-lib-2.0+b3-mc1.21.8", "1.21.8") == "2.0+b3"
+               and tag_version("examplelib-mc1.21.8", "1.21.8") is None and tag_version("examplelib-1.2", "1.21.8") is None
+               and pinned_url("https://x/d/t/a-1%2Bmc1.jar") == "https://x/d/t/a-1+mc1.jar",
+               "tag_version / pinned_url")
         # a re-cut release tag (<mod>-<ver>-mc<t>-r<N>, Port CI's count-up; weekly round 2026-10-19: `--port-release
         # owner/lib@lib-1.1.9-mc26.3-r3` was read as a layer release and failed) is the same version branch's release
         expect(is_version_tag("examplelib-1.2-mc1.21.8", "1.21.8") and is_version_tag("examplelib-1.2-mc1.21.8-r3", "1.21.8")
@@ -2099,10 +2176,10 @@ def self_check():
             got3b = resolve_port("com.example:lib", spec, "1.21.8", {"owner/lib": "examplelib-1.2-mc1.21.8-r3"})
         finally:
             g_.update(saved)
-        expect(got3.get("to") == "com.example:lib:1.1-mc1.21.8" and got3.get("pin", "").startswith("https://dl.example/examplelib-1.2_cf.jar ")
+        expect(got3.get("to") == "com.example:lib:1.2-mc1.21.8" and got3.get("pin", "").startswith("https://dl.example/examplelib-1.2_cf.jar ")
                and "examplelib-1.2-mc1.21.8-r3" in got3.get("source", ""),
                f"--port-release of a re-cut tag: the version branch's release, its own asset: {got3}")
-        expect(got3b.get("to") == "com.example:lib:1.1-mc1.21.8" and asked3[-1].endswith("/examplelib-1.2-mc1.21.8-r3/examplelib-1.1_cf.jar"),
+        expect(got3b.get("to") == "com.example:lib:1.2-mc1.21.8" and asked3[-1].endswith("/examplelib-1.2-mc1.21.8-r3/examplelib-1.1_cf.jar"),
                f"a re-cut tag that cannot be listed falls back to the pinned asset name, as the plain tag does: {got3b} {asked3}")
         # the library/dependent loop (weekly-round dry run, 2026-10-18): a library version is done only once a dependent's
         # Gate C is recorded on its jar, and the dependent could not pin it until it was done. A version-branch library's
@@ -2644,7 +2721,7 @@ def _check_several_mods(expect):
                   "curse": lambda d, t, cf, c: {"to": f"maven.modrinth:{d['module']}:v{t}", "source": "fake"}}
             rows, stop = resolve(m, "1.21.4", {"owner/examplelib": rel[0]}, lk)
             by = {r["module"]: r for r in rows}
-            expect(stop is None and by["examplelib-core"].get("to") == "com.example:examplelib-core:1.0-mc1.21.4"
+            expect(stop is None and by["examplelib-core"].get("to") == "com.example:examplelib-core:1.1-mc1.21.4"
                    and by["examplelib-core"]["role"] == "required"
                    and by["examplelib-core"]["pin"].startswith(f"https://github.com/owner/examplelib/releases/download/"
                                                                f"{rel[0]}/examplelib-core-1.1.jar ")
@@ -2654,7 +2731,7 @@ def _check_several_mods(expect):
             props = (m / ".port/1.21.4/branch.properties").read_text(encoding="utf-8")
             sha = hashlib.sha256(f"jar at https://github.com/owner/examplelib/releases/download/{rel[0]}/"
                                  "examplelib-core-1.1.jar".encode("utf-8")).hexdigest()
-            expect("substitute.com.example\\:examplelib-core=com.example:examplelib-core:1.0-mc1.21.4\n" in props
+            expect("substitute.com.example\\:examplelib-core=com.example:examplelib-core:1.1-mc1.21.4\n" in props
                    and f"port_jar.com.example\\:examplelib-core=https://github.com/owner/examplelib/releases/download/"
                        f"{rel[0]}/examplelib-core-1.1.jar {sha}\n" in props
                    and "port_jar.com.example\\:examplelib=" in props,
@@ -2943,7 +3020,7 @@ SUBSTITUTE = re.compile(r"(?m)^substitute\.(.+?)=(\S+)\s*$")
 def sibling_substitutes(repo, target):
     """{group:module: substitute coordinate} for each sibling port the target's layer-deps block swaps to that port's
     per-target jar: a coordinate the fork's port-ci.yml (each mod's port-ci-<NAME>.yml in a repository of several mods)
-    installs from a sibling's release (`--dep-jar`), substituted with version <v>-mc<target> (resolve_port's form). A
+    installs from a sibling's release (`--dep-jar`), substituted with a version <v>-mc<target> (resolve_port's form). A
     fork with no sibling port, or a target with no block: {}."""
     repo = pathlib.Path(repo)
     tp = props_file(repo, target)
@@ -2957,7 +3034,8 @@ def sibling_substitutes(repo, target):
     out = {}
     for k, coord in SUBSTITUTE.findall(text[text.index(BEGIN):text.index(END)]):
         ga = k.replace("\\:", ":")
-        if ga in ports and coord == f"{ga}:{port_version(ports[ga]['version'], target)}":
+        # resolve_port's form, <v>-mc<target>: the workflow's version, or the newer one a --port-release tag carried
+        if ga in ports and coord.startswith(f"{ga}:") and coord.endswith(f"-mc{target}"):
             out[ga] = coord
     return out
 

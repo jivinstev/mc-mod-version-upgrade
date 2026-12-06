@@ -1512,7 +1512,8 @@ def self_check():
     expect(bool(pif) and all(x in pif.group(1) for x in ("!github.event.issue.pull_request",
                                                           "github.event.issue.user.login == 'github-actions[bot]'",
                                                           "github.event.comment.user.type != 'Bot'",
-                                                          "startsWith(github.event.comment.body, '/promote')")),
+                                                          "contains(github.event.comment.body, '/promote')"))
+           and "startsWith(" not in pif.group(1),
            "promote: the job runs only for a /promote comment by a person on an issue the bot opened")
     runs = [l for l in pwf.splitlines() if l.lstrip().startswith("run:")]
     expect(len(runs) == 1 and "${{" not in runs[0] and '--event "$GITHUB_EVENT_PATH"' in runs[0]

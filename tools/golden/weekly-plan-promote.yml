@@ -13,6 +13,11 @@
 # `neoforge-<version>` with promote = the newest pre-release tag of that version (`-mc<version>` or `-mc<version>-rN`),
 # played_by = the commenter and played_notes = "promoted from <the issue>", then replies once with each tag and its
 # run. It never promotes a tag that is not a Port CI pre-release; anyone else gets one reply saying who may promote.
+# The job's `if` only asks that the body contain `/promote`; the tool decides that the first non-blank line starts
+# with it. A body starting with a blank line or a space (as a comment posted through an app can) failed a
+# startsWith() here, and the job was skipped with no reply (#395: the cause is inferred, the event was not readable;
+# the tool also drops a leading BOM or zero-width character). A comment the plan owner's account posts through a
+# GitHub App (performed_via_github_app) is the owner's and promotes; an app's own account (type Bot) never does.
 # A dispatch made with this workflow's token starts the run, so Port CI's promote, and its publish in the same run,
 # work as they do for `port-ci.py promote`. The comment reaches the tool only as the event file, never a shell.
 name: Weekly plan promote
@@ -32,7 +37,7 @@ concurrency:
 
 jobs:
   promote:
-    if: ${{ !github.event.issue.pull_request && github.event.issue.user.login == 'github-actions[bot]' && github.event.comment.user.type != 'Bot' && startsWith(github.event.comment.body, '/promote') }}
+    if: ${{ !github.event.issue.pull_request && github.event.issue.user.login == 'github-actions[bot]' && github.event.comment.user.type != 'Bot' && contains(github.event.comment.body, '/promote') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
