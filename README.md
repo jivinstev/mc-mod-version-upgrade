@@ -459,8 +459,11 @@ model's API key for real wishes, say). A leg without one never sees a secret. In
 mods, a leg's `"tags"` (tag prefixes) and `"forks"` (`owner/repo:NAME`) make it run only for that mod's tags. A leg's
 setup script may add game properties it reads out of the install (it gets the plan at `$PT_PLAN` and appends `K=V`
 lines to `$PT_PROPS`), and `"home_prop"` gives every playtest a new empty folder as that property. A playtest's own
-`# play-timeout: <seconds>` line replaces the config's timeout for it. The workflow runs when Port CI publishes
-a pre-release, and by hand with a tag. Every shard runs on `windows-latest`:
+`# play-timeout: <seconds>` line replaces the config's timeout for it. Port CI's release job starts the workflow on the
+default branch with the tag of every pre-release it cuts, a `-rN` re-cut included (a workflow_dispatch: a release made
+with the workflow token starts no workflow, and a release event would run the tag's commit, which does not carry this
+workflow). Port CI workflows rendered before that are stale (`port-ci.py check`), so the weekly round regenerates them.
+It also runs by hand with a tag. A tag no leg runs for runs no playtest and stores no record. Every shard runs on `windows-latest`:
 - it installs that tag's pre-release the way a player's launcher would (`real-install.py install --prerelease
   --with-carrier`), refusing a plan that installs any other release;
 - it puts Mesa's llvmpipe beside the game's `java.exe`;
