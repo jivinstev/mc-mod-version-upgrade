@@ -44,7 +44,8 @@ reports, frames and recordings. Its last job folds every shard into ONE record p
 verdict, every key frame's sha256 and the run's URL, pushed to the repository's data-only `gate-data` branch as
 `playtest/<tag>.json`. A playtest's own `# play-timeout: <seconds>` line (60..5400) replaces the config's timeout
 for it. plan-promote.py reads that record before it promotes (`"playtest_gate": true` in
-.github/weekly-plan.json): no green record for the exact tag, no promotion.
+.github/weekly-plan.json): `/promote verified` needs a green record for the exact tag; a plain `/promote` (the owner's
+own play) promotes whatever it says and notes it.
 
 A record is green when every leg that should have run for its version ran, and every playtest in it passed. A run in
 which a leg never started (an environment that refused the run, a cancelled job) stores nothing (`storable`): it says

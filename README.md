@@ -473,8 +473,11 @@ The last job folds the shards into one record per tag: every playtest's verdict,
 run's URL. It pushes the record to the repository's data-only `gate-data` branch as `playtest/<tag>.json`. A run in
 which a leg never started (its environment refused the run, a job was cancelled) pushes nothing and fails, so the
 tag's last stored record stands. With
-`"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`), `/promote` promotes a version only when its tag's record is
-green, and records "reviewed carrier playtests, run <url>" as the release's notes.
+`"playtest_gate": true` in the fork's `weekly-plan.json` (under its `.github`; keep-current's Setup writes it when the
+repository installs the carrier playtests), the record gates only `/promote verified`, the form that says the playtests
+accepted the build: it promotes a version only when its tag's record is green. A plain `/promote` is the maintainer
+saying they played it, so it always promotes; its notes say "reviewed carrier playtests, run <url>" when the record is
+green, and "playtests red (run <url>); promoted on the maintainer's own play" (or "no playtest record; ...") when not.
 
 **The screenshots, for the person who promotes.** The same last job packs every `@shot` frame into
 `playtest-shots-<mc>.zip` (`tools/promotion-review.py pack`: each frame, with its playtest, step and verdict, and what
