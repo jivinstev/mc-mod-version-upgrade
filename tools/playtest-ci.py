@@ -35,21 +35,24 @@ A repository opts in with `.github/playtest-ci.json` (nothing changes for one wi
 `install` renders templates/playtest-ci.yml into the repository, pinned to this checkout's commit (--kit-ref), with
 one job per leg: every job is windows-latest with Mesa's llvmpipe beside the game's java.exe (the pin windows.yml's
 Gate C uses) and ffmpeg recording the desktop (playtest.py --video). A leg's job names its environment and its secrets
-only when the config gives them, so a leg without one never sees a secret. The workflow runs when Port CI publishes a
-pre-release (`release: prereleased`) and by hand with a tag; per shard it installs the game the way a player's
-launcher does (real-install.py, the tag's own pre-release, the Gate C carrier), runs each playtest, and uploads the
+only when the config gives them, so a leg without one never sees a secret. Port CI's release job dispatches the
+workflow on the default branch with the tag of each pre-release it cuts (#413: a `release: prereleased` trigger never
+fired -- a release made with GITHUB_TOKEN starts no workflow, and a release event runs the tag's commit, which does not
+carry this workflow); it also runs by hand with a tag. A tag no leg runs for runs the plan job alone, with no record;
+per shard it installs the game the way a player's launcher does (real-install.py, the tag's own pre-release, the Gate C carrier), runs each playtest, and uploads the
 reports, frames and recordings. Its last job folds every shard into ONE record per tag (`record`): every playtest's
 verdict, every key frame's sha256 and the run's URL, pushed to the repository's data-only `gate-data` branch as
 `playtest/<tag>.json`. A playtest's own `# play-timeout: <seconds>` line (60..5400) replaces the config's timeout
 for it. plan-promote.py reads that record before it promotes (`"playtest_gate": true` in
-.github/weekly-plan.json): no green record for the exact tag, no promotion.
+.github/weekly-plan.json): `/promote verified` needs a green record for the exact tag; a plain `/promote` (the owner's
+own play) promotes whatever it says and notes it.
 
 A record is green when every leg that should have run for its version ran, and every playtest in it passed. A run in
 which a leg never started (an environment that refused the run, a cancelled job) stores nothing (`storable`): it says
 nothing about the mod, so the stored record, green or red, stands; the job still fails.
 Standard library only.
 """
-import argparse, datetime, hashlib, json, os, pathlib, re, subprocess, sys
+import argparse, datetime, hashlib, io, json, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "playtest-ci.yml"
@@ -101,8 +104,8 @@ def load_config(text, repo_slug=None):
         raise Bad(f'{CONFIG}: "legs" must name at least one leg')
     out = {}
     for name, leg in legs.items():
-        if not LEG_RE.match(name):
-            raise Bad(f"{CONFIG}: leg name {name!r}: lower-case letters, digits and -")
+        if not LEG_RE.match(name) or name == "runs":     # `runs` is the matrix's own key (any leg runs)
+            raise Bad(f"{CONFIG}: leg name {name!r}: lower-case letters, digits and -, not `runs`")
         if not isinstance(leg, dict):
             raise Bad(f"{CONFIG}: leg {name}: an object")
         shards = leg.get("shards") or ([leg["playtests"]] if leg.get("playtests") else None)
@@ -374,6 +377,7 @@ def cmd_matrix(a):
     for n, rows in m.items():
         pairs.append((f"{n}", json.dumps({"include": rows})))
         pairs.append((f"{n}_runs", "true" if rows else "false"))
+    pairs.append(("runs", "true" if any(m.values()) else "false"))      # no leg for this tag: no record job either
     out_lines(os.environ.get("GITHUB_OUTPUT") if a.github_output else None, pairs)
     return 0
 
@@ -476,6 +480,7 @@ def self_check():
                          ({"legs": {"x": {"playtests": ["a.playtest"], "home_prop": "a=b"}}}, "home_prop"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "secrets": ["K"]}}}, "need an"),
                          ({"legs": {"X y": {"playtests": ["a.playtest"]}}}, "leg name"),
+                         ({"legs": {"runs": {"playtests": ["a.playtest"]}}}, "not `runs`"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "environment": "a\nb"}}}, "environment"),
                          ({"props": ["smokeharness.testmode=x"]}, "props"),
                          ({"forks": ["not a repo"]}, "forks"), ({"schema": 2}, "schema")]:
@@ -494,6 +499,22 @@ def self_check():
     expect("ref: " + "0" * 40 in wf and "repository: owner/kit" in wf, "the kit is pinned to a commit")
     expect("runs-on: windows-latest" in wf and "gdigrab" not in wf, "legs run on Windows; the recorder is playtest.py's")
     expect("pull_request" not in wf, "no pull request runs it (secrets, and a fork's code)")
+    on = wf.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    expect("  workflow_dispatch:\n" in on and "\n  release:" not in "\n" + on and "github.event.release" not in wf,
+           "#413: dispatched (Port CI's release job, or by hand) -- no release trigger, which never fires")
+    expect("fromJSON(needs.plan.outputs.out).runs == 'true'" in wf.split("\n  record:\n", 1)[1].split("steps:", 1)[0],
+           "a tag no leg runs for stores no record")
+    import contextlib
+    for tag, want in (("beta-0.1.0-mc1.21.8", "runs=true"), ("gamma-0.1.0-mc1.21.8", "runs=false")):
+        with tempfile.TemporaryDirectory() as d:
+            cf = pathlib.Path(d) / "c.json"
+            cf.write_text(json.dumps({"schema": 1, "forks": ["o/mods:alpha"], "legs": {
+                "alpha": {"playtests": ["alpha/p/1.playtest"], "tags": ["alpha-"]},
+                "beta": {"playtests": ["beta/p/1.playtest"], "tags": ["beta-"]}}}), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cmd_matrix(argparse.Namespace(config=str(cf), tag=tag, slug=None, github_output=False))
+            expect(want in buf.getvalue().splitlines(), f"matrix {tag}: {want}: {buf.getvalue()}")
     expect("playtest.py explain" in wf, "a failed playtest is explained in the job log, not only in its artifact")
     expect('"$PT_PROPS"' in wf and "PT_PLAN:" in wf, "a leg's setup can add properties read from the install")
     jobs_env = [blk.split("    steps:")[0] for blk in wf.split("runs-on: windows-latest")[1:]]

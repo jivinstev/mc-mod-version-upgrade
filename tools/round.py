@@ -150,7 +150,7 @@ PHASE = {"authors": "upstream", "upstream": "upstream", "mergeup": "upstream", "
 NEEDS = {"pr": "merge-fork-prs", "merge": "merge-fork-prs", "bump": "merge-fork-prs", "release": "pre-release", "ledger": "push-version-branches",
          "librecord": "push-version-branches", "grades": "push-version-branches"}
 AGENT_STEPS = {"authors", "backlog", "review", "fix", "recheck", "decisions", "close", "repin-head", "reconcile", "adopt",
-               "lowest"}
+               "lowest", "promote-review"}
 LOCKED_STEPS = {"gates", "depgate"}
 SLEEP = time.sleep
 POLL = 60
@@ -678,6 +678,12 @@ def build_queue(frozen, cfg, forks, date):
         q.items.append({"id": f"{F['name']}@{base}:ledger", "fork": slug, "version": base, "step": "ledger", "arg": "",
                         "kind": "tool", "phase": "overhead", "deps": [], "dirs": [slug], "status": "pending", "fixes": 0,
                         "lock": False, "extra": {}, "result": {}, "final": True})
+    if any(it["step"] == "release" for it in q.items):
+        # #413: once every release step has ended, the carrier playtests of what they cut are collected into ONE
+        # comment on the plan issue (tools/promotion-notify.py); it never holds the close (runnable)
+        q.items.append({"id": "round:review", "fork": "", "version": "", "step": "promote-review", "arg": "",
+                        "kind": "agent", "phase": "overhead", "deps": [], "dirs": [], "status": "pending", "fixes": 0,
+                        "lock": False, "extra": {}, "result": {}, "review": True})
     q.items.append({"id": "round:close", "fork": "", "version": "", "step": "close", "arg": "", "kind": "agent",
                     "phase": "overhead", "deps": [], "dirs": [], "status": "pending", "fixes": 0, "lock": False,
                     "extra": {}, "result": {}, "close": True})
@@ -1224,6 +1230,14 @@ def runnable(st):
     for it in st.items:
         if it.get("close"):
             continue
+        if it.get("review"):
+            # the promotion review (#413): once every release step has ended (a blocked one included: its rung has no
+            # pre-release to review), whatever else of the round still runs
+            if it["status"] == "pending" and agents < MAX_AGENTS and all(
+                    x["status"] in TERMINAL or (x["status"] == "pending" and blocked_by(st, x))
+                    for x in st.items if x["step"] == "release"):
+                take(it)
+            continue
         if it.get("final"):
             # the fork's ledger: once every other item of the fork is done or waits on a blocked one
             if it["status"] == "pending" and free(it) and all(
@@ -1249,7 +1263,9 @@ def runnable(st):
             continue                    # #359: fenced -- a fixer's commits land before the gated commit, never after it
         if all(st.item(d)["status"] in ("ok", "skipped") for d in it["deps"]):
             take(it)
-    if not out and not running and (not owner_can_unblock(st) or st.data.get("close_anyway")):
+    # the promotion review waits for the carrier playtests (up to hours): the close never waits for it
+    if not out and not [x for x in running if not x.get("review")] and (not owner_can_unblock(st)
+                                                                       or st.data.get("close_anyway")):
         close = [it for it in st.items if it.get("close") and it["status"] == "pending"]
         out += close
     return out
@@ -1326,6 +1342,9 @@ def finish(st, it, status, note="", result=None):
         it.pop("allow_once", None)          # retry --allow lets one run of the step through, not every later one
     if result:
         it["result"].update(result)
+    if it.pop("again", None) and status in TERMINAL:
+        # a release was retried while this item ran on the older tags (#413 review): it runs once more, with them all
+        it.update(status="pending", result={}, note=f"re-queued: a release was retried while it ran ({status})")
 
 
 def pid_alive(pid):
@@ -1750,8 +1769,65 @@ def suspected_lines(st, it, F):
             "A `disproved:` line counts as that issue's acceptance."]
 
 
+def review_lines(st):
+    """The close never waits for the promotion review (round:review, #413): it says where that comes."""
+    if not any(x.get("review") for x in st.items):
+        return []
+    return ["The carrier playtests of the pre-releases are collected separately (the round's promotion-review job): "
+            "one more comment on this issue, with each rung's verdict, the review page and the `/promote` lines, once "
+            "their records are in. Say so in one line of the closing comment; do not wait for it."]
+
+
+def review_tags(st):
+    """The pre-release tags the round's release steps cut, as `owner/repo=TAG` (a repository of several mods: each
+    mod's), in queue order."""
+    out = []
+    for x in st.items:
+        r = x.get("result") or {}
+        if x["step"] != "release" or x["status"] != "ok" or r.get("skipped"):
+            continue
+        for t_ in (list((r.get("tags") or {}).values()) or [r.get("tag")]):
+            if t_ and f"{x['fork']}={t_}" not in out:
+                out.append(f"{x['fork']}={t_}")
+    return out
+
+
+def review_job(st, it):
+    """#413: the carrier playtests of the round's pre-releases, collected for the owner (keep-current "The weekly
+    round" step 6b): one blocking wait, one single-file page per repository, published where a phone opens it, and ONE
+    comment on the plan issue with each rung's verdict, the page link and the exact /promote lines."""
+    T, P = TOOLS, st.data["plan"]
+    cfg = st.data.get("config") or {}
+    out = st.rdir / "round/review"
+    # the state's fork names, the ones the release steps' tags carry (the config may spell them in another case)
+    forks = " ".join(f"--fork {s_}" for s_ in st.data["forks"])
+    tags = " ".join(f"--tag {x}" for x in review_tags(st))
+    gate = " --playtest-gate" if cfg.get("playtest_gate") else ""
+    # a copy on the round's own pre-release: only where the owner let the round cut pre-releases (its `allow`)
+    gate += " --upload" if "pre-release" in (st.data.get("allow") or []) else ""
+    return [f"The promotion review of this round's pre-releases, on plan issue {P['repo']}#{P['issue']}: keep-current "
+            "\"The weekly round\" step 6b. Port CI started the carrier playtests on each pre-release it cut; collect "
+            "them for the owner.",
+            f"1. `python3 {T / 'promotion-notify.py'} build --plan {P['repo']}#{P['issue']} --out {out} {forks}{gate} "
+            f"{tags}` -- ONE blocking command that waits for every rung's playtest record (up to 3 h after the newest "
+            "pre-release; it may take that long), then builds one single-file review page per repository (with "
+            "--upload, a copy on that repository's newest rung's release). Start it in the background with its output to a file "
+            "and wait for it to exit; read only that file's last lines.",
+            "2. For each `page: <key> <path>` line it printed, publish that one HTML file as a PRIVATE page with your "
+            "Artifact tool when you have it (one artifact per page, a short title such as `Promotion review`; it opens "
+            "on a phone in the Claude app) and keep its URL. No Artifact tool: skip this step (the comment then links "
+            "the release-asset copy).",
+            f"3. `python3 {T / 'promotion-notify.py'} post --out {out} [--link <key>=<artifact URL> ...]` -- posts the "
+            "one review comment on the plan issue, or updates the one there (a re-cut re-run). It prints its URL.",
+            "Never promote, dispatch or change a release yourself: `/promote` is the owner's.",
+            "Acceptance: build exited 0 and post printed the comment's URL -- or build said `nothing to review`, and "
+            "then nothing is posted. Write the comment's URL (or `nothing to review`) in the summary."]
+
+
 def job_task(st, it):
     T, s, v = TOOLS, it["step"], it["version"]
+    if s == "promote-review":
+        return review_job(st, it)
     if s == "close":
         P = st.data["plan"]
         return [f"Close the round: keep-current \"The weekly round\" step 6, on plan issue {P['repo']}#{P['issue']} "
@@ -1763,9 +1839,11 @@ def job_task(st, it):
                 f"--session-cwd {st.rdir}` (the phase marks are in round/marks.tsv), with the authors' change size per "
                 "version and the mechanical-merge share (step 6).",
                 "Add the `### Lessons for the migrator` table (step 6; a `| none | | | |` row when there is none).",
+                *review_lines(st),
                 *harvest_lines(st), *hand_repin_lines(st), *kit_lines(st), *disproved_lines(st), *filing_lines(st),
                 *waiver_lines(st), *standing_lines(st), *release_lines(st), *upstream_lines(st),
-                "Close the issue (state completed) only when every item in status is ok, skipped or a blocked item "
+                "Close the issue (state completed) only when every item in status (round:review excepted: it may "
+                "still be waiting for the playtests) is ok, skipped or a blocked item "
                 "that waits on the owner and is named in the comment; a round that stopped leaves it open (step 5).",
                 *trial_lines(st),
                 f"Just before you post, check that you are still the round's close: `python3 {T / 'round.py'} status "
@@ -5578,6 +5656,8 @@ def no_agent_work(st, it):
     it waits on cut a release this round (each one's version merged nothing new, its release skipped): the pin stays,
     as the version-branch re-pin (t_repin) already does (measured, weekly round 2026-10-30: the job was asked to pin
     `<library>@None` and blocked)."""
+    if it["step"] == "promote-review" and it["status"] == "pending" and not review_tags(st):
+        return "no release step cut a pre-release this round: nothing to review"
     if it["step"] == "repin-head" and it["status"] == "pending":
         rels = [st.item(f"{st.fork(lb)['name']}@{it['version']}:release").get("result", {})
                 for lb in it["extra"].get("libraries", [])]
@@ -5616,7 +5696,7 @@ def skip_idle_head(st, it):
 
 
 PIN_JAR = None          # layer-deps.py install_pin (the self-check's stand-in replaces it)
-NO_BUILD_JOBS = ("close", "lowest", "decisions")
+NO_BUILD_JOBS = ("close", "lowest", "decisions", "promote-review")
 
 
 def head_pins(st, it, log):
@@ -6379,6 +6459,11 @@ def cmd_retry(a, out=print):
             # review; weekly round 2026-10-30: the dependent's ledger missed every version merged after the retry)
             if c.get("final") and c["fork"] in affected and c["status"] in ("ok", "skipped"):
                 c.update(status="pending", result={}, note=f"re-queued: {a.id} was retried after the ledger ran")
+            # a re-cut (-rN) after the promotion review ran: its review runs again and updates the same comment (#413)
+            if c.get("review") and it["step"] == "release" and c["status"] in TERMINAL:
+                c.update(status="pending", result={}, note=f"re-queued: {a.id} was retried after the review ran")
+            elif c.get("review") and it["step"] == "release" and c["status"] == "running":
+                c["again"] = True           # it runs on the older tags: once more when it is recorded (finish)
         # its last outcome goes (a stale `blocking` would block the merge again); a release keeps its dispatch marks,
         # so a retried release waits for a run it already started instead of dispatching a second one
         it["result"] = {k: v for k, v in it.get("result", {}).items() if k in ("dispatching_at", "dispatched_at",
@@ -7527,6 +7612,92 @@ def self_check_single(tmp, repo, init, expect, q, job_file):
             else:
                 os.environ[k] = v
     return not bad
+
+
+def self_check_review(expect):
+    """#413, on a single-version fork and a version-branch fork alike: the promotion review is one round item after the
+    release steps, never before one has ended and never holding the close; skipped when nothing was cut; its job runs
+    promotion-notify.py with the round's own tags (each mod's), the fork set and the playtest gate; a retried release
+    puts it back; and a round with no release step has no review item."""
+    with tempfile.TemporaryDirectory() as td:
+        sp = pathlib.Path(td) / "STATE.json"
+        for kind_, v_ in (("single", "1.21.1"), ("branches", "1.21.4")):
+            mk = lambda step, status="pending", kind="tool", **k_: dict(
+                {"id": f"m@{v_}:{step}", "fork": "o/m", "version": v_, "step": step, "kind": kind, "status": status,
+                 "deps": [], "dirs": [f"o/m#{v_}"], "result": {}, "fixes": 0, "phase": "overhead", "extra": {}}, **k_)
+            rv = {"id": "round:review", "fork": "", "version": "", "step": "promote-review", "arg": "", "kind": "agent",
+                  "phase": "overhead", "deps": [], "dirs": [], "status": "pending", "fixes": 0, "lock": False,
+                  "extra": {}, "result": {}, "review": True}
+            cl = {"id": "round:close", "fork": "", "version": "", "step": "close", "arg": "", "kind": "agent",
+                  "phase": "overhead", "deps": [], "dirs": [], "status": "pending", "fixes": 0, "lock": False,
+                  "extra": {}, "result": {}, "close": True}
+
+            def state(items, gate=True, allow=()):
+                sp.write_text(json.dumps({
+                    "round_dir": td, "date": "2026-12-09", "allow": list(allow), "frozen": "frozen.json",
+                    "config": {"forks": [{"repo": "o/m"}], **({"playtest_gate": True} if gate else {})},
+                    "plan": {"repo": "o/m", "issue": 9}, "round_start": "2026-12-09T16:00:00Z",
+                    "forks": {"o/m": {"name": "m", "kind": kind_, "base": "1.21.1", "head": "neoforge-1.21.1",
+                                      "dir": td, "versions": ["1.21.4"] if kind_ == "branches" else []}},
+                    "items": items}), encoding="utf-8")
+            state([mk("release", status="running"), dict(rv), dict(cl)])
+            with State.tx(sp, write=False) as s_:
+                expect("round:review" not in [x["id"] for x in runnable(s_)],
+                       f"#413 ({kind_}): the review waits for every release step")
+            rel = mk("release", status="ok", result={"tag": "m-1.0-mc" + v_})
+            state([rel, dict(rv), dict(cl)])
+            with State.tx(sp, write=False) as s_:
+                expect([x["id"] for x in runnable(s_)] == ["round:review"] and not no_agent_work(s_, s_.item("round:review")),
+                       f"#413 ({kind_}): once the release ended, the review runs: {[x['id'] for x in runnable(s_)]}")
+                txt = "\n".join(job_task(s_, s_.item("round:review")))
+                expect(f"promotion-notify.py build --plan o/m#9 --out {pathlib.Path(td) / 'round/review'} --fork o/m "
+                       f"--playtest-gate --tag o/m=m-1.0-mc{v_}" in txt and "round:review excepted" in "\n".join(job_task(s_, s_.item("round:close"))) and "--upload --tag" not in txt and "promotion-notify.py post --out" in txt
+                       and "Artifact tool" in txt and "Never promote" in txt,
+                       f"#413 ({kind_}): the job: the round's tags, the set, the gate; publish, then post: {txt}")
+                expect(any("promotion-review job" in ln for ln in job_task(s_, s_.item("round:close"))),
+                       f"#413 ({kind_}): the close says the review comment comes separately")
+            state([rel, dict(rv, status="running"), dict(cl)], gate=False, allow=["pre-release"])
+            with State.tx(sp, write=False) as s_:
+                txt = "\n".join(job_task(s_, s_.item("round:review")))
+                expect([x["id"] for x in runnable(s_)] == ["round:close"] and "--playtest-gate" not in txt
+                       and f"--fork o/m --upload --tag o/m=m-1.0-mc{v_}" in txt,
+                       f"#413 ({kind_}): the close never waits for the review; no gate, no --playtest-gate; the "
+                       f"release copy only with pre-release allowed: {txt}")
+            many = mk("release", status="ok", result={"tag": "alpha-1.0-mc" + v_, "tags": {
+                "alpha": "alpha-1.0-mc" + v_, "zeta": "zeta-2.0-mc" + v_}})
+            state([many, dict(rv), dict(cl)])
+            with State.tx(sp, write=False) as s_:
+                expect(review_tags(s_) == [f"o/m=alpha-1.0-mc{v_}", f"o/m=zeta-2.0-mc{v_}"],
+                       f"#413 ({kind_}): a repository of several mods: each mod's tag: {review_tags(s_)}")
+            for r_ in (mk("release", status="skipped", result={"skipped": True, "tag": None}),
+                       mk("release", status="blocked")):
+                state([r_, dict(rv), dict(cl)])
+                with State.tx(sp, write=False) as s_:
+                    expect("round:review" in [x["id"] for x in runnable(s_)]
+                           and "nothing to review" in (no_agent_work(s_, s_.item("round:review")) or ""),
+                           f"#413 ({kind_}): nothing cut ({r_['status']}): the review is skipped, not dispatched")
+            # #413 review: a version whose release waits behind a blocked step does not hold the review
+            state([rel, mk("gates", status="blocked", id=f"m@{v_}:gates"),
+                   mk("release", status="pending", id=f"m@{v_}x:release", deps=[f"m@{v_}:gates"]), dict(rv), dict(cl)])
+            with State.tx(sp, write=False) as s_:
+                expect("round:review" in [x["id"] for x in runnable(s_)],
+                       f"#413 ({kind_}): a release behind a blocked step counts as ended: {[x['id'] for x in runnable(s_)]}")
+            # a release retried while the review runs: the review runs once more when it is recorded
+            state([mk("release", status="blocked"), dict(rv, status="running"), dict(cl)])
+            cmd_retry(argparse.Namespace(id=f"m@{v_}:release", why=None, tag=None, allow=False, kit=None, state=str(sp)),
+                      lambda *_: None)
+            with State.tx(sp) as s_:
+                r_ = s_.item("round:review")
+                expect(r_["status"] == "running" and r_.get("again"), f"#413 ({kind_}): flagged while it runs: {r_}")
+                finish(s_, r_, "ok", "posted")
+                expect(r_["status"] == "pending" and not r_.get("again"),
+                       f"#413 ({kind_}): recorded, it is put back to run with the re-cut: {r_}")
+            state([mk("release", status="blocked"), dict(rv, status="ok"), dict(cl)])
+            cmd_retry(argparse.Namespace(id=f"m@{v_}:release", why=None, tag=None, allow=False, kit=None, state=str(sp)), lambda *_: None)
+            with State.tx(sp, write=False) as s_:
+                expect(s_.item("round:review")["status"] == "pending",
+                       f"#413 ({kind_}): a retried release (a re-cut) puts the review back: it updates its comment")
+    return True
 
 
 def self_check_mod_records(expect):
@@ -9548,6 +9719,7 @@ def self_check():
     self_check_regenerate(expect)
     self_check_repin_several(expect)
     self_check_mod_records(expect)
+    self_check_review(expect)
     self_check_rung_on(expect)
     # a version branch's gate run fixes nothing (weekly round 2026-10-21: a gate re-run with the default budget started
     # the file loop and rewrote unrelated files); the single-version route's commands (sv_gate_cmds) are not this one

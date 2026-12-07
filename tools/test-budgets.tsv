@@ -216,4 +216,5 @@ rename engine: a row renaming a class's qualified name renames its simple-name u
 player-install: a repository's newest full release per Minecraft version (a pre-release only on requ	3	6	10
 playtest-ci: config checks, the matrix per version, the rendered workflow (environment and secrets p	2	2	3
 promotion-review: a run's frames packed with their measures; the page flags dark, magenta, changed, 	3	5	8
-plan-promote: /promote, and its playtest gate (no record, red, another tag's record refuse; green pr	2	2	3
+plan-promote: /promote, and its playtest gate on /promote verified (no record, red, another tag's re	2	2	3
+promotion-notify: the round's rungs, their playtest records waited for to a time limit, one page per	2	2	3

@@ -20,10 +20,16 @@ data, so nothing from the comment reaches a shell. --config is `.github/weekly-p
                              Port CI's accepted_by = verified, so the release says "Verified on <day> by the carrier
                              playtests, run <url>", not "Played by" (#382)
 
-With `"playtest_gate": true` in the config, a version is promoted only when its tag has a GREEN carrier-playtest
-record (`playtest/<tag>.json` on the repository's gate-data branch, written by the playtest-ci workflow that
-tools/playtest-ci.py installs); a missing or red record refuses that version, naming what failed, and
-played_notes says "reviewed carrier playtests, run <url>". Without the key nothing is read.
+`"playtest_gate": true` in the config (keep-current Setup writes it when the repository installs the carrier
+playtests) makes this read each tag's carrier-playtest record (`playtest/<tag>.json` on the repository's gate-data
+branch, written by the playtest-ci workflow that tools/playtest-ci.py installs). The record gates ONLY
+`/promote verified`, the form that says the playtests accepted the build: a missing or red record refuses that
+version, naming what failed. A plain `/promote` is the owner saying they played it and accept it, so it always
+promotes, whatever the record says (#413); the record goes into played_notes as information: "reviewed carrier
+playtests, run <url>" when green, "playtests red (run <url>); promoted on the maintainer's own play" or "no playtest
+record; promoted on the maintainer's own play" otherwise, and the reply says the same. A tag no leg of the repository's
+`.github/playtest-ci.json` runs for (a mod without playtests) gets no note, and `/promote verified` refuses it. Without
+the key nothing is read.
 
 played_notes names the plan issue as text (`owner/repo#N`), never as its URL: publish refuses public notes that link a
 numbered issue (port-publish.py public_text_problems), and the note is copied into them, so a URL here made every
@@ -84,12 +90,18 @@ def mc_key(v):
 
 # ---------------------------------------------------------------- the pure parts
 
-def played_notes(slug, number, rec_url=None):
+def played_notes(slug, number, rec_url=None, rec=None):
     """What Port CI records after "Played by @<login> on <day>:" -- the plan issue as `owner/repo#N`, never a URL, and
-    no link to a numbered issue anywhere (the playtest run link is an Actions run, kept)."""
+    no link to a numbered issue anywhere (the playtest run link is an Actions run, kept). `rec`: the playtest record's
+    state when it was read -- None or "green" (reviewed), "red" or "missing" (promoted on the owner's own play, #413)."""
     note = f"promoted from {slug}#{number}"
-    if rec_url and not re.search(r"/(?:issues|pull)/\d+", rec_url):
-        note = f"reviewed carrier playtests, run {rec_url}; {note}"
+    run = rec_url if rec_url and not re.search(r"/(?:issues|pull)/\d+", rec_url) else None
+    if rec == "red":
+        return f"playtests red{f' (run {run})' if run else ''}; promoted on the maintainer's own play, from {slug}#{number}"
+    if rec == "missing":
+        return f"no playtest record; promoted on the maintainer's own play, from {slug}#{number}"
+    if run:
+        note = f"reviewed carrier playtests, run {run}; {note}"
     elif rec_url:
         note = f"reviewed carrier playtests; {note}"
     return note
@@ -223,10 +235,26 @@ def raw_file(slug, branch, path):
         return r.read().decode("utf-8")
 
 
+def playtests_cover(slug, tag, branch, fetch=raw_file):
+    """Does a leg of the repository's `.github/playtest-ci.json` (on `branch`, the default branch playtest-ci.yml runs
+    from) run for `tag`? False: no playtest covers it -- a mod of the repository without legs, a version no leg runs
+    -- so its release gets no playtest note and `/promote verified` cannot take it (#413 review). None: unreadable."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("playtest_ci_cov", TOOLS / "playtest-ci.py")
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    try:
+        cfg = pc.load_config(fetch(slug, branch or "main", ".github/playtest-ci.json"), slug)
+    except Exception:       # noqa: BLE001 -- no config, or unreadable: the record decides, as before
+        return None
+    return bool(pc.legs_for(cfg, pc.tag_mc(tag), tag))
+
+
 def playtest_record(slug, tag, fetch=raw_file):
     """(green, why, run url) from the carrier playtests' record of exactly `tag`: `playtest/<tag>.json` on the
     repository's gate-data branch (tools/playtest-ci.py writes it). Read only with `"playtest_gate": true` in the
-    config; no record, or a record that is not green, refuses the promotion."""
+    config; no record, or a record that is not green, refuses `/promote verified` and is noted on a plain `/promote`.
+    `why` starts "no playtest record" when there is none."""
     import importlib.util, urllib.parse
     spec = importlib.util.spec_from_file_location("playtest_ci_pp", TOOLS / "playtest-ci.py")
     pc = importlib.util.module_from_spec(spec)
@@ -328,16 +356,26 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
             if not tag:
                 lines.append(f"- {label}: not promoted: {why}")
                 continue
-            rec_url = None
-            if cfg.get("playtest_gate"):
+            rec_url, rec, said = None, None, ""
+            covered = cfg.get("playtest_gate") and playtests_cover(slug, tag, repo.get("default_branch"), fetch)
+            if cfg.get("playtest_gate") and covered is False and verified:
+                lines.append(f"- {label}: `{tag}`: not promoted: no carrier playtest runs for it, so `/promote "
+                             f"verified` cannot take it; `/promote {v}` promotes it on your own play")
+                continue
+            if cfg.get("playtest_gate") and covered is not False:
                 ok, why, rec_url = playtest_record(slug, tag, fetch)
-                if not ok:
-                    lines.append(f"- {label}: `{tag}`: not promoted: its carrier playtests are not green ({why})")
+                if not ok and verified:     # the playtests are what accepts a verified build: only a green record
+                    lines.append(f"- {label}: `{tag}`: not promoted: `/promote verified` needs its carrier playtests "
+                                 f"green ({why}); `/promote {v}` promotes it on your own play")
                     continue
+                # a plain /promote is the owner's own play: it promotes whatever the record says, and says what it said
+                rec = "green" if ok else ("missing" if why.startswith("no playtest record") else "red")
+                said = "" if ok else f" ({'no playtest record' if rec == 'missing' else 'playtests red: ' + why}; " \
+                                     "promoted on your own play)"
             br = branch_for(v, head)
             since = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0) - datetime.timedelta(seconds=10)
             since = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-            notes = played_notes(slug, issue.get("number"), rec_url)
+            notes = played_notes(slug, issue.get("number"), rec_url, rec)
             inputs = {"promote": tag, "played_by": login, "played_notes": notes}
             if verified:            # "Verified on <day> by the carrier playtests, run <url>; ..." (Port CI's accepted_by)
                 inputs.update(played_notes=notes.replace("reviewed carrier playtests", "the carrier playtests", 1),
@@ -351,7 +389,7 @@ def handle(event, cfg, slug, api, k, sleep=time.sleep, now=None, fetch=raw_file)
             link = got.get("html_url") or run_link(api, slug, br, since, taken, sleep, wf=wf)
             taken.add(link)
             lines.append(f"- {label}: `{tag}` -> Port CI promote on `{br}`: "
-                         + (link or f"https://github.com/{slug}/actions/workflows/{wf} (its newest run)"))
+                         + (link or f"https://github.com/{slug}/actions/workflows/{wf} (its newest run)") + said)
     others = [f["repo"] for f in (cfg.get("forks") or [])[1:] if f.get("repo")]
     app = (comment.get("performed_via_github_app") or {}).get("name") or ""
     out = [f"Promote requested by @{login}" + (f" (posted through {app})" if app else "") + " ("
@@ -593,20 +631,49 @@ def self_check():
                 raise RuntimeError("HTTP Error 404: Not Found")
             return json.dumps(rec)
         return api0, log0, fetch
-    for rec, want in [(None, "no playtest record for this tag"),
-                      ({"schema": 1, "tag": t, "green": False, "failed": ["real-wish/05m"], "run": "https://r/1"},
-                       "failed: real-wish/05m, run https://r/1"),
-                      ({"schema": 1, "tag": "examplemod-1.0.0-mc1.21.8", "green": True}, "the record is for")]:
+    # #413: the record gates `/promote verified` only; a plain /promote is the owner's own play and always promotes,
+    # with the record's state in played_notes and the reply, as information
+    for rec, want, note in [
+            (None, "no playtest record for this tag",
+             "no playtest record; promoted on the maintainer's own play, from o/lib#7"),
+            ({"schema": 1, "tag": t, "green": False, "failed": ["real-wish/05m"], "run": "https://r/1"},
+             "failed: real-wish/05m, run https://r/1",
+             "playtests red (run https://r/1); promoted on the maintainer's own play, from o/lib#7"),
+            ({"schema": 1, "tag": "examplemod-1.0.0-mc1.21.8", "green": True}, "the record is for",
+             "playtests red; promoted on the maintainer's own play, from o/lib#7")]:
+        api, log, fetch = with_record(rec)
+        reply, rc = handle(ev("/promote verified 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
+        expect(want in reply and "`/promote verified` needs its carrier playtests green" in reply
+               and "`/promote 1.21.8` promotes it on your own play" in reply
+               and not [x for x in log if x[1].endswith("/dispatches")],
+               f"playtest_gate, /promote verified: {want!r} refuses, nothing dispatched: {reply}")
         api, log, fetch = with_record(rec)
         reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
-        expect(want in reply and "carrier playtests are not green" in reply
-               and not [x for x in log if x[1].endswith("/dispatches")],
-               f"playtest_gate: {want!r} refuses, nothing dispatched: {reply}")
+        d = [x for x in log if x[1].endswith("/dispatches")]
+        expect(rc == 0 and len(d) == 1 and d[0][2]["inputs"]["played_notes"] == note
+               and "accepted_by" not in d[0][2]["inputs"] and "promoted on your own play)" in reply
+               and ("no playtest record" if rec is None else "playtests red: ") in reply,
+               f"playtest_gate, plain /promote: {want!r} promotes anyway, said in the notes and reply: {reply} {d}")
+    # #413 review: a tag no leg runs for (a mod without playtests): no note on a plain /promote, refused for verified
+    ptc = json.dumps({"schema": 1, "forks": ["o/lib"], "legs": {"a": {"playtests": ["p/1.playtest"], "versions": ["26.3"]}}})
+    for body, want_d in (("/promote 1.21.8", 1), ("/promote verified 1.21.8", 0)):
+        api, log = fake(rel)
+        fetch = lambda s_, b_, p_: ptc if p_.endswith("playtest-ci.json") else (_ for _ in ()).throw(
+            RuntimeError("HTTP Error 404: Not Found"))
+        reply, rc = handle(ev(body), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
+        d = [x for x in log if x[1].endswith("/dispatches")]
+        expect(len(d) == want_d and (not d or d[0][2]["inputs"]["played_notes"] == "promoted from o/lib#7")
+               and (want_d or "no carrier playtest runs for it" in reply),
+               f"no leg for the tag: {body}: {'promoted with no playtest note' if want_d else 'refused'}: {reply} {d}")
+    expect(played_notes("o/lib", 7, "https://github.com/o/lib/issues/3", "red")
+           == "playtests red; promoted on the maintainer's own play, from o/lib#7",
+           "a red record's link to a numbered issue never reaches the notes (#395)")
     api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})
     reply, rc = handle(ev("/promote 1.21.8"), gcfg, "o/lib", api, k, sleep=lambda s: None, fetch=fetch)
     d = [x for x in log if x[1].endswith("/dispatches")]
     expect(len(d) == 1 and d[0][2]["inputs"]["played_notes"] == "reviewed carrier playtests, run https://r/2; promoted from o/lib#7"
-           and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
+           and [x[1] for x in log if x[0] == "RAW"] == ["o/lib/main/.github/playtest-ci.json",
+                                                         "o/lib/gate-data/playtest/examplemod-1.0.1-mc1.21.8-r2.json"],
            f"playtest_gate: a green record of the tag promotes, the run in the notes: {d} {log}")
     # #382: `/promote verified` -- Port CI's accepted_by verified, the playtest run as the suite; refused without the gate
     api, log, fetch = with_record({"schema": 1, "tag": t, "green": True, "run": "https://r/2"})

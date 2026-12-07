@@ -28,7 +28,7 @@
 .claude/skills/keep-current/SKILL.md::1#2	a3a080a29348b4e4
 .claude/skills/keep-current/SKILL.md::1#3	00c85f2d7266dfd8
 .claude/skills/keep-current/SKILL.md::1#4	6de5ad9176ba14b2
-.claude/skills/keep-current/SKILL.md::1#5	68d94b063a2d2e42
+.claude/skills/keep-current/SKILL.md::1#5	d02d58042b1b574b
 .claude/skills/keep-current/SKILL.md::2	bda01daead2c4269
 .claude/skills/keep-current/SKILL.md::2#2	00ed55509f0d0c10
 .claude/skills/keep-current/SKILL.md::2#3	3d7cd19771019674
@@ -42,7 +42,7 @@
 .claude/skills/keep-current/SKILL.md::4	6fd421baa756bdc7
 .claude/skills/keep-current/SKILL.md::4#2	8aa75898e1568546
 .claude/skills/keep-current/SKILL.md::4#3	62463971578c4c4a
-.claude/skills/keep-current/SKILL.md::4#4	960feb2691470514
+.claude/skills/keep-current/SKILL.md::4#4	e177e177fd00e33a
 .claude/skills/keep-current/SKILL.md::4#5	4f158815c7a02df8
 .claude/skills/keep-current/SKILL.md::4#6	a88b52a9467c029e
 .claude/skills/keep-current/SKILL.md::5	98e041c1cbd2899a
@@ -50,7 +50,8 @@
 .claude/skills/keep-current/SKILL.md::5#3	d9594aed9e6f8285
 .claude/skills/keep-current/SKILL.md::5#4	1d93c8e5a7292e4c
 .claude/skills/keep-current/SKILL.md::6	9f71bc27087c7c57
-.claude/skills/keep-current/SKILL.md::6#2	bb112443d36f08a3
+.claude/skills/keep-current/SKILL.md::6#2	6df76961104e3d2d
+.claude/skills/keep-current/SKILL.md::6b	46c5908baa1fbf88
 .claude/skills/keep-current/SKILL.md::7	b38b27862377891b
 .claude/skills/keep-current/SKILL.md::7#2	9fb96e1e6df3fd06
 .claude/skills/keep-current/SKILL.md::8	f5eae16a1452feba
@@ -228,7 +229,7 @@
 .claude/skills/publish-port/SKILL.md::2#2	5a63fe3e21c6ee25
 .claude/skills/publish-port/SKILL.md::3	a16c7b06ace72dd6
 .claude/skills/publish-port/SKILL.md::3#2	338d9a9ff9c54172
-.claude/skills/publish-port/SKILL.md::4	a2eb1982b116e2f5
+.claude/skills/publish-port/SKILL.md::4	ec90aaea5ba046a7
 .claude/skills/test-installs/SKILL.md::1	d08a849426d7d6ad
 .claude/skills/test-installs/SKILL.md::1#2	2a199325b34e7095
 .claude/skills/test-installs/SKILL.md::2	d1759fd01c2efcff

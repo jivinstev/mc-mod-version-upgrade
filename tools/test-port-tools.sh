@@ -33,7 +33,9 @@ grep -q 'self-check: OK' <<<"$out" && ok "playtest-ci: config checks, the matrix
 out="$(python3 tools/promotion-review.py --self-check 2>&1)"
 grep -q 'self-check: OK' <<<"$out" && ok "promotion-review: a run's frames packed with their measures; the page flags dark, magenta, changed, missing and new frames against the known good" || bad "promotion-review self-check: $out"
 out="$(python3 tools/plan-promote.py --self-check 2>&1)"
-grep -q 'plan-promote self-check: OK' <<<"$out" && ok "plan-promote: /promote, and its playtest gate (no record, red, another tag's record refuse; green promotes)" || bad "plan-promote self-check: $out"
+grep -q 'plan-promote self-check: OK' <<<"$out" && ok "plan-promote: /promote, and its playtest gate on /promote verified (no record, red, another tag's record refuse it; a plain /promote promotes, noting them)" || bad "plan-promote self-check: $out"
+out="$(python3 tools/promotion-notify.py --self-check 2>&1)"
+grep -q 'promotion-notify self-check: OK' <<<"$out" && ok "promotion-notify: the round's rungs, their playtest records waited for to a time limit, one page per repository, one review comment updated in place" || bad "promotion-notify self-check: $out"
 out="$(python3 tools/check-compat.py 2>&1)"
 grep -q 'check-compat: PASS' <<<"$out" && ok "check-compat: every tracked .py parses as Python 3.9 and no script or tool uses a pattern that breaks macOS or Windows" \
   || bad "check-compat: $out"

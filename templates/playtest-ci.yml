@@ -1,20 +1,21 @@
 # Carrier playtests on Windows, per pre-release (tools/playtest-ci.py; generated from templates/playtest-ci.yml by
 # `playtest-ci.py install` -- do not edit by hand, edit .github/playtest-ci.json and install again).
 #
-# Port CI publishes a pre-release -> every leg of .github/playtest-ci.json that runs for that Minecraft version runs
+# Port CI publishes a pre-release and dispatches this workflow with its tag (its release job, #413: a release made
+# with GITHUB_TOKEN starts no workflow, and a `release` event would run the tag's commit, which does not carry this
+# file) -> every leg of .github/playtest-ci.json that runs for that Minecraft version (and tag) runs
 # its playtests in a real client on windows-latest (Mesa llvmpipe, ffmpeg recording), as a player's launcher would
 # install it (tools/real-install.py: the tag's own pre-release, its dependencies, the Gate C carrier). The record job
 # folds every shard into one record, playtest/<tag>.json on the data-only gate-data branch, which promotion reads.
-# The config and the playtest scripts are read from the commit the workflow runs on (the tag's, for a release; the
-# dispatched branch's by hand), so a pre-release cut before a playtest existed can still be played with it; the jar
+# The config and the playtest scripts are read from the commit the workflow runs on (the dispatched branch's: the
+# default branch's, from Port CI), so a pre-release cut before a playtest existed can still be played with it; the jar
 # is always the tag's own release. The record job also packs every `@shot` frame into playtest-shots-<mc>.zip
 # (tools/promotion-review.py pack) and uploads it to the tag's release, for the promotion review page; a run
 # dispatched with known_good that comes back green makes its tag the mod's known good (playtest/known-good/<mod>.json).
+# A tag no leg runs for (a mod of the repository with no playtests) runs the plan job only and stores no record.
 name: playtest-ci
 
 on:
-  release:
-    types: [prereleased]
   workflow_dispatch:
     inputs:
       tag:
@@ -29,11 +30,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: playtest-ci-${{ inputs.tag || github.event.release.tag_name }}
+  group: playtest-ci-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  TAG: ${{ inputs.tag }}
   KIT_REPO: __KIT_REPO__
   KIT_REF: __KIT_REF__
   MESA_VERSION: 26.2.4          # the kit's windows.yml Gate C pin
@@ -172,7 +173,7 @@ __SECRETS__
 #LEG-END
   record:
     needs: [__NEEDS__]
-    if: ${{ always() && needs.plan.result == 'success' }}
+    if: ${{ always() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.out).runs == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -533,6 +533,17 @@ def carried_over(old, forks, flags, allow, build, keep=False):
     return warns, allow
 
 
+PLAYTEST_WF = ".github/workflows/playtest-ci.yml"
+
+
+def installs_playtests(repo, dflt=None):
+    """Does the plan's repository install the carrier playtests (tools/playtest-ci.py install: playtest-ci.yml, which
+    runs from the default branch)? On this checkout or on origin's default branch."""
+    if (pathlib.Path(repo) / PLAYTEST_WF).is_file():
+        return True
+    return bool(dflt) and git(repo, "cat-file", "-e", f"origin/{dflt}:{PLAYTEST_WF}").returncode == 0
+
+
 def default_branch(repo):
     r = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
     return r.stdout.strip().split("/", 1)[-1] if r.returncode == 0 and r.stdout.strip() else None
@@ -665,9 +676,13 @@ def install(a, say=print, repo_info=None):
                   f"run drops: re-pass {again}, or rerun with --keep-existing", file=sys.stderr)
     olds = {of.get("repo"): of for of in ((old or {}).get("forks") or []) if isinstance(of, dict)} \
         if isinstance(old, dict) else {}
-    for k_ in ("gate_hosts",):                  # a set-wide owner setting
+    for k_ in ("gate_hosts", "playtest_gate"):      # set-wide owner settings
         if isinstance(old, dict) and k_ in old:
             cfg[k_] = old[k_]
+    # the carrier playtests installed: their record is what `/promote verified` reads (plan-promote.py; a plain
+    # /promote promotes whatever it says, #413)
+    if "playtest_gate" not in cfg and installs_playtests(repo, default_branch(repo)):
+        cfg["playtest_gate"] = True             # an owner's own value, true or false, is kept
     for f in cfg["forks"]:
         for k_ in OWNER_SET:
             if k_ in olds.get(f["repo"], {}):
@@ -1888,6 +1903,29 @@ def self_check():
         rc, o = inst("--plan-owner", "someone")
         expect(rc == 0 and "unchanged" in o and gq(fork, "rev-list", "--count", "HEAD") == n,
                f"re-running setup with the same values commits nothing: {o}")
+        expect("playtest_gate" not in json.loads((fork / CONFIG).read_text(encoding="utf-8")),
+               "no carrier playtests installed: no playtest_gate")
+        (fork / PLAYTEST_WF).parent.mkdir(parents=True, exist_ok=True)
+        (fork / PLAYTEST_WF).write_text("name: playtest-ci\n", encoding="utf-8")
+        gq(fork, "add", "-A"); gq(fork, "commit", "-qm", "playtests"); gq(fork, "push", "-q", "origin", "neoforge-1.21.1")
+        rc, o = inst("--plan-owner", "someone")
+        expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8")).get("playtest_gate") is True,
+               f"#413: the carrier playtests installed: setup writes playtest_gate true: {o}")
+        gq(fork, "rm", "-q", PLAYTEST_WF); gq(fork, "commit", "-qm", "no playtests")
+        gq(fork, "push", "-q", "origin", "neoforge-1.21.1")
+        rc, o = inst("--plan-owner", "someone")
+        expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8")).get("playtest_gate") is True,
+               f"an existing playtest_gate is the owner's: kept: {o}")
+        c_ = json.loads((fork / CONFIG).read_text(encoding="utf-8"))
+        c_["playtest_gate"] = False
+        (fork / CONFIG).write_text(json.dumps(c_, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        (fork / PLAYTEST_WF).write_text("name: playtest-ci\n", encoding="utf-8")
+        gq(fork, "add", "-A"); gq(fork, "commit", "-qm", "gate off, playtests back")
+        rc, o = inst("--plan-owner", "someone")
+        expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8")).get("playtest_gate") is False,
+               f"an owner's playtest_gate false is kept, playtests installed or not: {o}")
+        gq(fork, "rm", "-q", PLAYTEST_WF); gq(fork, "commit", "-qm", "no playtests again")
+        n = gq(fork, "rev-list", "--count", "HEAD")
         rc, o = inst(otype="User")
         expect(rc == 0 and "plan_owner" not in json.loads((fork / CONFIG).read_text(encoding="utf-8")) and "@o" in o,
                f"a user-owned fork without --plan-owner: addressed to its owner at run time: {o}")
