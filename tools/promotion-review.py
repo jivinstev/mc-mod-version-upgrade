@@ -158,6 +158,20 @@ def collect(shards):
     return rows
 
 
+def shard_verdicts(shards, mc):
+    """{playtest: PASS | FAIL} for version `mc` from the shards' own records, frames or none: a playtest that failed
+    before its first @shot has no frame, and only this says it ran and failed (#412 review)."""
+    out = {}
+    for sj in sorted(pathlib.Path(shards).rglob("shard.json")):
+        shard = json.loads(sj.read_text(encoding="utf-8"))
+        for name, pt in sorted((shard.get("playtests") or {}).items()):
+            for v in pt.get("versions") or []:
+                if v.get("mc") == mc:
+                    verdict = "PASS" if (v.get("verdict") or pt.get("verdict")) == "PASS" else "FAIL"
+                    out[name] = "FAIL" if out.get(name) == "FAIL" else verdict
+    return out
+
+
 def pack(shards, tag, out, run_url=None, now=None, workers=None):
     mod, ver, mc = tag_parts(tag)
     rows = collect(shards)
@@ -177,7 +191,7 @@ def pack(shards, tag, out, run_url=None, now=None, workers=None):
             shots.append(dict(row, file=fname, **st))
         meta = {"schema": SCHEMA, "tag": tag, "mod": mod, "version": ver, "mc": mc, "run": run_url,
                 "at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "shots": shots}
+                "shots": shots, "playtests": shard_verdicts(shards, mc)}
         z.writestr("shots.json", json.dumps(meta, indent=1) + "\n")
     return meta
 
@@ -277,6 +291,8 @@ def compare(cols):
     for _name, meta in cols:
         if meta is None:
             continue
+        for pt in meta.get("playtests") or {}:          # a playtest that ran with no frame still gets its section
+            keys.setdefault(pt, {})
         for s in meta["shots"]:
             keys.setdefault(s["playtest"], {}).setdefault(s["label"], s["order"])
     by = {n: ({s["key"]: s for s in m["shots"]} if m else None) for n, m in cols}
@@ -325,7 +341,56 @@ table.sum{border-collapse:collapse;margin:12px 0;font-size:14px}table.sum td,tab
 .cell.kg{outline:2px solid var(--ok)}.flag{color:var(--warn);font-size:12px}.flag.bad{color:var(--bad)}
 .note{background:var(--card);border-left:3px solid var(--warn);padding:6px 10px;margin:6px 0;font-size:14px}
 .missing{height:120px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:13px}
-.v-PASS{color:var(--ok)}.v-FAIL{color:var(--bad)}"""
+.v-PASS{color:var(--ok)}.v-FAIL{color:var(--bad)}
+details.pt{border-top:1px solid var(--line);margin:18px 0}details.pt>summary{cursor:pointer;list-style:none;padding:10px 0}
+details.pt>summary h2{display:inline;margin:0}.vb{display:inline-block;font-size:12px;border-radius:10px;padding:1px 8px;
+margin:2px 4px 2px 0;background:var(--card)}.vb.v-FAIL{outline:1px solid var(--bad)}.vb.v-none{color:var(--muted)}
+.heroes{border-left:3px solid var(--ok);padding-left:10px;margin:8px 0 16px}.heroes>h3{margin:4px 0}
+.scrubbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;position:sticky;top:0;background:var(--bg);
+padding:8px 0;z-index:1}.scrubbar input[type=range]{flex:1 1 220px;min-width:160px}
+.scrubbar button{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--card);color:var(--fg);
+border-radius:6px;padding:2px 8px;cursor:pointer}.scrubbar button.bad{color:var(--bad)}
+html.js .scrub:not(.all) .srow:not(.on){display:none}"""
+
+# The scrubber: one slider per playtest moves every column to the same shot (JS adds class `js`; without it every row
+# shows, as before). Keys: left/right on the focused slider; a flagged shot's button jumps to it.
+SCRUB_JS = """document.documentElement.classList.add('js');
+document.querySelectorAll('.scrub').forEach(function(sc){
+  var rows=sc.querySelectorAll('.srow'), r=sc.querySelector('input[type=range]'), lab=sc.querySelector('.slab');
+  function show(i){rows.forEach(function(x,j){x.classList.toggle('on',j==i)});r.value=i;
+    lab.textContent=(i+1)+' / '+rows.length+': '+rows[i].getAttribute('data-label');}
+  r.addEventListener('input',function(){show(+r.value)});
+  sc.querySelectorAll('button[data-i]').forEach(function(b){b.addEventListener('click',function(){show(+b.getAttribute('data-i'))})});
+  var all=sc.querySelector('input.all');
+  if(all)all.addEventListener('change',function(){sc.classList.toggle('all',all.checked)});
+  show(0);
+});"""
+
+HERO = re.compile(r"^hero(?:[-_.#].*)?$", re.I)     # `@shot hero-boss-down`: pinned at the top of its playtest
+
+
+JUMP_CAP = 8
+
+
+def is_hero(label):
+    return bool(HERO.match(label or ""))
+
+
+def verdicts(cols, playtest):
+    """{column: PASS | FAIL | "no shots" (the rung has no screenshots at all) | None (not run there)} for one playtest:
+    the rung's recorded verdict (shots.json "playtests", written by pack from the shards), else its frames' (a zip
+    packed before that field)."""
+    out = {}
+    for name, meta in cols:
+        if meta is None:
+            out[name] = "no shots"
+            continue
+        if playtest in (meta.get("playtests") or {}):
+            out[name] = meta["playtests"][playtest]
+            continue
+        vs = {s.get("playtest_verdict") for s in meta.get("shots", []) if s["playtest"] == playtest}
+        out[name] = None if not vs else ("PASS" if vs == {"PASS"} else "FAIL")
+    return out
 
 
 def page(title, cols, groups, notes):
@@ -337,44 +402,68 @@ def page(title, cols, groups, notes):
         if meta is None:
             head.append(f"<tr><td>{e(name)}</td><td colspan=3 class='muted'>no screenshots for this rung</td></tr>")
             continue
-        failed = sorted({s["playtest"] for s in meta["shots"] if s.get("playtest_verdict") != "PASS"})
+        failed = sorted({s["playtest"] for s in meta["shots"] if s.get("playtest_verdict") != "PASS"}
+                        | {p_ for p_, v_ in (meta.get("playtests") or {}).items() if v_ != "PASS"})
         run = f" · <a href='{e(meta['run'])}'>run</a>" if meta.get("run") else ""
         head.append(f"<tr><td>{e(name)}</td><td>{e(meta['tag'])}{run}</td><td>{len(meta['shots'])}</td>"
                     f"<td class='{'v-FAIL' if failed else 'v-PASS'}'>{e(', '.join(failed) or 'none')}</td></tr>")
     head.append("</table>")
     body = [f"<h1>{e(title)}</h1>",
-            "<p class='muted'>Playtest screenshots before promotion: the known good on the left (green outline), each "
-            "rung to its right; scroll a row sideways. Flags are for a person to look at, never a verdict: a tile Δ "
+            "<p class='muted'>Playtest screenshots before promotion, one section per playtest with its verdict on each "
+            "rung: its hero shots first, then a slider that shows the same shot on every rung at once (arrow keys "
+            "step; ⚑ jumps to a flagged one; \"show all\" lists them). The known good is on the left (green outline). Flags are for a person to look at, never a verdict: a tile Δ "
             "is how far the frame's brightness moved from the known good, and mobs, weather and anything a model made "
             "move between runs.</p>", "".join(head),
             f"<p><b>{len(flagged)}</b> of {sum(len(g['rows']) for g in groups)} shot(s) flagged.</p>"]
+    def cell(r, c):
+        kgc = " kg" if c["col"] == "known good" else ""
+        if c["state"] != "shot":
+            return (f"<div class='cell{kgc}'><div class='h'>{e(c['col'])}</div>"
+                    f"<div class='missing'>{e(c['state'])}" + (f": {e(c['why'])}" if c.get("why") else "") + "</div></div>")
+        s = c["shot"]
+        step = f"step {s['step']} {s.get('step_name') or ''}" if s.get("step") else ""
+        fl = "".join(f"<div class='flag{' bad' if f.startswith(('dark', 'flat', 'magenta', 'missing', 'its step')) else ''}'>⚑ {e(f)}</div>"
+                     for f in c.get("flags") or [])
+        d = f" · Δ {c['delta']}" if c.get("delta") is not None else ""
+        img = f"<img loading='lazy' src='{e(c['src'])}' alt='{e(r['key'])} on {e(c['col'])}'>"
+        return (f"<div class='cell{kgc}'><div class='h'>{e(c['col'])} <span class='muted'>{e(step)}{d}</span></div>"
+                + (img if c.get("inline") else f"<a href='{e(c['src'])}'>{img}</a>") + f"{fl}</div>")
+
+    def row(r, cls="row"):
+        out = [f"<div class='{cls}' id='{e(r['key'])}' data-label='{e(r['label'])}'><h3>{e(r['label'])}</h3>"]
+        if notes.get(r["key"]):
+            out.append(f"<div class='note'>{e(notes[r['key']])}</div>")
+        out.append("<div class='strip'>" + "".join(cell(r, c) for c in r["cells"]) + "</div></div>")
+        return "".join(out)
+
     for g in groups:
-        body.append(f"<h2>{e(g['playtest'])}</h2>")
-        for r in g["rows"]:
-            body.append(f"<div class='row' id='{e(r['key'])}'><h3>{e(r['label'])}</h3>")
-            if notes.get(r["key"]):
-                body.append(f"<div class='note'>{e(notes[r['key']])}</div>")
-            body.append("<div class='strip'>")
-            for c in r["cells"]:
-                kgc = " kg" if c["col"] == "known good" else ""
-                if c["state"] != "shot":
-                    body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])}</div>"
-                                f"<div class='missing'>{e(c['state'])}" + (f": {e(c['why'])}" if c.get("why") else "")
-                                + "</div></div>")
-                    continue
-                s = c["shot"]
-                step = f"step {s['step']} {s.get('step_name') or ''}" if s.get("step") else ""
-                fl = "".join(f"<div class='flag{' bad' if f.startswith(('dark', 'flat', 'magenta', 'missing', 'its step')) else ''}'>⚑ {e(f)}</div>"
-                             for f in c.get("flags") or [])
-                d = f" · Δ {c['delta']}" if c.get("delta") is not None else ""
-                img = f"<img loading='lazy' src='{e(c['src'])}' alt='{e(r['key'])} on {e(c['col'])}'>"
-                body.append(f"<div class='cell{kgc}'><div class='h'>{e(c['col'])} <span class='muted'>"
-                            f"{e(step)}{d}</span></div>"
-                            + (img if c.get("inline") else f"<a href='{e(c['src'])}'>{img}</a>") + f"{fl}</div>")
-            body.append("</div></div>")
+        vs = verdicts(cols, g["playtest"])
+        badges = "".join(f"<span class='vb v-{v if v in ('PASS', 'FAIL') else 'none'}'>{e(n)}: {v or 'not run'}</span>"
+                         for n, v in vs.items())
+        hot = any(v == "FAIL" for v in vs.values()) or any(c.get("flags") for r in g["rows"] for c in r["cells"])
+        heroes = [r for r in g["rows"] if is_hero(r["label"])]
+        rest = [r for r in g["rows"] if not is_hero(r["label"])]
+        body.append(f"<details class='pt' id='pt-{e(g['playtest'])}'{' open' if hot else ''}><summary>"
+                    f"<h2>{e(g['playtest'])}</h2> {badges}</summary>")
+        if not g["rows"]:
+            body.append("<p class='muted'>no screenshot on any rung: it ended before its first @shot (its verdict is "
+                        "above; the run's log has why)</p>")
+        if heroes:
+            body.append("<div class='heroes'><h3>Hero shots</h3>" + "".join(row(r) for r in heroes) + "</div>")
+        if rest:
+            flagged_i = [i for i, r in enumerate(rest) if any(c.get("flags") for c in r["cells"])]
+            jumps = "".join(f"<button type='button' class='bad' data-i='{i}'>⚑ {e(rest[i]['label'])}</button>"
+                            for i in flagged_i[:JUMP_CAP])
+            if len(flagged_i) > JUMP_CAP:        # a rung missing the whole playtest flags every row: no wall of buttons
+                jumps += f"<span class='muted'>+{len(flagged_i) - JUMP_CAP} more flagged (show all)</span>"
+            body.append(f"<div class='scrub'><div class='scrubbar'><input type='range' min='0' max='{len(rest) - 1}' "
+                        f"value='0' aria-label='shot of {e(g['playtest'])}'><span class='slab muted'></span>{jumps}"
+                        f"<label class='muted'><input type='checkbox' class='all'> show all</label></div>"
+                        + "".join(row(r, "row srow") for r in rest) + "</div>")
+        body.append("</details>")
     return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width,initial-scale=1'><title>{e(title)}</title><style>{CSS}</style></head>"
-            f"<body>{''.join(body)}</body></html>\n")
+            f"<body>{''.join(body)}<script>{SCRUB_JS}</script></body></html>\n")
 
 
 SINGLE_FILE_WIDTH = 480
@@ -446,7 +535,9 @@ def build(out, cols_zips, notes=None, title=None, single_file=False, max_width=S
                                                        "src": None if c.get("inline") else c.get("src")}
                                                       for c in r["cells"] if c.get("flags")]}
                           for g in groups for r in g["rows"] if any(c.get("flags") for c in r["cells"])],
-              "shots": sum(len(g["rows"]) for g in groups)}
+              "shots": sum(len(g["rows"]) for g in groups),
+              "playtests": [{"playtest": g["playtest"], "verdicts": verdicts(cols, g["playtest"]),
+                             "heroes": [r["key"] for r in g["rows"] if is_hero(r["label"])]} for g in groups]}
     (out / "review.json").write_text(json.dumps(review, indent=1) + "\n", encoding="utf-8")
     return review
 
@@ -578,10 +669,40 @@ def self_check():
                == "step 2 took no frame on this rung", "why_missing: a failed earlier step, a step with no frame")
         expect("new: no known-good frame" in fl.get(("3-new/first", "26.3"), []), "a frame with no known good")
         h = (td / "page" / "index.html").read_text(encoding="utf-8")
+        # #391: a section per playtest with each rung's verdict, its hero shots first, a scrubber over the rest
+        pts = {x["playtest"]: x for x in rev["playtests"]}
+        expect(pts["2-wish"]["verdicts"] == {"known good": "PASS", "1.21.8": "FAIL", "26.3": None, "1.21.10": "no shots"}
+               and pts["1-arrive"]["verdicts"]["26.3"] == "PASS", f"verdicts per playtest and rung: {pts}")
+        sec = h.split("id='pt-2-wish'", 1)[1].split("</details>", 1)[0]
+        expect(" open>" in h.split("id='pt-2-wish'", 1)[1][:10] and "1.21.8: FAIL" in sec and "26.3: not run" in sec,
+               "a failing playtest's section is open, with each rung's verdict")
+        expect("class='scrub'" in h and "type='range'" in h and "<script>" in h and "srow" in h
+               and h.count("class='row srow'") == rev["shots"] - sum(len(x["heroes"]) for x in rev["playtests"]),
+               "every non-hero shot is in a scrubber (all rendered: without JS they all show)")
+        expect("data-i='" in h.split("id='pt-1-arrive'", 1)[1].split("</details>", 1)[0],
+               "a flagged shot has a jump button in its scrubber")
         expect("a cow moved; fine" in h and "no screenshots for this rung" in h and "known good" in h
                and "prefers-color-scheme" in h and "viewport" in h, "the page: notes, an empty rung, dark mode, phone")
         expect(all((td / "page" / c["src"]).is_file() for f in rev["flagged"] for c in f["cells"] if c.get("src")),
                "every flagged cell's image is on disk beside the page")
+        # #412 review: a playtest that failed before its first @shot has no frame; its shard's verdict still says FAIL
+        ez = pack(_fake_run(td / "e", "examplemod-1.0.1-mc26.3", {"1-arrive": [("arrived", sky)], "6-early": []},
+                            fail="6-early"), "examplemod-1.0.1-mc26.3", td / "ez.zip", workers=1)
+        erev = build(td / "page-early", [("known good", td / "kg.zip"), ("26.3", td / "ez.zip")])
+        eh = (td / "page-early" / "index.html").read_text(encoding="utf-8")
+        ept = {x["playtest"]: x["verdicts"] for x in erev["playtests"]}
+        expect(ez["playtests"] == {"1-arrive": "PASS", "6-early": "FAIL"} and ept.get("6-early") == {"known good": None, "26.3": "FAIL"}
+               and "id='pt-6-early' open" in eh and "26.3: FAIL" in eh and "no screenshot on any rung" in eh
+               and "6-early" in eh.split("<table class='sum'>", 1)[1].split("</table>", 1)[0],
+               f"a playtest failed with no frame: FAIL in its own section and the summary: {ept} {ez.get('playtests')}")
+        hz = pack(_fake_run(td / "h", "examplemod-1.0.1-mc1.21.8", {"5-boss": [("hero-boss-down", sky), ("approach", grey)]}),
+                  "examplemod-1.0.1-mc1.21.8", td / "hz.zip", workers=1)
+        hrev = build(td / "page-hero", [("1.21.8", td / "hz.zip")])
+        hh = (td / "page-hero" / "index.html").read_text(encoding="utf-8")
+        expect(hrev["playtests"][0]["heroes"] == ["5-boss/hero-boss-down"] and "Hero shots" in hh
+               and hh.index("hero-boss-down") < hh.index("class='scrub'") and hh.count("class='row srow'") == 1
+               and is_hero("Hero") and is_hero("hero_2") and not is_hero("heroic-end"),
+               f"a shot named hero-* is pinned above the scrubber: {hrev['playtests']}")
         one = build(td / "page-one", [("known good", td / "kg.zip"), ("1.21.8", td / "r1.zip")], single_file=True)
         h1 = (td / "page-one" / "index.html").read_text(encoding="utf-8")
         expect(not (td / "page-one" / "img").exists() and "src='data:image/" in h1 and "src='img/" not in h1
