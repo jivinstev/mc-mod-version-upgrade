@@ -136,15 +136,15 @@ def collect(a, api, fetch, k, pp, pc, sleep=time.sleep, clock=None, say=print):
         if not REPO_RE.match(repo) or not tag:
             raise Bad(f"--tag {x!r}: OWNER/REPO=TAG")
         parts(tag)
-        given.setdefault(repo, set()).add(tag)
+        given.setdefault(repo.lower(), set()).add(tag)      # GitHub's names are case-insensitive
     rows = []
     for repo in a.fork:
         if not has_playtests(api, repo):
             say(f"promotion-notify: {repo}: no carrier playtests (no active {PLAYTEST_WF}): left out")
             continue
-        if repo in given:
+        if repo.lower() in given:
             releases = k.gh_pages(f"/repos/{repo}/releases", api)
-            tags = given[repo]
+            tags = given[repo.lower()]
         elif a.tag:
             continue        # the driver named the round's tags: a fork with none cut nothing this round
         else:
@@ -259,7 +259,7 @@ def comment(data, links):
             out.append(f"Review page, {p['key']}: built ({p['path']}) but not published")
     if not pages:
         out.append("No review page: no record came in before the time limit.")
-    mine = [r for r in rows if r["repo"] == plan_repo and r["state"] != "skip"]
+    mine = [r for r in rows if r["repo"].lower() == plan_repo.lower() and r["state"] != "skip"]
     vs = sorted({r["mc"] for r in mine}, key=mc_key)
     green = [v for v in vs if all(r["state"] == "green" for r in mine if r["mc"] == v)]
     out += ["", "Reply on this issue with one line:",
@@ -275,7 +275,7 @@ def comment(data, links):
     else:
         out.append("- `/promote verified` -- not available: this plan has no `\"playtest_gate\": true` in "
                    "`.github/weekly-plan.json` (keep-current Setup writes it when the carrier playtests are installed).")
-    others = sorted({r["repo"] for r in rows if r["repo"] != plan_repo})
+    others = sorted({r["repo"] for r in rows if r["repo"].lower() != plan_repo.lower()})
     if others:
         out += ["", "A comment promotes on " + plan_repo + " only. The set's other forks (" + ", ".join(others)
                 + ") are promoted with `python3 tools/port-ci.py promote --fork <owner/repo> --tag <tag> --played-by <login>` "
@@ -487,9 +487,9 @@ def self_check():
            f"the limit passes (newest release 12:00 + 60 min, polled every 2): {rows} {clk.t}")
     # the driver's tags: only those; a fork it names nothing for cut nothing
     api, fetch, log, st = world({"dep-1.0-mc1.21.1": rec("dep-1.0-mc1.21.1", True)}, playtests=("o/lib", "o/dep"))
-    rows, _w = collect(args(tag=["o/dep=dep-1.0-mc1.21.1"]), api, fetch, k, pp, pc, sleep=say, clock=Clock(), say=say)
+    rows, _w = collect(args(tag=["O/Dep=dep-1.0-mc1.21.1"]), api, fetch, k, pp, pc, sleep=say, clock=Clock(), say=say)
     expect([(r["repo"], r["tag"], r["state"]) for r in rows] == [("o/dep", "dep-1.0-mc1.21.1", "green")],
-           f"--tag: the round's own tags only: {rows}")
+           f"--tag: the round's own tags only, the fork's name in any case: {rows}")
     # a tag no leg runs for is not waited for
     ptcfg = json.dumps({"schema": 1, "forks": ["o/lib"], "legs": {"a": {"playtests": ["p/1.playtest"], "versions": ["26.3"]}}})
     api, fetch, log, st = world({"lib-1.0-mc26.3": rec("lib-1.0-mc26.3", True)})

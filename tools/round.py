@@ -1234,7 +1234,8 @@ def runnable(st):
             # the promotion review (#413): once every release step has ended (a blocked one included: its rung has no
             # pre-release to review), whatever else of the round still runs
             if it["status"] == "pending" and agents < MAX_AGENTS and all(
-                    x["status"] in TERMINAL for x in st.items if x["step"] == "release"):
+                    x["status"] in TERMINAL or (x["status"] == "pending" and blocked_by(st, x))
+                    for x in st.items if x["step"] == "release"):
                 take(it)
             continue
         if it.get("final"):
@@ -1341,6 +1342,9 @@ def finish(st, it, status, note="", result=None):
         it.pop("allow_once", None)          # retry --allow lets one run of the step through, not every later one
     if result:
         it["result"].update(result)
+    if it.pop("again", None) and status in TERMINAL:
+        # a release was retried while this item ran on the older tags (#413 review): it runs once more, with them all
+        it.update(status="pending", result={}, note=f"re-queued: a release was retried while it ran ({status})")
 
 
 def pid_alive(pid):
@@ -1795,8 +1799,8 @@ def review_job(st, it):
     T, P = TOOLS, st.data["plan"]
     cfg = st.data.get("config") or {}
     out = st.rdir / "round/review"
-    forks = " ".join(f"--fork {cf['repo']}" for cf in cfg.get("forks") or [] if cf.get("repo")) or \
-        " ".join(f"--fork {s_}" for s_ in st.data["forks"])
+    # the state's fork names, the ones the release steps' tags carry (the config may spell them in another case)
+    forks = " ".join(f"--fork {s_}" for s_ in st.data["forks"])
     tags = " ".join(f"--tag {x}" for x in review_tags(st))
     gate = " --playtest-gate" if cfg.get("playtest_gate") else ""
     # a copy on the round's own pre-release: only where the owner let the round cut pre-releases (its `allow`)
@@ -1838,7 +1842,8 @@ def job_task(st, it):
                 *review_lines(st),
                 *harvest_lines(st), *hand_repin_lines(st), *kit_lines(st), *disproved_lines(st), *filing_lines(st),
                 *waiver_lines(st), *standing_lines(st), *release_lines(st), *upstream_lines(st),
-                "Close the issue (state completed) only when every item in status is ok, skipped or a blocked item "
+                "Close the issue (state completed) only when every item in status (round:review excepted: it may "
+                "still be waiting for the playtests) is ok, skipped or a blocked item "
                 "that waits on the owner and is named in the comment; a round that stopped leaves it open (step 5).",
                 *trial_lines(st),
                 f"Just before you post, check that you are still the round's close: `python3 {T / 'round.py'} status "
@@ -6457,6 +6462,8 @@ def cmd_retry(a, out=print):
             # a re-cut (-rN) after the promotion review ran: its review runs again and updates the same comment (#413)
             if c.get("review") and it["step"] == "release" and c["status"] in TERMINAL:
                 c.update(status="pending", result={}, note=f"re-queued: {a.id} was retried after the review ran")
+            elif c.get("review") and it["step"] == "release" and c["status"] == "running":
+                c["again"] = True           # it runs on the older tags: once more when it is recorded (finish)
         # its last outcome goes (a stale `blocking` would block the merge again); a release keeps its dispatch marks,
         # so a retried release waits for a run it already started instead of dispatching a second one
         it["result"] = {k: v for k, v in it.get("result", {}).items() if k in ("dispatching_at", "dispatched_at",
@@ -7644,7 +7651,7 @@ def self_check_review(expect):
                        f"#413 ({kind_}): once the release ended, the review runs: {[x['id'] for x in runnable(s_)]}")
                 txt = "\n".join(job_task(s_, s_.item("round:review")))
                 expect(f"promotion-notify.py build --plan o/m#9 --out {pathlib.Path(td) / 'round/review'} --fork o/m "
-                       f"--playtest-gate --tag o/m=m-1.0-mc{v_}" in txt and "--upload --tag" not in txt and "promotion-notify.py post --out" in txt
+                       f"--playtest-gate --tag o/m=m-1.0-mc{v_}" in txt and "round:review excepted" in "\n".join(job_task(s_, s_.item("round:close"))) and "--upload --tag" not in txt and "promotion-notify.py post --out" in txt
                        and "Artifact tool" in txt and "Never promote" in txt,
                        f"#413 ({kind_}): the job: the round's tags, the set, the gate; publish, then post: {txt}")
                 expect(any("promotion-review job" in ln for ln in job_task(s_, s_.item("round:close"))),
@@ -7669,6 +7676,22 @@ def self_check_review(expect):
                     expect("round:review" in [x["id"] for x in runnable(s_)]
                            and "nothing to review" in (no_agent_work(s_, s_.item("round:review")) or ""),
                            f"#413 ({kind_}): nothing cut ({r_['status']}): the review is skipped, not dispatched")
+            # #413 review: a version whose release waits behind a blocked step does not hold the review
+            state([rel, mk("gates", status="blocked", id=f"m@{v_}:gates"),
+                   mk("release", status="pending", id=f"m@{v_}x:release", deps=[f"m@{v_}:gates"]), dict(rv), dict(cl)])
+            with State.tx(sp, write=False) as s_:
+                expect("round:review" in [x["id"] for x in runnable(s_)],
+                       f"#413 ({kind_}): a release behind a blocked step counts as ended: {[x['id'] for x in runnable(s_)]}")
+            # a release retried while the review runs: the review runs once more when it is recorded
+            state([mk("release", status="blocked"), dict(rv, status="running"), dict(cl)])
+            cmd_retry(argparse.Namespace(id=f"m@{v_}:release", why=None, tag=None, allow=False, kit=None, state=str(sp)),
+                      lambda *_: None)
+            with State.tx(sp) as s_:
+                r_ = s_.item("round:review")
+                expect(r_["status"] == "running" and r_.get("again"), f"#413 ({kind_}): flagged while it runs: {r_}")
+                finish(s_, r_, "ok", "posted")
+                expect(r_["status"] == "pending" and not r_.get("again"),
+                       f"#413 ({kind_}): recorded, it is put back to run with the re-cut: {r_}")
             state([mk("release", status="blocked"), dict(rv, status="ok"), dict(cl)])
             cmd_retry(argparse.Namespace(id=f"m@{v_}:release", why=None, tag=None, allow=False, kit=None, state=str(sp)), lambda *_: None)
             with State.tx(sp, write=False) as s_:

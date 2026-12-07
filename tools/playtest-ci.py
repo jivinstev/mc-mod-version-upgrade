@@ -104,8 +104,8 @@ def load_config(text, repo_slug=None):
         raise Bad(f'{CONFIG}: "legs" must name at least one leg')
     out = {}
     for name, leg in legs.items():
-        if not LEG_RE.match(name):
-            raise Bad(f"{CONFIG}: leg name {name!r}: lower-case letters, digits and -")
+        if not LEG_RE.match(name) or name == "runs":     # `runs` is the matrix's own key (any leg runs)
+            raise Bad(f"{CONFIG}: leg name {name!r}: lower-case letters, digits and -, not `runs`")
         if not isinstance(leg, dict):
             raise Bad(f"{CONFIG}: leg {name}: an object")
         shards = leg.get("shards") or ([leg["playtests"]] if leg.get("playtests") else None)
@@ -480,6 +480,7 @@ def self_check():
                          ({"legs": {"x": {"playtests": ["a.playtest"], "home_prop": "a=b"}}}, "home_prop"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "secrets": ["K"]}}}, "need an"),
                          ({"legs": {"X y": {"playtests": ["a.playtest"]}}}, "leg name"),
+                         ({"legs": {"runs": {"playtests": ["a.playtest"]}}}, "not `runs`"),
                          ({"legs": {"x": {"playtests": ["a.playtest"], "environment": "a\nb"}}}, "environment"),
                          ({"props": ["smokeharness.testmode=x"]}, "props"),
                          ({"forks": ["not a repo"]}, "forks"), ({"schema": 2}, "schema")]:

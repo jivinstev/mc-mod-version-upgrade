@@ -477,7 +477,8 @@ tag's last stored record stands. With
 repository installs the carrier playtests), the record gates only `/promote verified`, the form that says the playtests
 accepted the build: it promotes a version only when its tag's record is green. A plain `/promote` is the maintainer
 saying they played it, so it always promotes; its notes say "reviewed carrier playtests, run <url>" when the record is
-green, and "playtests red (run <url>); promoted on the maintainer's own play" (or "no playtest record; ...") when not.
+green, and "playtests red (run <url>); promoted on the maintainer's own play" (or "no playtest record; ...") when not;
+a tag no playtest leg runs for (a mod of the repository without playtests) gets no note, and `/promote verified` refuses it.
 
 **The screenshots, for the person who promotes.** The same last job packs every `@shot` frame into
 `playtest-shots-<mc>.zip` (`tools/promotion-review.py pack`: each frame, with its playtest, step and verdict, and what

@@ -681,8 +681,8 @@ def install(a, say=print, repo_info=None):
             cfg[k_] = old[k_]
     # the carrier playtests installed: their record is what `/promote verified` reads (plan-promote.py; a plain
     # /promote promotes whatever it says, #413)
-    if installs_playtests(repo, default_branch(repo)):
-        cfg["playtest_gate"] = True
+    if "playtest_gate" not in cfg and installs_playtests(repo, default_branch(repo)):
+        cfg["playtest_gate"] = True             # an owner's own value, true or false, is kept
     for f in cfg["forks"]:
         for k_ in OWNER_SET:
             if k_ in olds.get(f["repo"], {}):
@@ -1916,6 +1916,15 @@ def self_check():
         rc, o = inst("--plan-owner", "someone")
         expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8")).get("playtest_gate") is True,
                f"an existing playtest_gate is the owner's: kept: {o}")
+        c_ = json.loads((fork / CONFIG).read_text(encoding="utf-8"))
+        c_["playtest_gate"] = False
+        (fork / CONFIG).write_text(json.dumps(c_, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        (fork / PLAYTEST_WF).write_text("name: playtest-ci\n", encoding="utf-8")
+        gq(fork, "add", "-A"); gq(fork, "commit", "-qm", "gate off, playtests back")
+        rc, o = inst("--plan-owner", "someone")
+        expect(rc == 0 and json.loads((fork / CONFIG).read_text(encoding="utf-8")).get("playtest_gate") is False,
+               f"an owner's playtest_gate false is kept, playtests installed or not: {o}")
+        gq(fork, "rm", "-q", PLAYTEST_WF); gq(fork, "commit", "-qm", "no playtests again")
         n = gq(fork, "rev-list", "--count", "HEAD")
         rc, o = inst(otype="User")
         expect(rc == 0 and "plan_owner" not in json.loads((fork / CONFIG).read_text(encoding="utf-8")) and "@o" in o,
