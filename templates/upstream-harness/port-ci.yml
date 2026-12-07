@@ -179,7 +179,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      actions: read               # from_run: the earlier run and its artifacts
+      actions: write              # from_run: the earlier run and its artifacts; the carrier playtests' dispatch
     steps:
       - name: Refuse a dependent-gate run
         if: ${{ inputs.dep_override }}
@@ -289,6 +289,7 @@ jobs:
               f.write_bytes(line.encode("utf-8") + cr + nl + rest)
           PY{{GATEC_JAR_CHECK}}
       - name: Publish pre-release
+        id: prerelease
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FROM_RUN: ${{ inputs.from_run }}
@@ -327,6 +328,30 @@ jobs:
           done
           gh release create "$TAG" jars/*.jar ${gates[@]+"${gates[@]}"} --repo "${{ github.repository }}" --prerelease \
             --title "$TAG ({{TITLE_KIND}})" --notes-file notes.md --target "${{ github.sha }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      # The carrier playtests of the new pre-release (a -rN re-cut too), when the repository has them: playtest-ci.yml
+      # (tools/playtest-ci.py) lives on the default branch, so a `release` event -- which runs the tag's commit, on the
+      # port branch -- never finds it, and a release this job made with GITHUB_TOKEN starts no workflow at all. A
+      # workflow_dispatch made with GITHUB_TOKEN does (#413). No playtest-ci.yml: nothing. A failed dispatch is a
+      # warning: the pre-release stands, and the playtests can be started by hand with its tag.
+      - name: Start the carrier playtests on the pre-release
+        if: ${{ steps.prerelease.outputs.tag }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prerelease.outputs.tag }}
+        run: |
+          set -uo pipefail
+          R="${{ github.repository }}"
+          state=$(gh api "repos/$R/actions/workflows/playtest-ci.yml" --jq .state 2>/dev/null) || state=""
+          if [ -z "$state" ]; then echo "No carrier playtests in $R (no playtest-ci.yml): nothing started"; exit 0; fi
+          if [ "$state" != active ]; then echo "playtest-ci.yml is $state in $R: not started"; exit 0; fi
+          ref=$(gh api "repos/$R" --jq .default_branch)
+          if gh api -X POST "repos/$R/actions/workflows/playtest-ci.yml/dispatches" -f "ref=$ref" -f "inputs[tag]=$TAG"; then
+            echo "Carrier playtests started on $TAG (playtest-ci.yml on $ref)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::could not start the carrier playtests on $TAG: run playtest-ci.yml by hand with tag=$TAG"
+          fi
 
   promote:
     # A person played this pre-release: make it a full Release. Inputs reach the script only through env, never

@@ -338,6 +338,18 @@ DIGESTS_STALE = ("it annotates no jar sha256 (rendered before the jar digests): 
                  "artifact storage, cannot name the library's candidate jar to its dependent's CI")
 
 
+PLAYTEST_DISPATCH_MARK = "      - name: Start the carrier playtests on the pre-release\n"
+PLAYTEST_DISPATCH_PERM = "      actions: write              # from_run: the earlier run and its artifacts; the carrier playtests' dispatch\n"
+PLAYTEST_DISPATCH_STALE = ("its release job does not start the carrier playtests (playtest-ci.yml) on the pre-release it "
+                           "cuts (rendered before #413): a pre-release is never playtested unless someone starts it by hand")
+
+
+def missing_playtest_dispatch(wf):
+    """A workflow with a release job rendered before it dispatched playtest-ci.yml on its new pre-release (#413): the
+    `release: prereleased` trigger playtest-ci.yml had can never fire for a pre-release made with GITHUB_TOKEN."""
+    return "gh release create " in wf and PLAYTEST_DISPATCH_MARK not in wf
+
+
 def missing_digests(wf):
     """A workflow with the dispatch inputs but rendered before its gates job annotated each jar's sha256 (round.py
     run_jar_digests reads them over the API; the artifact storage is unreachable from a cloud session)."""
@@ -364,6 +376,8 @@ def stale_workflow(wf, newest, gate=None):
                    + "): it can neither release an earlier run's jars nor run the dependent gate")
     elif missing_digests(wf):
         why.append(DIGESTS_STALE)
+    if missing_playtest_dispatch(wf):
+        why.append(PLAYTEST_DISPATCH_STALE)
     if gate is not None:
         why += release_gate_stale(wf, gate)
     return why
@@ -2064,7 +2078,7 @@ def release_script_check():
     wf = fixture(False)
     for job in [wf]:
         body = job.split("      - name: Publish pre-release\n", 1)[1].split("        run: |\n", 1)[1]
-        body = body.split("\n\n", 1)[0]
+        body = body.split("\n\n", 1)[0].split("\n      # ", 1)[0].split("\n      - ", 1)[0]   # this step's alone
         script = "\n".join(l[10:] for l in body.splitlines())
         # (ref_type, ref_name, releases that exist, tags {name: "build"|"other"}) -> (exit, created tag or None)
         cases = {"fresh": (("branch", "neoforge-1.21.1", [], {}), (0, "examplemod-1.0-mc1.21.1")),
@@ -2113,7 +2127,7 @@ def release_script_check():
                 run = fake_gh + (script.replace("${{ github.ref_type }}", rtype).replace("${{ github.ref_name }}", rname)
                        .replace("${{ github.repository }}", "o/examplemod").replace("${{ github.sha }}", build))
                 env = dict(os.environ, RELEASES=" ".join(rels), CREATED=(d / "created.txt").as_posix(), PREVIEW="",
-                           ASSETS=(d / "assets.txt").as_posix())
+                           ASSETS=(d / "assets.txt").as_posix(), GITHUB_OUTPUT=(d / "output.txt").as_posix())
                 env.pop("FROM_RUN", None)
                 r = subprocess.run([BASH, "-c", run], cwd=repo, env=env, capture_output=True, text=True,
                                    encoding="utf-8", errors="replace")
@@ -2126,6 +2140,8 @@ def release_script_check():
                     good &= sent[:4] == ["jars/x.jar", *names] and sent[4] == "--repo"
                     good &= all((repo / n).read_bytes() == sums[n[len("gate-assets/gates-"):-3]] for n in names)
                     good &= "(jars and gates of run" not in (repo / "notes.md").read_text(encoding="utf-8")
+                    # the tag, for the carrier playtests' dispatch (#413), names the release it made
+                    good &= (d / "output.txt").read_text(encoding="utf-8") == f"tag={want[1]}\n"
                 if not good:
                     print(f"release script check ({case}): exit {r.returncode}, "
                           f"created {made}, want {want}\n{(r.stdout + r.stderr)[-1500:]}")
@@ -2321,6 +2337,9 @@ def _without_reuse(wf):
         wf = wf.replace('          if [ "${HOW:-played}" = verified ]; then\n            echo "Promoted $TAG (verified; promotion '
                         'authorized by @$WHO)" >> "$GITHUB_STEP_SUMMARY"\n          else\n  ', "")
         wf = wf.replace('"$GITHUB_STEP_SUMMARY"\n          fi\n', '"$GITHUB_STEP_SUMMARY"\n', 1)
+    if "      - name: Start the carrier playtests on the pre-release\n" in wf:   # a later change: their dispatch (#413)
+        wf = _cut(wf, '          echo "tag=$TAG" >> "$GITHUB_OUTPUT"\n', "\n  promote:\n")
+        wf = wf.replace("        id: prerelease\n", "")      # its `actions: write` line goes with the reuse change's below
     if "          # publish refuses public notes that link" in wf:      # a later change: promote's note (#395)
         wf = _cut(wf.replace("import datetime, glob, json, os, re, sys", "import datetime, json, os, sys"),
                   "          # publish refuses public notes that link", '          line += (f": {what}."')
@@ -2332,7 +2351,7 @@ def _without_reuse(wf):
                   "'refs/tags/') || inputs.release)\n")
     for gone in ('          git rev-parse "HEAD^{tree}" > "$RUNNER_TEMP/built-tree.txt"   # the tree this run built: a '
                  'from_run release checks it\n', "            ${{ runner.temp }}/built-tree.txt\n",
-                 "      actions: read               # from_run: the earlier run and its artifacts\n",
+                 "      actions: write              # from_run: the earlier run and its artifacts; the carrier playtests' dispatch\n",
                  "    permissions:\n      contents: read\n      actions: read               # dep_override: a candidate "
                  "jar in another repository's run artifact\n",
                  "          run-id: ${{ inputs.from_run || github.run_id }}\n",
@@ -2360,6 +2379,43 @@ def _step_script(wf, name):
             break
         lines.append(ln[10:])
     return "\n".join(lines) + "\n"
+
+
+def playtest_dispatch_check(plain, rel, bash):
+    """#413: the release job starts playtest-ci.yml on the default branch with the new tag (a dispatch made with
+    GITHUB_TOKEN starts a run; a release made with it does not), holding actions: write; nothing without the workflow;
+    a refused dispatch is a warning, never the release's failure; a workflow without the step is stale."""
+    import os, tempfile
+    ok = want("playtest dispatch: in the release job, after the pre-release, actions: write",
+              PLAYTEST_DISPATCH_MARK in rel and rel.index("- name: Publish pre-release") < rel.index(PLAYTEST_DISPATCH_MARK)
+              and PLAYTEST_DISPATCH_PERM in rel.split("steps:", 1)[0] and "        id: prerelease\n" in rel
+              and "TAG: ${{ steps.prerelease.outputs.tag }}" in rel, "present", rel[:400])
+    stale = plain.replace(PLAYTEST_DISPATCH_MARK, "")
+    ok &= want("playtest dispatch: stale without it", stale_workflow(stale, 7) == [PLAYTEST_DISPATCH_STALE]
+               and not missing_playtest_dispatch(plain), [PLAYTEST_DISPATCH_STALE], stale_workflow(stale, 7))
+    script = _step_script(rel, "Start the carrier playtests on the pre-release").replace(
+        "${{ github.repository }}", "o/examplemod")
+    fake = ('gh() { echo "$*" >> "$CALLS"; case "$*" in\n'
+            '  "api repos/o/examplemod/actions/workflows/playtest-ci.yml --jq .state") [ -n "$STATE" ] && echo "$STATE" '
+            '&& return 0; return 1 ;;\n'
+            '  "api repos/o/examplemod --jq .default_branch") echo main ;;\n'
+            '  "api -X POST "*) return "$POST" ;;\n  esac; }\n')
+    for case, (state, post, want_post, want_warn) in {
+            "no playtest-ci.yml": ("", 0, False, False), "disabled": ("disabled_manually", 0, False, False),
+            "active": ("active", 0, True, False), "dispatch refused": ("active", 1, True, True)}.items():
+        with tempfile.TemporaryDirectory() as d:
+            calls, summ = pathlib.Path(d) / "calls.txt", pathlib.Path(d) / "summary.txt"
+            env = dict(os.environ, CALLS=calls.as_posix(), STATE=state, POST=str(post), TAG="examplemod-1.0-mc1.21.1-r2",
+                       GITHUB_STEP_SUMMARY=summ.as_posix())
+            r = subprocess.run([bash, "-c", fake + script], env=env, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace")
+            sent = calls.read_text(encoding="utf-8") if calls.exists() else ""
+            posted = ("api -X POST repos/o/examplemod/actions/workflows/playtest-ci.yml/dispatches -f ref=main "
+                      "-f inputs[tag]=examplemod-1.0-mc1.21.1-r2") in sent
+            good = r.returncode == 0 and posted == want_post and ("::warning::" in r.stdout) == want_warn
+            ok &= want(f"playtest dispatch: {case}", good, (0, want_post, want_warn),
+                       (r.returncode, sent, r.stdout[-400:], r.stderr[-400:]))
+    return ok
 
 
 def reuse_check():
@@ -2394,7 +2450,7 @@ def reuse_check():
                and "needs.shipped" not in plain, RELEASE_IF.format(""), job(plain, "release", "promote")[:900])
     ok &= rel.count("          run-id: ${{ inputs.from_run || github.run_id }}\n"
                     "          github-token: ${{ inputs.from_run && github.token || '' }}\n") == 2
-    ok &= "    permissions:\n      contents: write\n      actions: read " in rel
+    ok &= "    permissions:\n      contents: write\n      actions: write " in rel
     order = ["- name: Refuse a dependent-gate run", "- uses: actions/checkout@v4", "- name: Check the earlier run (from_run)",
              "name: jars", "pattern: gate-logs-*", "- name: Check the earlier run's gate logs", "- name: Publish pre-release"]
     ok &= want("reuse: release step order", [rel.index(s) for s in order] == sorted(rel.index(s) for s in order), order, rel[:3000])
@@ -2423,6 +2479,7 @@ def reuse_check():
     no_dig = _cut(plain, "      - name: Jar digests", "      - uses: actions/upload-artifact@v4\n        if: matrix.env == 'full'")
     ok &= want("reuse: stale without the jar digests", missing_digests(no_dig) and not missing_digests(plain)
                and stale_workflow(no_dig, 7) == [DIGESTS_STALE], "stale / current", stale_workflow(no_dig, 7))
+    ok &= playtest_dispatch_check(plain, rel, BASH)
 
     def g(*a, cwd):
         return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
