@@ -1098,6 +1098,11 @@ workflow or the round task by hand: a schedule change is a change to `tools/week
    is not the repository's default branch (GitHub runs a schedule only from the default branch): ask the user to make
    the head branch the default, or rerun with `--default-branch-too`, which commits the same two workflow files to the
    default branch too (GitHub also runs the promote workflow, an `issue_comment` one, only from the default branch). Push what it names. The other forks must be public (the workflow reads them without a token).
+   **The carrier playtests:** when the library's repository installs them (`.github/workflows/playtest-ci.yml`, from
+   `tools/playtest-ci.py install`, on the head branch or origin's default branch), `install` writes `"playtest_gate":
+   true` into the config, so `/promote verified` reads each tag's playtest record (a plain `/promote` always promotes,
+   noting a red or missing record). An existing `playtest_gate` is kept on a re-run; install the playtests before
+   setup, or re-run setup after.
    **An owned fork** (the author's own mod: its upstream is its own default branch) can make every take a new
    version: `--release-bump gradle.properties:mod_version` (the file and the key naming the mod's version; refused for
    a port, for a head that is its own upstream, and for a key with no dotted-number version). Ask the owner at stop 1.
