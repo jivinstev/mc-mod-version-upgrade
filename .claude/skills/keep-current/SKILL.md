@@ -424,6 +424,9 @@ and version-branch forks alike:
   branch for the head's version) with promote, played_by = the commenter and played_notes = "promoted from <owner/repo>#<N>" (text, never the issue URL: publish refuses a linked numbered issue);
   Port CI's promote and same-run publish then run as for `port-ci.py promote`. It replies once, tag -> run link. The
   token reaches only the library's repository: the reply names the `port-ci.py promote` command for the dependents.
+  With `"playtest_gate": true` (Setup writes it when the carrier playtests are installed), `/promote verified [<versions>]`
+  promotes only a version whose tag's carrier-playtest record is green, as accepted by the playtests; a plain `/promote`
+  is the owner's own play and always promotes, noting a red or missing record in the release's notes.
   `plan_owner` is read from the head branch's `.github/weekly-plan.json`, so whoever can push to the head branch can
   change who may promote; that is no wider than today, since push access can already run Port CI's promote.
 - **No answer:** the defaults apply. **No round** (no quota, the session never started): nothing is lost -- next
@@ -998,7 +1001,8 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    and the ledger updates are missing (`--dry-run` prints it instead of posting).
 6. **Close.** On the plan issue, one closing comment with the outcome -- per fork: the merged PRs, the pre-releases cut
    (each by its full tag, which the owner's `/promote` reads; the comment says, mid-line, that once they have played
-   them the owner comments `/promote` on this issue, or `/promote <version> ...` for some versions only),
+   them the owner comments `/promote` on this issue, or `/promote <version> ...` for some versions only, and that the
+   promotion-review comment of step 6b follows when the playtests are in),
    the ledger changes and the new findings with their grades -- and the **cost and time table**:
    `python3 tools/port-cost.py round-table --since <round start> --session-cwd <the round's working directory>` (this
    session's own requests, its subagents included, per fork and version at the `mark`s, with totals; the COST.md form,
@@ -1029,6 +1033,25 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    copy that still differs from the library into `templates/fork-layer/shared/<v>/` with a test, each general row a
    catalogue entry, starting from `propose-learnings.py --from-plan` (a worklist) -- and the round itself never
    writes the migrator.
+6b. **The promotion review (#413), every fork kind.** Port CI's release job starts the carrier playtests
+   (`playtest-ci.yml`, dispatched on the default branch with the new tag) on every pre-release it cuts, a `-rN` re-cut
+   included, where the repository installs them. Once every release step of the round has ended (on the driver: the
+   `round:review` job; it never holds the close, which says in one line that this comment follows), collect them:
+   `python3 tools/promotion-notify.py build --plan <owner/repo>#<N> --out round/review --fork <owner/repo> ...
+   [--playtest-gate] [--upload] --tag <owner/repo>=<tag> ...` (the round's own tags; without `--tag`, the pre-releases since the
+   plan opened) waits in ONE blocking command for each rung's record on `gate-data` -- until every one is in or 3 hours
+   after the newest pre-release (`--wait-minutes`) -- skipping a repository without playtest-ci.yml and a tag no leg
+   runs for, then builds the promotion-review page with `--single-file` against each mod's known good (one per
+   repository and mod); with `--upload` (the driver passes it only when `allow` has `pre-release`) it puts a copy on
+   the newest rung's release as `promotion-review.html`. Publish each page it
+   prints (`page: <key> <path>`) as a private Claude artifact (it opens on the owner's phone in the Claude app; without
+   the Artifact tool, skip this and the comment links the release copy, if any), then `python3 tools/promotion-notify.py post
+   --out round/review --link <key>=<url> ...` posts ONE comment on the plan issue -- each rung's tag and verdict (green;
+   red with what failed and the run; no record yet; no playtests), the page links, and the exact lines to reply with:
+   `/promote` (the owner played them: always promotes; a red or missing record is noted on the release),
+   `/promote <versions>`, and, with `"playtest_gate": true`, `/promote verified <the green versions>` (only a green
+   record is promoted as verified). Run again after a re-cut, it updates the same comment. The comment is the owner's
+   notification (GitHub's email and mobile push); nothing in it promotes.
 7. **Afterwards:** set the ledger statuses on each head branch (`known-issues.py status <ID> --set <v>,<v>=fixed@<commit>`,
    or `--set <from>..<to>=fixed@<commit>`, for every version a fix reached, in one call per issue, committed alone), then refresh the README Ports block ("README Ports block" below).
 
