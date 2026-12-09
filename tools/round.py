@@ -169,7 +169,8 @@ _MODS = {}
 def mod(key):
     files = {"fb": "fork-branches.py", "ki": "known-issues.py", "pc": "port-ci.py", "lc": "checkout-lock.py",
              "fk": "fork-kind.py", "ld": "layer-deps.py", "rp": "round-preflight.py", "cg": "ci-gates.py",
-             "wp": "weekly-plan.py", "pg": "port_gates.py", "fp": "fork-port.py"}
+             "wp": "weekly-plan.py", "pg": "port_gates.py", "fp": "fork-port.py",
+             "os": "origin-sync.py"}
     if key not in _MODS:
         sys.dont_write_bytecode = True
         _MODS[key] = load(f"round_{key}", files[key])
@@ -1080,7 +1081,7 @@ def cmd_init(a):
               f"{found[0].get('host')} at {found[0].get('updated_at')}): adopting it instead of starting over "
               "(#417; --force starts a new round)")
         return cmd_adopt(argparse.Namespace(round_dir=a.round_dir, state=a.state, plan=plan, fork=a.fork, head=found[2],
-                                            force_stale=False))
+                                            force_stale=False, requeue_agents=True))
     through = {}
     for s in getattr(a, "through", None) or []:
         slug, sep, v = s.partition("=")
@@ -5064,9 +5065,8 @@ AUTHORSHIP = re.compile(r"^authorship:\s*(\S+)")
 
 def records_only_path(path):
     """A records-only file of the round: the ledger, the README (its Ports block), a .port/ Markdown record, a
-    generated Port CI workflow, the round's state."""
-    return bool(re.match(r"^\.port/(?:[^/]+/)*[^/]+\.md$", path) or re.match(r"^\.port/(?:[^/]+/)?KNOWN-ISSUES\.json$", path)
-                or path in ("README.md", ROUND_STATE_PATH) or re.match(r"^\.github/workflows/port-ci(?:-[\w.-]+)?\.yml$", path))
+    generated Port CI workflow, the round's state. One definition, origin-sync.py's (#418 reads it too)."""
+    return mod("os").records_only_path(path)
 
 
 # ---------------------------------------------------------------- #344: a release (or merge) fixer only re-runs
@@ -5381,7 +5381,10 @@ def cmd_adopt(a, out=print):
         F["dir"] = forks[canon[slug.lower()]]
     for it in data.get("items", []):
         if it.get("status") == "running":   # out in the lost container: interrupted, as resume treats a dead process
-            it["status"] = "pending" if it.get("kind") == "tool" and not it.get("fixing") else it["status"]
+            # #417: adopted by `init` (the scheduled round, whose prompt starts subagents only for drive's AGENT JOB
+            # lines), an agent job that was out goes back to pending too, so drive hands it out again into drive.out
+            requeue = it.get("kind") == "tool" or getattr(a, "requeue_agents", False)
+            it["status"] = "pending" if requeue and not it.get("fixing") else it["status"]
             for k in ("pid", "host", "pstart"):
                 it.pop(k, None)
             it["note"] = f"adopted from {rec.get('host')}: interrupted there; " + (it.get("note") or "")[:1000]
@@ -9624,6 +9627,18 @@ def self_check_settings_state(expect):
         expect(saved_round_of({"o/sf": clone2}, "o/sf#12") and saved_round_of({"o/sf": clone2}, "o/sf#13") is None
                and rc_init == 3 and not (rd3 / STATE_DEFAULT).exists(),
                f"#417: init goes to adopt for a plan whose round is saved (fresh lease: refused, no new state): {rc_init}")
+        old = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout)
+        old["updated_at"] = "2026-01-01T00:00:00Z"
+        old["state"]["items"].append(dict(old["state"]["items"][0], id="sf@1.21.1:review", step="review", kind="agent",
+                                          status="running"))
+        commit_file_to(str(hd), "neoforge-1.21.1", ROUND_STATE_PATH, json.dumps(old), "an old saved state [skip ci]")
+        rc_init2 = cmd_init(argparse.Namespace(frozen=str(fz3), fork=[f"o/sf={clone2}"], round_dir=str(rd3), state=None,
+                                               force=False, config=None, date=None, since=None, through=None))
+        rs3 = json.loads((rd3 / STATE_DEFAULT).read_text(encoding="utf-8")) if (rd3 / STATE_DEFAULT).exists() else {}
+        rv3 = next((x for x in rs3.get("items", []) if x["id"] == "sf@1.21.1:review"), {})
+        expect(rc_init2 == 0 and rs3.get("adopted") and rv3.get("status") == "pending",
+               f"#417: init adopts a stale saved round of its plan, an agent job that was out re-queued for drive: "
+               f"{rc_init2} {rv3}")
         PUBLISH = False
 
         # close-anyway --from-record: the plan issue, the round's PRs and the pre-releases, saying it is from the record

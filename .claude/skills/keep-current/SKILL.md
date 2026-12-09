@@ -501,7 +501,10 @@ idle gaps on gates, CI and parallel workers, and three container restarts, each 
 it small, so the orchestration is a tool, which replaces the four rules above:
 
 - **`round.py init --frozen round/frozen.json --fork <owner/repo>=<clone> ...`** (after step 1's freeze; every fork, the
-  library first) builds `round/STATE.json`: per fork and version, in ladder order, the steps below as typed items with
+  library first) builds `round/STATE.json` -- or, when a head branch holds a saved round of the same plan (#417:
+  `.port/ROUND-STATE.json`, a round another session started and stopped), adopts it as `round.py adopt` does, its
+  agent jobs that were out back to pending for drive to hand out again (exit 3, nothing built, while that copy is under
+  an hour old; `--force` starts a new round): per fork and version, in ladder order, the steps below as typed items with
   their dependencies -- the library before its dependents, each version after the one below it cascaded (pipelined), the head
   before the versions. It also pins the round's Port CI kit (STATE.json `kit`: the newest published at init; #337):
   every `ci-check`, setup regeneration, re-pin render and `pr` workflow check runs against that kit, so a kit tagged
