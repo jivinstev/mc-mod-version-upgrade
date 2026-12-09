@@ -1299,8 +1299,20 @@ def download_retry_check():
     return ok
 
 
+def write_summary(path, md):
+    """Write the gates summary, making its folder first (#416: a multi-mod checkout has no root build/, so a summary
+    under <work>/build raised FileNotFoundError after every gate had passed, and the run read as red)."""
+    out = pathlib.Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(md) + "\n", encoding="utf-8")
+
+
 def self_check():
     ok = green_detail("[x] All 4 required tests passed :)") == "4 required test(s) passed"
+    import tempfile as _tw
+    with _tw.TemporaryDirectory() as d:       # #416: a summary into a folder that does not exist yet is written
+        write_summary(pathlib.Path(d) / "no-build" / "round-gates-x.md", ["a", "b"])
+        ok &= (pathlib.Path(d) / "no-build" / "round-gates-x.md").read_text(encoding="utf-8") == "a\nb\n"
     # #262: the harness's base -- harness_base wins; else base_minecraft_version, as before; else 1.21.1
     ok &= harness_base_of({"base_minecraft_version": "1.21.8", "harness_base": "1.21.1"}) == "1.21.1"
     ok &= harness_base_of({"base_minecraft_version": "1.21.1"}) == "1.21.1" and harness_base_of({}) == "1.21.1"
@@ -1642,7 +1654,7 @@ def main():
         md = [summary_head(repo, a.modid, a.mc, bv, "full: the fork's own Gate C"), "",
               "| check | result | detail |", "|---|---|---|", *rows, "",
               "Not covered by any automated gate: gameplay by a person."]
-        pathlib.Path(a.summary).write_text("\n".join(md) + "\n", encoding="utf-8")
+        write_summary(a.summary, md)
         print("\n".join(md))
         return 0 if ok else 1
 
@@ -1838,7 +1850,7 @@ def main():
     md = [summary_head(repo, a.modid, a.mc, bv, a.env), "",
           "| check | result | detail |", "|---|---|---|", *rows, "",
           "Not covered by any automated gate: gameplay by a person."]
-    pathlib.Path(a.summary).write_text("\n".join(md) + "\n", encoding="utf-8")
+    write_summary(a.summary, md)
     print("\n".join(md))
     return 0 if ok else 1
 

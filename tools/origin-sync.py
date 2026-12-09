@@ -28,12 +28,58 @@ def branch_worktrees(repo):
     return out
 
 
-def origin_sync(repo, names, change=True, say=print, tool="fork-branches", again="run the cascade again"):
+RECORDS_PREFIX = ".port/"
+
+
+def merge_records_only(repo, name, loc, org, wt):
+    """#418: merge origin/<name> into the diverged local <name> when what is only here is the round's records (every
+    local-only commit changes only `.port/`) or nothing at all (the same tree as origin's). -> (True, what) when merged;
+    (False, None) when it does not apply (the refusal stands); (False, why) when it applied and could not be done."""
+    same_tree = git(repo, "rev-parse", f"{loc}^{{tree}}").stdout.strip() == git(repo, "rev-parse", f"{org}^{{tree}}").stdout.strip()
+    files = [f for f in git(repo, "log", "--format=", "--name-only", f"{org}..{loc}").stdout.splitlines() if f.strip()]
+    if not same_tree and (not files or not all(f.startswith(RECORDS_PREFIX) for f in files)):
+        return False, None
+    what = "the same tree as origin's" if same_tree else f"only the round's records here ({len(set(files))} file(s) under {RECORDS_PREFIX})"
+    msg = f"Merge origin/{name} into {name} (round records kept, #418)"
+    ident = ["-c", "user.name=" + (git(repo, "config", "user.name").stdout.strip() or "round"),
+             "-c", "user.email=" + (git(repo, "config", "user.email").stdout.strip() or "round@example.invalid")]
+    if wt is not None:
+        if git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            return False, (f"the local {name} has diverged from origin/{name} and its checkout {wt} has uncommitted "
+                           f"changes: commit or stash them, merge origin/{name} into it, then run the cascade again")
+        r = git(wt, *ident, "merge", "--no-ff", "--no-edit", "-q", "-m", msg, org)
+        if r.returncode:
+            git(wt, "merge", "--abort")
+            return False, f"merging origin/{name} into the local {name} conflicted: {(r.stderr or r.stdout).strip()[-200:]}"
+        return True, what
+    tmp = tempfile.mkdtemp(prefix="origin-sync-")
+    try:
+        if git(repo, "worktree", "add", "-q", "--detach", tmp, loc).returncode:
+            return False, f"cannot make a worktree to merge origin/{name} into the local {name}"
+        r = git(tmp, *ident, "merge", "--no-ff", "--no-edit", "-q", "-m", msg, org)
+        if r.returncode:
+            git(tmp, "merge", "--abort")
+            return False, f"merging origin/{name} into the local {name} conflicted: {(r.stderr or r.stdout).strip()[-200:]}"
+        new = git(tmp, "rev-parse", "HEAD").stdout.strip()
+        if git(repo, "update-ref", f"refs/heads/{name}", new, loc).returncode:
+            return False, f"cannot move the local {name} to the merge {new[:12]}"
+        return True, what
+    finally:
+        git(repo, "worktree", "remove", "--force", tmp)
+        git(repo, "worktree", "prune")
+
+
+def origin_sync(repo, names, change=True, say=print, tool="fork-branches", again="run the cascade again",
+                merge_records=False):
     """Before a merge reads its branches: are the local ones what origin has? Fetches origin, then per branch: the
     same, or ahead of origin (a merge not pushed yet), or local only -> used as it is; strictly behind -> fast-forwarded
     (change; a checked-out branch only when its checkout is clean), else origin's commit used in its place (a plan's
     throwaway clone, a dry run); diverged, or behind with a dirty checkout -> refused. No `origin` remote: nothing to
-    check. `tool` prefixes what is said, `again` ends a refusal (what to run once it is fixed).
+    check. `tool` prefixes what is said, `again` ends a refusal (what to run once it is fixed). merge_records (#418;
+    the version-branch cascade passes it, port-sync does not): a diverged branch whose local-only commits change only
+    the round's records (`.port/`), or whose tree is origin's, gets origin's branch merged in (a merge commit, in its
+    clean checkout or a throwaway worktree) instead of a refusal -- a hand release's PR merged on origin while the
+    round's records were committed here; a conflict is still refused, nothing moved.
     -> ({name: origin's commit} for the branches to read at origin's commit, None) or (None, why refused)."""
     if git(repo, "remote", "get-url", "origin").returncode:
         return {}, None
@@ -49,6 +95,15 @@ def origin_sync(repo, names, change=True, say=print, tool="fork-branches", again
         behind = git(repo, "rev-list", "--count", f"{loc}..{org}").stdout.strip()
         if git(repo, "merge-base", "--is-ancestor", loc, org).returncode != 0:
             ahead = git(repo, "rev-list", "--count", f"{org}..{loc}").stdout.strip()
+            if merge_records and change:
+                if wts is None:
+                    wts = branch_worktrees(repo)
+                done, why = merge_records_only(repo, name, loc, org, wts.get(name))
+                if done:
+                    say(f"{tool}: merged origin/{name} ({org[:12]}) into the local {name}: {why}")
+                    continue
+                if why:
+                    return None, why
             return None, (f"the local {name} ({loc[:12]}) has diverged from origin/{name} ({org[:12]}): {ahead} commit(s) "
                           f"only here, {behind} only on origin. Its merges would start from a wrong merge base: merge "
                           f"origin/{name} into it (or reset it to origin/{name} if the local commits are not wanted), "
@@ -111,6 +166,35 @@ def self_check():
         over, why = origin_sync(c, ["neoforge-1.21.1"], say=said.append)
         if over is not None or "has diverged" not in why or g(c, "rev-parse", "HEAD") != head:
             bad.append(f"diverged: refused, nothing moved (no reset): {why}")
+        # #418: merge_records -- a diverged branch with only round records here gets origin merged in, code refused
+        g(c, "reset", "-q", "--hard", "HEAD~1")                       # drop the code commit "local" (B)
+        (c / ".port").mkdir(exist_ok=True); (c / ".port" / "R.md").write_text("rec\n", encoding="utf-8")
+        g(c, "add", "-A"); g(c, "commit", "-qm", "round records")
+        said = []
+        over, why = origin_sync(c, ["neoforge-1.21.1"], say=said.append)
+        if over is not None or "has diverged" not in (why or ""):
+            bad.append(f"records-only divergence without merge_records: refused as before (port-sync): {why}")
+        over, why = origin_sync(c, ["neoforge-1.21.1"], say=said.append, merge_records=True)
+        utip = g(up, "rev-parse", "HEAD")
+        if (why or g(c, "merge-base", "--is-ancestor", utip, "HEAD") != "" or not (c / ".port" / "R.md").exists()
+                or (c / "A").read_text(encoding="utf-8") != "c\n" or "merged origin/" not in said[-1]):
+            bad.append(f"records-only divergence with merge_records: origin merged in, the records kept: {why} {said}")
+        g(c, "checkout", "-q", "--detach")                             # the branch not checked out: a throwaway worktree
+        (up / "A").write_text("d\n", encoding="utf-8"); g(up, "commit", "-qam", "d")
+        g(c, "fetch", "-q", "origin")
+        g(c, "worktree", "add", "-q", str(d / "w"), "neoforge-1.21.1")
+        (d / "w" / ".port" / "R.md").write_text("rec2\n", encoding="utf-8"); g(d / "w", "commit", "-qam", "records 2")
+        g(c, "worktree", "remove", "--force", str(d / "w"))
+        over, why = origin_sync(c, ["neoforge-1.21.1"], say=said.append, merge_records=True)
+        if why or g(c, "show", "neoforge-1.21.1:A") != "d" or g(c, "show", "neoforge-1.21.1:.port/R.md") != "rec2":
+            bad.append(f"records-only divergence, branch not checked out: merged in a throwaway worktree: {why}")
+        g(c, "checkout", "-q", "neoforge-1.21.1")
+        (c / "B").write_text("code\n", encoding="utf-8"); g(c, "add", "-A"); g(c, "commit", "-qm", "code here")
+        (up / "A").write_text("e\n", encoding="utf-8"); g(up, "commit", "-qam", "e")
+        head = g(c, "rev-parse", "HEAD")
+        over, why = origin_sync(c, ["neoforge-1.21.1"], say=said.append, merge_records=True)
+        if over is not None or "has diverged" not in (why or "") or g(c, "rev-parse", "HEAD") != head:
+            bad.append(f"a code commit here: still refused with merge_records, nothing moved: {why}")
         g(c, "remote", "remove", "origin")
         if origin_sync(c, ["neoforge-1.21.1"]) != ({}, None):
             bad.append("no origin: nothing to check")
