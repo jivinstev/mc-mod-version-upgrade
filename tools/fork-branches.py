@@ -324,9 +324,10 @@ def fresh_branch(repo, name):
 def origin_sync(repo, names, change=True, say=print):
     """Before a cascade reads its branches: are the local ones what origin has? tools/origin-sync.py (the one
     implementation; port-sync.py runs it too): fetch origin; a branch strictly behind is fast-forwarded (change), else
-    origin's commit read in its place (the plan's throwaway clone); diverged, or behind with a dirty checkout, refused.
+    origin's commit read in its place (the plan's throwaway clone); diverged, or behind with a dirty checkout, refused --
+    except a divergence that is only the round's records (or the same tree): origin merged in (#418).
     -> ({name: origin's commit} for the branches to read at origin's commit, None) or (None, why refused)."""
-    return load("origin_sync_fb", "origin-sync.py").origin_sync(repo, names, change=change, say=say)
+    return load("origin_sync_fb", "origin-sync.py").origin_sync(repo, names, change=change, say=say, merge_records=True)
 
 
 def is_branch_fork(repo, t):

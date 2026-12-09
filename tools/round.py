@@ -169,7 +169,8 @@ _MODS = {}
 def mod(key):
     files = {"fb": "fork-branches.py", "ki": "known-issues.py", "pc": "port-ci.py", "lc": "checkout-lock.py",
              "fk": "fork-kind.py", "ld": "layer-deps.py", "rp": "round-preflight.py", "cg": "ci-gates.py",
-             "wp": "weekly-plan.py", "pg": "port_gates.py", "fp": "fork-port.py"}
+             "wp": "weekly-plan.py", "pg": "port_gates.py", "fp": "fork-port.py",
+             "os": "origin-sync.py"}
     if key not in _MODS:
         sys.dont_write_bytecode = True
         _MODS[key] = load(f"round_{key}", files[key])
@@ -1071,6 +1072,16 @@ def cmd_init(a):
             print(f"round: --fork must be owner/repo=DIR, got {s!r}")
             return 2
         dirs[slug] = pathlib.Path(d).resolve()
+    plan = f"{frozen.get('repo')}#{frozen.get('issue')}"
+    found = None if a.force or not frozen.get("issue") else saved_round_of(dirs, plan)
+    if found:
+        # #417: this plan's round was started (and stopped) by another session, its state saved on a head branch:
+        # adopt it rather than start over, so its decisions, waivers and finished steps are kept (--force starts over)
+        print(f"round: {ROUND_STATE_PATH} on {found[1]}:{found[2]} holds the round of {plan} (saved by "
+              f"{found[0].get('host')} at {found[0].get('updated_at')}): adopting it instead of starting over "
+              "(#417; --force starts a new round)")
+        return cmd_adopt(argparse.Namespace(round_dir=a.round_dir, state=a.state, plan=plan, fork=a.fork, head=found[2],
+                                            force_stale=False, requeue_agents=True))
     through = {}
     for s in getattr(a, "through", None) or []:
         slug, sep, v = s.partition("=")
@@ -5054,9 +5065,8 @@ AUTHORSHIP = re.compile(r"^authorship:\s*(\S+)")
 
 def records_only_path(path):
     """A records-only file of the round: the ledger, the README (its Ports block), a .port/ Markdown record, a
-    generated Port CI workflow, the round's state."""
-    return bool(re.match(r"^\.port/(?:[^/]+/)*[^/]+\.md$", path) or re.match(r"^\.port/(?:[^/]+/)?KNOWN-ISSUES\.json$", path)
-                or path in ("README.md", ROUND_STATE_PATH) or re.match(r"^\.github/workflows/port-ci(?:-[\w.-]+)?\.yml$", path))
+    generated Port CI workflow, the round's state. One definition, origin-sync.py's (#418 reads it too)."""
+    return mod("os").records_only_path(path)
 
 
 # ---------------------------------------------------------------- #344: a release (or merge) fixer only re-runs
@@ -5298,6 +5308,18 @@ def saved_state(d, branch):
         return None
 
 
+def saved_round_of(dirs, plan):
+    """#417: the saved state of plan OWNER/REPO#N on any head branch of the clones {slug: dir} -> (record, slug,
+    branch), or None (no fork's head holds one, or it is another plan's round)."""
+    for slug, d in dirs.items():
+        for br in heads_of_clone(str(d)):
+            got = saved_state(str(d), br)
+            P = ((got or {}).get("state") or {}).get("plan") or {}
+            if got and f"{P.get('repo')}#{P.get('issue')}".lower() == plan.lower():
+                return got, slug, br
+    return None
+
+
 def age_seconds(stamp):
     try:
         t = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
@@ -5359,7 +5381,10 @@ def cmd_adopt(a, out=print):
         F["dir"] = forks[canon[slug.lower()]]
     for it in data.get("items", []):
         if it.get("status") == "running":   # out in the lost container: interrupted, as resume treats a dead process
-            it["status"] = "pending" if it.get("kind") == "tool" and not it.get("fixing") else it["status"]
+            # #417: adopted by `init` (the scheduled round, whose prompt starts subagents only for drive's AGENT JOB
+            # lines), an agent job that was out goes back to pending too, so drive hands it out again into drive.out
+            requeue = it.get("kind") == "tool" or getattr(a, "requeue_agents", False)
+            it["status"] = "pending" if requeue and not it.get("fixing") else it["status"]
             for k in ("pid", "host", "pstart"):
                 it.pop(k, None)
             it["note"] = f"adopted from {rec.get('host')}: interrupted there; " + (it.get("note") or "")[:1000]
@@ -6298,6 +6323,9 @@ def cmd_record(a, out=print):
                     rc_.update(status="pending", s2_passes=it["s2_passes"],
                                note="runs after the fixer (standing answer: S2 at the version being worked)")
                     if it is not rc_:
+                        # #415: the S2 is the fixer's and the re-check's now (the re-check's own `blocking` guards the
+                        # merge); left on this review's result it would block the merge after both have closed it
+                        res = dict(res, blocking=[], handed_to_fixer=s2)
                         it.update(status="ok", result=res, note=f"S2 handed to the fixer: {'; '.join(s2)}"[:1500])
                     took(it, "s2_at_version", f"{it['id']}: {'; '.join(s2)[:300]} -- to the fixer, then the re-check")
                     out(f"round: {a.id}: S2 at {it['version']} goes to the fixer (standing answer): {'; '.join(s2)}")
@@ -9396,6 +9424,15 @@ def self_check_settings_state(expect):
                    f"#356 ({kind_}): the second S2 is the owner's, saying the fixer could not fix it")
             expect(rec(f"m@{v_}:recheck", "RESULT: ok\nblocking: KI-1 S1 a crash\n", s2_items(), on_all)[
                        f"m@{v_}:recheck"]["status"] == "blocked", f"#356 ({kind_}): an S1 is never a standing answer's")
+            # #415: a review's S2 handed to the fixer leaves the review's result with no blocking (the merge reads it)
+            got = rec(f"m@{v_}:review", "RESULT: ok\nblocking: KI-8 S2 the menu forgets its page\n",
+                      [mk("review", kind="agent"), mk("fix", status="ok", kind="agent"),
+                       mk("recheck", status="ok", kind="agent")], on_all)
+            rv_ = got[f"m@{v_}:review"]
+            expect(rv_["status"] == "ok" and rv_["result"].get("blocking") == []
+                   and "KI-8 S2" in " ".join(rv_["result"].get("handed_to_fixer", []))
+                   and got[f"m@{v_}:fix"]["status"] == "pending" and got[f"m@{v_}:recheck"]["status"] == "pending",
+                   f"#415 ({kind_}): the handed-off S2 no longer blocks the merge from the review: {rv_}")
 
             # #344: a release fixer's commit is held back as a known issue; the re-run is recorded flaky
             fr = repo(f"rel-{kind_}", "neoforge-1.21.1", {"A.java": "class A {}\n"})
@@ -9579,6 +9616,29 @@ def self_check_settings_state(expect):
                f"#357: adopt refuses a fresh state and another plan, then restores a stale one with this clone, the "
                f"lost step re-queued, the lease taken, and resumes: {rc_fresh} {rc_plan} {rc_ok} {rel2} {buf[-3:]}")
         expect(cmd_adopt(ad(), lambda *_: None) == 2, "#357: adopt refuses over a round this session already has")
+        # #417: init finds this plan's saved round and adopts it (here refused: the lease just taken is fresh) instead
+        # of building a new state; another plan's frozen input finds none
+        fz3 = tmp / "frozen-417.json"
+        fz3.write_text(json.dumps({"repo": "o/sf", "issue": 12, "forks": [{"repo": "o/sf"}]}), encoding="utf-8")
+        rd3 = tmp / "rd3"
+        rd3.mkdir()
+        rc_init = cmd_init(argparse.Namespace(frozen=str(fz3), fork=[f"o/sf={clone2}"], round_dir=str(rd3), state=None,
+                                              force=False, config=None, date=None, since=None, through=None))
+        expect(saved_round_of({"o/sf": clone2}, "o/sf#12") and saved_round_of({"o/sf": clone2}, "o/sf#13") is None
+               and rc_init == 3 and not (rd3 / STATE_DEFAULT).exists(),
+               f"#417: init goes to adopt for a plan whose round is saved (fresh lease: refused, no new state): {rc_init}")
+        old = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout)
+        old["updated_at"] = "2026-01-01T00:00:00Z"
+        old["state"]["items"].append(dict(old["state"]["items"][0], id="sf@1.21.1:review", step="review", kind="agent",
+                                          status="running"))
+        commit_file_to(str(hd), "neoforge-1.21.1", ROUND_STATE_PATH, json.dumps(old), "an old saved state [skip ci]")
+        rc_init2 = cmd_init(argparse.Namespace(frozen=str(fz3), fork=[f"o/sf={clone2}"], round_dir=str(rd3), state=None,
+                                               force=False, config=None, date=None, since=None, through=None))
+        rs3 = json.loads((rd3 / STATE_DEFAULT).read_text(encoding="utf-8")) if (rd3 / STATE_DEFAULT).exists() else {}
+        rv3 = next((x for x in rs3.get("items", []) if x["id"] == "sf@1.21.1:review"), {})
+        expect(rc_init2 == 0 and rs3.get("adopted") and rv3.get("status") == "pending",
+               f"#417: init adopts a stale saved round of its plan, an agent job that was out re-queued for drive: "
+               f"{rc_init2} {rv3}")
         PUBLISH = False
 
         # close-anyway --from-record: the plan issue, the round's PRs and the pre-releases, saying it is from the record
