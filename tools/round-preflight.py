@@ -256,8 +256,9 @@ def plan_config(d):
         try:
             c = json.loads(cfg)
         except ValueError:
-            return {}
-        return c if isinstance(c, dict) else {}
+            continue
+        if isinstance(c, dict):
+            return c
     return {}
 
 
@@ -337,6 +338,7 @@ def remote_checks(repo, upstreams=None):
 # ---------------------------------------------------------------- the hosts the forks' gates download from (#358)
 
 BUILD_FILES = re.compile(r"(?:^|/)(?:settings|build)\.gradle(?:\.kts)?$|(?:^|/)gradle/[^/]+\.gradle(?:\.kts)?$|"
+                         r"(?:^|/)gradle/[^/]+\.versions\.toml$|"
                          r"(?:^|/)[^/]*pins?[^/]*\.(?:json|txt|tsv|properties)$")
 URL = re.compile(r"""["'](https?)://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?(/[^"'\s$]*)?["']""")
 # the shorthand repositories Gradle names without a URL, and the registry hosts a pinned dependency resolves through
@@ -413,8 +415,10 @@ def gate_hosts(repo, refs=None, heads=()):
     `where` is `<ref>:<file>`. `needed` (#420) is False for a host only ever declared as a Maven repository (inside a
     repositories {} block, or a shorthand): a repository list is a fallback chain, and Gradle moves past a refused one.
     It is True for a URL outside such a block (a download task's), any URL in a pin file, and a registry host a pinned
-    coordinate (`curse.maven:`, `maven.modrinth:`) can only come from. A URL with a Gradle or shell expansion in its
-    host is left out (nothing static to probe)."""
+    coordinate (`curse.maven:`, `maven.modrinth:`) can only come from; a version catalog (gradle/*.versions.toml) is
+    read like a pin file, so a coordinate pinned there counts. A repository written in a form the block scan does not
+    see (`repositories.maven { ... }`, a URL held in a variable) still counts as needed: loud, as before #420. A URL with
+    a Gradle or shell expansion in its host is left out (nothing static to probe)."""
     out = {}
     if refs is None:
         refs = build_refs(repo, heads)
@@ -1064,6 +1068,15 @@ def hosts_fixture_420(d, expect, nf, jdks, none):
     hs = gate_hosts(rg)
     expect(hs.get("cursemaven.com", (None, None, True))[2] is False,
            f"#420: a registry repository with no pinned coordinate is a fallback, not needed: {hs}")
+    (rg / "gradle").mkdir()
+    (rg / "gradle/libs.versions.toml").write_text('[libraries]\nexamplelib = { module = "curse.maven:examplelib-1", '
+                                                  'version = "2" }\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(rg), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(rg), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "y"],
+                   check=True, capture_output=True)
+    hs = gate_hosts(rg)
+    expect(hs.get("cursemaven.com", (None, None, False))[2] is True,
+           f"#420: a registry coordinate pinned in a version catalog needs the registry: {hs}")
 
 
 def _refuse_layer(repo, tool):
