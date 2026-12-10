@@ -714,7 +714,11 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    URL in a download task or a pin file, and `gate_hosts` in `.github/weekly-plan.json` for what cannot be read; one
    bounded HEAD each through the proxy: `MISSING host <h>: refused by the egress proxy (needed by <fork> <file>)` stops
    the round the same way, before freezing, with one comment on the plan issue naming the hosts, so the environment's
-   network is changed first; a host that answers with an error of its own is reachable), the GitHub way it will use
+   network is changed first; a host that answers with a redirect or an error of its own is reachable, the redirect not
+   followed; #420: only the refs the round builds are read -- each `neoforge-*` branch and the plan's head, never a
+   clone's HEAD on another branch -- and a host only ever declared as a Maven repository is a `WARNING`, never a stop:
+   the list is a fallback chain Gradle moves past, and a real need fails at the gates naming the artifact; name each in
+   the round's first comment), the GitHub way it will use
    (GITHUB_TOKEN wins, then GH_TOKEN, both over REST; `gh` only when neither is set, so a broken `gh` login does not matter
    when a token is set), a JDK for each version (21 for 1.21.x, **25 for 26.x**: found at `JAVA_HOME_25`, `/usr/lib/jvm`,
    `/opt`, `~/.gradle/jdks`, ...), and for the client gates **`libEGL.so.1`** (the 26.3 client loads it: `libegl1`) and
@@ -728,7 +732,8 @@ it small, so the orchestration is a tool, which replaces the four rules above:
    all): a cloud session's clone is of the fork's GitHub default branch, which can be the authors' own branch, and
    without the port's branches it reads as an unported tree -- no 26.x JDK, no freeze remote, no `weekly-plan.json` (read
    from HEAD, `origin/HEAD`, then the `neoforge-*` branches). A clone it cannot make whole is `MISSING`. Install or set what it names that the session can (apt, an export, the git commands) and run it again; anything
-   left missing other than a clone is reported in the first comment and the versions that need it wait.
+   left missing other than a clone or a needed host is reported in the first comment and the versions that need it
+   wait, and so is each `WARNING host` (a declared repository: a fallback, never a stop).
 1. **Freeze the input.** `python3 tools/known-issues.py read-plan --latest --slug <library owner/repo> --out
    round/frozen.json --decisions-dir round/decisions`. It reads GitHub through `GITHUB_TOKEN` when that is set (REST), else
    `GH_TOKEN`, else the `gh` command line -- so a `gh` whose own login is broken does not matter while `GITHUB_TOKEN` is
