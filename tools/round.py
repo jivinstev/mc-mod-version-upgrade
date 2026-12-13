@@ -5251,42 +5251,52 @@ def _map_strings(x, fn):
 
 
 def _swap_roots(x, pairs):
-    """x with each `old` of pairs, where it is a whole path prefix in a string (followed by a separator, a non-path
-    character or the end), replaced by its `new`, longest `old` first."""
-    pairs = [(o, n) for o, n in pairs if o]
+    """x with each `old` of pairs, where it is a whole path in a string (not inside a longer word, path or URL on its
+    left; followed by a separator, a non-path character or the end), replaced by its `new`, longest `old` first."""
+    pairs = sorted([(o, n) for o, n in pairs if o], key=lambda p_: -len(p_[0]))
     if not pairs:
         return x
-    pat = re.compile("|".join(re.escape(o) + r"(?![\w.-])" for o, _ in pairs))
+    pat = re.compile(r"(?<![\w.~$/\\-])(?:" + "|".join(re.escape(o) for o, _ in pairs) + r")(?![\w.-])")
     by = dict(pairs)
     return _map_strings(x, lambda s_: pat.sub(lambda m: by[m.group(0)], s_))
 
 
+HOME_TOKEN, TMP_TOKEN = "$LOCAL_HOME", "$LOCAL_TMP"   # a user's home and a session's temp directory, in the saved copy
+LOCAL_PATH_HOME = re.compile(r"(?:/home/|/Users/|(?i:[a-z]):[\\/]Users[\\/])[^/\\\s'\"]+")
+LOCAL_PATH_TMP = re.compile(r"(?<![\w.~$/\\-])(?:/tmp/claude-[^/\s'\"]*"
+                            r"|(?:/private)?/var/folders/[^/\s'\"]+/[^/\s'\"]+(?:/T(?![\w.-]))?)")
+
+
+def _local_dirs():
+    """[(this machine's home or temp directory, its token)], the ones worth a token (never `/` or `/tmp` itself)."""
+    out = []
+    for d_, t_ in ((os.path.expanduser("~"), HOME_TOKEN), (tempfile.gettempdir(), TMP_TOKEN)):
+        if d_ and d_ != "~" and len(d_.strip("/\\")) > 0 and pathlib.PurePath(d_).as_posix() not in ("/", "/tmp"):
+            out.append((d_, t_))
+    return out
+
+
 def portable_state(data):
     """STATE.json as the saved copy holds it: the round directory and each fork's clone directory, wherever a string
-    names them (round_dir, each fork's dir, frozen, an item's log or summary, a note), replaced by ROUND_DIR_TOKEN and
-    fork_dir_token(slug); then any other user's home directory (this machine's, /home/NAME, /Users/NAME,
-    X:\\Users\\NAME) by `~` and a session's temp directory (/tmp/claude-*) by `$TMP`, so the published file names no
-    path of this machine (a fork's leak rules refuse one). Only the two kinds of token are read back (`adopt`,
-    local_state); a path outside the round and its clones is only ever said, never used, by another machine."""
-    out = _swap_roots(data, _path_roots(data))
-    home = os.path.expanduser("~")
-    if home not in ("~", "/", "") and len(home) > 1:
-        out = _swap_roots(out, [(home, "~")])
-    return _map_strings(out, lambda s_: LOCAL_PATH_TMP.sub("$TMP", LOCAL_PATH_HOME.sub("~", s_)))
-
-
-LOCAL_PATH_HOME = re.compile(r"(?<![\w.~$-])(?:/home/|/Users/|(?i:[a-z]):[\\/]Users[\\/])[^/\\\s'\"]+")
-LOCAL_PATH_TMP = re.compile(r"(?<![\w.~$-])/tmp/claude-[^/\s'\"]*")
+    names them (round_dir, each fork's dir, frozen, an item's log or summary, a note, a waiver), replaced by
+    ROUND_DIR_TOKEN and fork_dir_token(slug); then this machine's home and temp directories, any other user's home
+    (/home/NAME, /Users/NAME, X:\\Users\\NAME) and a session's temp directory (/tmp/claude-*, macOS /var/folders/..)
+    by HOME_TOKEN and TMP_TOKEN, so the published file names no path of this machine (a fork's leak rules refuse one).
+    `adopt` puts the adopting session's own directories back for every token (local_state), so a waiver's signature
+    still matches the same failure there."""
+    out = _swap_roots(_swap_roots(data, _path_roots(data)), _local_dirs())
+    return _map_strings(out, lambda s_: LOCAL_PATH_TMP.sub(TMP_TOKEN, LOCAL_PATH_HOME.sub(HOME_TOKEN, s_)))
 
 
 def local_state(data, round_dir, fork_dirs):
     """A saved copy's state with this machine's directories back in place of the tokens portable_state wrote:
-    round_dir for ROUND_DIR_TOKEN and fork_dirs[slug] (by the slug as saved, any case) for each fork's token. A copy
-    saved before the tokens (absolute paths) is returned unchanged."""
+    round_dir for ROUND_DIR_TOKEN, fork_dirs[slug] (by the slug as saved, any case) for each fork's token, and this
+    machine's home and temp directories for HOME_TOKEN and TMP_TOKEN. A copy saved before the tokens (absolute paths)
+    is returned unchanged."""
     canon = {s_.lower(): d_ for s_, d_ in fork_dirs.items()}
     pairs = [(fork_dir_token(slug), canon[slug.lower()]) for slug in (data.get("forks") or {})
              if slug.lower() in canon]
-    pairs.append((ROUND_DIR_TOKEN, str(round_dir)))
+    pairs += [(ROUND_DIR_TOKEN, str(round_dir))] + [(t_, d_) for d_, t_ in _local_dirs()]
     pat = re.compile("|".join(re.escape(t) for t, _ in sorted(pairs, key=lambda p_: -len(p_[0]))))
     by = dict(pairs)
     return _map_strings(data, lambda s_: pat.sub(lambda m: by[m.group(0)], s_))
@@ -9641,22 +9651,30 @@ def self_check_settings_state(expect):
                                                       "head": "neoforge-1.21.1", "dir": str(hd), "versions": []}},
                                    "items": items}), encoding="utf-8")
         # the saved copy is published text: no path of the machine that wrote it, and adopt gets its own back
+        own = os.path.expanduser("~")
         loc = {"round_dir": "/home/someone/rnd", "frozen": "/home/someone/rnd/frozen.json",
-               "forks": {"o/Ex": {"dir": "/home/someone/rnd/core"}, "o/dep": {"dir": "C:\\Users\\someone\\dep"}},
+               "forks": {"o/Ex": {"dir": "/home/someone/rnd/core"}, "o/dep": {"dir": "C:\\Users\\someone\\dep"},
+                         "o/repo": {"dir": "/repo"}},
                "items": [{"result": {"log": "/home/someone/rnd/round/logs/o@1_ci-check.log",
                                      "summary": "/home/someone/rnd/round/summaries/o@1_review.md"},
-                          "note": "seen in /home/someone/rnd-other/x, /Users/someone/y, C:\\Users\\someone\\dep\\b "
-                                  "and /tmp/claude-0/s/z"}]}
+                          "note": "seen in /home/someone/rnd-other/x, /Users/someone/y, C:\\Users\\someone\\dep\\b, "
+                                  "/tmp/claude-0/s/z, /private/var/folders/ab/cd/T/q, https://github.com/o/repo/pull/5 "
+                                  "and /srv/home/someone/rnd/w"}],
+               "waivers": [{"signature": f"{own}/.gradle/caches/x missing"}]}
         rec_ = json.dumps(state_record(json.loads(json.dumps(loc)), None))
-        back = local_state(json.loads(rec_)["state"], "/r2", {"o/ex": "/c2", "o/DEP": "/d2"})
-        expect(not re.search(r"/home/|/Users/|[A-Z]:\\\\Users|/tmp/claude-", rec_)
+        back = local_state(json.loads(rec_)["state"], "/r2", {"o/ex": "/c2", "o/DEP": "/d2", "o/repo": "/e2"})
+        expect(not re.search(r"/home/someone|/Users/|[A-Z]:\\\\Users|/tmp/claude-|/var/folders/", rec_)
+               and (own in ("/", "~") or own not in rec_)
                and back["round_dir"] == "/r2" and back["frozen"] == "/r2/frozen.json"
                and back["forks"]["o/Ex"]["dir"] == "/c2" and back["forks"]["o/dep"]["dir"] == "/d2"
                and back["items"][0]["result"] == {"log": "/r2/round/logs/o@1_ci-check.log",
                                                    "summary": "/r2/round/summaries/o@1_review.md"}
+               and "https://github.com/o/repo/pull/5" in back["items"][0]["note"]
+               and back["waivers"] == loc["waivers"]
                and local_state(loc, "/r2", {}) == loc,
-               f"the saved state names no machine path (round and clone dirs as tokens, other homes as ~) and adopt's "
-               f"local_state puts this machine's back; an old absolute copy is unchanged: {rec_} {back}")
+               f"the saved state names no machine path (round and clone dirs, homes and session temp dirs as tokens, a "
+               f"URL or a longer path left whole) and adopt's local_state puts this machine's back, a waiver's "
+               f"signature matching again; an old absolute copy is unchanged: {rec_} {back}")
         c1 = publish_state(sp1, force=True)
         c2 = publish_state(sp1)
         saved = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout or "{}")
