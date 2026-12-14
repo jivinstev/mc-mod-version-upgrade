@@ -313,7 +313,10 @@ def generated_spec(repo, mc):
     """#368: the files a fork's build GENERATES from its own code (a precompiled store and its manifest) and the Gradle
     tasks that remake them: .port/<mc>/GENERATED.json when the version has its own, else .port/GENERATED.json
     (committed on the head, carried up by every merge). {"generated": [{"paths": ["src/main/resources/x/"], "gradle":
-    ["remakeX"]}, ...]}. Only Gradle task names of the fork's own build -- never a shell line, never an option: the
+    ["remakeX"]}, ...]}. An entry's optional "merge" says which copy a version branch's merge keeps before the remake
+    (fork-branches.py merge_up): "own" (the default) the version's own, "parent" the merged-in one -- for a store whose
+    entries come from the shared code (a remake that only recompiles what the store holds would otherwise keep the
+    version's older entries). A single-version fork never reads it. Only Gradle task names of the fork's own build -- never a shell line, never an option: the
     round already runs that build, so this asks no new trust. -> (entries, None), ([], None) with no file, or
     ([], why) when the file is malformed."""
     repo = pathlib.Path(repo)
@@ -342,7 +345,10 @@ def generated_spec(repo, mc):
         bad = [t for t in tasks if not GRADLE_TASK_RE.match(t)]
         if bad:
             return [], f"{rel}: entry {k}: {bad[0]!r} is not a Gradle task name (no options, no shell)"
-        out.append({"paths": [p.replace("\\", "/") for p in paths], "gradle": list(tasks)})
+        merge = (e or {}).get("merge", "own")
+        if merge not in ("own", "parent"):
+            return [], f"{rel}: entry {k}: `merge` must be \"own\" or \"parent\", not {merge!r}"
+        out.append({"paths": [p.replace("\\", "/") for p in paths], "gradle": list(tasks), "merge": merge})
     return out, None
 
 
@@ -4237,6 +4243,7 @@ def self_check_regenerate():
                           ({"generated": [{"paths": ["../outside/"], "gradle": ["remake"]}]}, "inside it"),
                           ({"generated": [{"paths": ["/etc/"], "gradle": ["remake"]}]}, "inside it"),
                           ({"generated": [{"paths": [], "gradle": ["remake"]}]}, "non-empty list of paths"),
+                          ({"generated": [{"paths": ["x/"], "gradle": ["remake"], "merge": "theirs"}]}, "`merge` must be"),
                           ({"other": 1}, "expected")):
             (repo / ".port/GENERATED.json").write_text(json.dumps(bad), encoding="utf-8")
             g("commit", "-qam", "bad spec")
@@ -4252,6 +4259,16 @@ def self_check_regenerate():
         calls.clear()
         why = run()[2]
         expect(calls == [[":mod:remakeStore121"]] and not why, f"the version's own GENERATED.json wins: {calls} {why}")
+        # "merge": "parent" only says which copy a version branch's merge keeps; the remake itself is the same
+        ents, why = generated_spec(repo, "1.21.9")
+        expect(ents and ents[0]["merge"] == "own" and not why, f"an entry without `merge` keeps its own: {ents} {why}")
+        (repo / ".port/1.21.10/GENERATED.json").write_text(json.dumps({"generated": [
+            {"paths": ["src/main/resources/precompiled/"], "gradle": ["remakeStore"], "merge": "parent"}]}), encoding="utf-8")
+        g("commit", "-qam", "merge parent")
+        calls.clear()
+        changed, c, why = run()
+        expect(calls == [["remakeStore"]] and not why and generated_spec(repo, "1.21.10")[0][0]["merge"] == "parent",
+               f"merge parent: read, and the remake runs as before: {calls} {why}")
     return ok
 
 
