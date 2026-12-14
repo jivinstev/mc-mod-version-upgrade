@@ -1286,7 +1286,8 @@ def untaken_ok(repo, a, rec, compared=True):
     e, f, why = frozen_entry(repo, getattr(a, "untaken_ok", None))
     if e is None:
         return None, why
-    src = f"the frozen plan {f.as_posix()}" + (f" (plan issue #{e['_issue']})" if e.get("_issue") else "")
+    # the file's name only: the note goes into a committed DRIFT.md, where a machine-local path has no place (#425)
+    src = f"the frozen plan {f.name}" + (f" (plan issue #{e['_issue']})" if e.get("_issue") else "")
     if e.get("take_authors") is False:
         return f"left out on purpose by {src}: take_authors false for {e.get('repo')}", None
     uc = e.get("upstream_commit")
@@ -4394,8 +4395,10 @@ def self_check_freeze():
             st = drift_stop(fork, a_, fetch=False, props_file=vbp, drift_file=vdrift)
         expect(st is None, f"a frozen input under a week old is this round's: {st}")
         rec_ = vdrift.read_text(encoding="utf-8") if vdrift.exists() else ""
-        expect(rec_.count("\n") == 2 and "left out on purpose by the frozen plan" in rec_ and "plan issue #7" in rec_,
+        expect(rec_.count("\n") == 2 and "left out on purpose by the frozen plan frozen.json" in rec_ and "plan issue #7" in rec_,
                f"the accepted drift is recorded once in the version's DRIFT.md, naming the plan: {rec_!r}")
+        expect(not any(x in rec_ for x in {str(d), pathlib.Path(d).as_posix(), pathlib.Path(d).resolve().as_posix()}),
+               f"#425: DRIFT.md (committed) names the frozen plan by its file name, no machine-local path: {rec_!r}")
         # round/frozen.json in the working directory is read without the flag
         a_.untaken_ok = None
         freeze_file(False)
