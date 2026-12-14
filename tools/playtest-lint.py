@@ -54,6 +54,10 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
                                    structures: the flat world's villages and strongholds, off by default)
     @continue-on-fail              header only: run the next step after a failed one
     @end                           stop reading here
+A warning (said, never a failure): an @assert right after a fixed @wait that follows an @expect chat|actionbar|title
+races the world (the @wait guesses how long the world takes to follow what was seen); it suggests `@expect command`.
+A comment line `# playtest-lint: allow <reason>` just above the @assert silences it (a comment never ends a line: a
+`#` after a command is part of the command).
 Standard library only.
 """
 import pathlib, re, sys
@@ -104,6 +108,53 @@ def _regex(s):
         return None
     except re.error as e:
         return str(e)
+
+
+ALLOW = re.compile(r"#\s*playtest-lint:\s*allow\b(.*)$")
+RACE_KINDS = ("chat", "actionbar", "title")
+
+
+def race_warnings(lines):
+    """[(line, warning)] for an @assert right after a fixed @wait that follows an @expect chat|actionbar|title: the
+    observation says something HAPPENED, the wait guesses how long the world takes to follow, and on a slow tick the
+    assert runs first (a different step fails on each run while the mod is correct). `@expect command` waits exactly
+    as long as it takes. A comment line `# playtest-lint: allow <reason>` just above the @assert silences it."""
+    out, chain, allow = [], [], None
+    for no, raw in enumerate(lines, 1):
+        t = raw.strip()
+        if not t:
+            continue
+        if t.startswith("#"):
+            m = ALLOW.match(t)
+            if m:
+                allow = m.group(1).strip()
+            continue
+        d, _, arg = t.partition(" ")
+        d, arg = d.lower(), arg.strip()
+        if not t.startswith("@"):
+            d = ""
+        if d == "@end":
+            break
+        if d == "@step":
+            chain, allow = [], None
+            continue
+        race = d == "@assert" and len(chain) >= 2 and chain[-1][1] == "@wait" and chain[-2][1] == "@expect" \
+            and chain[-2][2].split(" ", 1)[0].lower() in RACE_KINDS
+        if race and allow is None:
+            wait, kind = chain[-1][2], chain[-2][2].split(" ", 1)[0].lower()
+            secs = float(wait[:-1]) / (20 if wait.endswith("t") else 1) if DURATION.fullmatch(wait) else 0
+            out.append((no, f"warning: @assert right after a fixed `@wait {wait}` that follows `@expect {kind}` (line "
+                            f"{chain[-2][0]}): on a slow tick the world has not caught up when the wait ends, and the "
+                            f"step fails at random; wait for it instead: `@expect command {arg.lstrip('/')} within "
+                            f"{max(10, int(secs + 0.999))}s` (or, when the fixed wait is the point, a comment line "
+                            f"`# playtest-lint: allow <reason>` just above)"))
+        elif race and not allow:
+            out.append((no, "warning: `# playtest-lint: allow` needs a reason, so it silences nothing: "
+                            "`# playtest-lint: allow <why the fixed wait is right here>`"))
+        chain.append((no, d, arg))
+        chain = chain[-2:]
+        allow = None
+    return out
 
 
 def lint(text):
@@ -270,6 +321,8 @@ def lint(text):
         probs.append((block, "@repeat without @end-repeat"))
     if not steps:
         probs.append((0, "the script has no steps"))
+    probs += race_warnings(lines)
+    probs.sort(key=lambda x: x[0])
     return probs, {"steps": steps, "lines": n}
 
 
@@ -323,6 +376,22 @@ def self_check():
     p, _ = lint("@step a\ngamerule doFireTick false")
     expect(len(p) == 1 and p[0][1].startswith("warning: gamerule doFireTick") and p[0][0] == 2,
            f"a gamerule with no 26.x id is a warning on its line: {p}")
+    # #426: an @assert right after a fixed @wait that follows @expect chat|actionbar|title races the world
+    race = "@step a\nsay go\n@expect chat go within 5s\n# a comment\n\n@wait 2s\n@assert execute if entity @s"
+    p, _ = lint(race)
+    expect(len(p) == 1 and p[0][0] == 7 and p[0][1].startswith("warning: @assert right after a fixed `@wait 2s`")
+           and "@expect command execute if entity @s within 10s" in p[0][1] and "(line 3)" in p[0][1],
+           f"the wait-then-assert race is a warning on the @assert, suggesting @expect command: {p}")
+    p, _ = lint(race.replace("@wait 2s", "@wait 300t").replace("@expect chat", "@expect actionbar"))
+    expect(len(p) == 1 and "within 15s" in p[0][1], f"the suggested limit covers a longer wait: {p}")
+    p, _ = lint(race.replace("@assert", "# playtest-lint: allow the mod's timer is fixed at 2s\n@assert"))
+    expect(p == [], f"a `# playtest-lint: allow <reason>` line above silences it: {p}")
+    p, _ = lint(race.replace("@assert", "# playtest-lint: allow\n@assert"))
+    expect(len(p) == 1 and "needs a reason" in p[0][1], f"an allow with no reason silences nothing: {p}")
+    for ok_src in (race.replace("@expect chat", "@expect sound"), race.replace("@wait 2s", "say between\n@wait 2s"),
+                   race.replace("@wait 2s", "@wait 2s\n@step b"),
+                   race.replace("@wait 2s\n@assert execute if entity @s", "@expect command execute if entity @s within 5s")):
+        expect(lint(ok_src)[0] == [], f"no race warning for {ok_src!r}: {lint(ok_src)[0]}")
     p, s = lint("say hi\n@expect chat hi")
     expect(p == [] and s["steps"] == ["main"], "lines before any @step form step 'main'")
     p, _ = lint("@step a\n@wait 5x")

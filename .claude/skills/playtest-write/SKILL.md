@@ -105,7 +105,8 @@ Each of these failed a real run:
   or answers a chat line a few ticks later, changes the world a little after the trigger, so a fixed `@wait` before
   an `@assert` is either too short (the step fails at random) or slow. Wait until it holds, in one line:
   `@expect command execute if entity @s[advancements={ns:stage=true}] within 10s`. `playtest-lint.py` warns about an
-  `@assert` right after a fixed `@wait` that follows `@expect chat|actionbar|title`.
+  `@assert` right after a fixed `@wait` that follows `@expect chat|actionbar|title`; where the fixed wait is the
+  point, a comment line `# playtest-lint: allow <reason>` just above the `@assert` says so.
 - **`@goto` lands inside the structure's start piece**, which can be enclosed: a village's start piece is its well.
   Step out onto open ground when the next step fights or trades: `spreadplayers ~ ~ 0 10 false @s`.
 - **The inventory is a hint, not a promise.** It reads lang keys, and a mod names items there that it registers only
