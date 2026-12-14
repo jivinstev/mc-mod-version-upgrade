@@ -465,13 +465,31 @@ def _rules_of(table_text):
         f = pathlib.Path(d) / "t.tsv"
         f.write_text(table_text, encoding="utf-8")
         tokens, regexes = ps.split_rules(ps.load_renames(str(f)))
-    pattern, table = ps.build_pattern(tokens)
+    pattern, table = ps.build_pattern(compose_type_rows(tokens))
     return regexes, pattern, table
+
+
+def compose_type_rows(tokens):
+    """The type rows of a chain table with each chain followed to its end (#424 item 6): a class renamed A->B at one
+    version and B->C at a later one must reach C, but the type sweep is one pass over the text (a name it wrote is not
+    read again), so A stopped at its middle name B. A cycle (renamed back) ends where it would come round again.
+    [(from, to, exhaustive)] in, the same rows out, each `to` the end of its chain. Type rows only: member and re: rows run in table order, as before."""
+    first = {}
+    for frm, to, _ex in tokens:
+        first.setdefault(frm, to)
+    out = []
+    for frm, to, ex in tokens:
+        seen = {frm}
+        while to in first and to not in seen:
+            seen.add(to)
+            to = first[to]
+        out.append((frm, to, ex))
+    return out
 
 
 def apply_rules(text, rules, implied=None):
     """`text` rewritten exactly as prepare-sources.py rewrites an authors' file: regex/member rules first, in table
-    order, then the type-token sweep, then the simple names that follow a renamed import (prepare-sources'
+    order, then the type-token sweep (its chains composed: compose_type_rows), then the simple names that follow a renamed import (prepare-sources'
     implied_renames: `implied`, else read from this text); CRLF kept."""
     regexes, pattern, table = rules
     crlf = "\r\n" in text
@@ -8431,6 +8449,13 @@ def self_check():
     # re-made whole, so it stays what the rows make of the port branch's file
     src = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { a.b.Old o; // a.b.Old here\n'
            '  String s = "a.b.Old // not a comment"; char c = \'"\'; String t = """\n  a.b.Old\n  """; /* a.b.Old */ a.b.Old p; }\n')
+    # #424 item 6: a class renamed twice (at two versions of the chain, either order in the table) reaches its last
+    # name, not the middle one; a class renamed back ends where it started; a chain's middle name in the text moves too
+    for tbl in ("a.A\ta.B\na.B\ta.C\n", "a.B\ta.C\na.A\ta.B\n"):
+        got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
+        expect(got == "class X { a.C x; a.C y; }\n", f"a class renamed twice reaches its last name ({tbl!r}): {got!r}")
+    got = apply_rules("class X { a.A x; }\n", rules_of("a.A\ta.B\na.B\ta.A\n"))
+    expect(got == "class X { a.A x; }\n", f"a class renamed and renamed back: no loop, its own name: {got!r}")
     mv = rules_of("a.b.Old\tc.d.Old\n")
     want = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { c.d.Old o; // a.b.Old here\n'
             '  String s = "c.d.Old // not a comment"; char c = \'"\'; String t = """\n  c.d.Old\n  """; /* a.b.Old */ c.d.Old p; }\n')
