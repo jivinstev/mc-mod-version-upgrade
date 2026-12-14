@@ -1232,11 +1232,11 @@ def move_library_line(repo, target, rows, name, tag):
     release, and the next freeze refused, or kept the old library, until it was re-run with --library). Only an existing
     line moves (a branch that never froze the library gets none), and only when a row's pin is that release.
     -> "library.<name>=<tag>" when the line moved, else None."""
-    if not any(f"/{name}/releases/download/{tag}/" in str(r.get("pin") or "") for r in rows):
-        return None
+    if not any(f"/{name}/releases/download/{tag}/".lower() in str(r.get("pin") or "").lower() for r in rows):
+        return None                      # a slug's case is GitHub's choice: compared without it
     p = props_file(repo, target)
     text = p.read_text(encoding="utf-8")
-    pat = re.compile(r"(?m)^(library\." + re.escape(name) + r"[ \t]*=[ \t]*)(\S*)[ \t]*$")
+    pat = re.compile(r"(?m)^(library\.(?i:" + re.escape(name) + r")[ \t]*=[ \t]*)(\S*)[ \t]*$")
     m = pat.search(text)
     if not m or m.group(2) == tag:
         return None
@@ -2072,6 +2072,12 @@ def self_check():
         lib_lines = [ln for ln in bpx.read_text(encoding="utf-8").splitlines() if ln.startswith("library.")]
         expect(got_ == ["library.owner/lib=x", None, None, None] and lib_lines == ["library.owner/lib=x"],
                f"the freeze's library line moves with the re-pin, once, and only to the release pinned: {got_} {lib_lines}")
+        bpx.write_text("".join(ln for ln in bpx.read_text(encoding="utf-8").splitlines(True) if not ln.startswith("library.")),
+                       encoding="utf-8")
+        bpx.write_text(bpx.read_text(encoding="utf-8") + "library.Owner/Lib=lib-0.9-mc1.21.4\n", encoding="utf-8")
+        got_ = move_library_line(repo, "1.21.4", rows, "owner/lib", "x")
+        expect(got_ == "library.owner/lib=x" and "library.Owner/Lib=x\n" in bpx.read_text(encoding="utf-8"),
+               f"the library line moves whatever the slug's case: {got_}")
         bpx.write_text("".join(ln for ln in bpx.read_text(encoding="utf-8").splitlines(True) if not ln.startswith("library.")),
                        encoding="utf-8")
         for why_, pins_, pre_x, co_ in (("a full Release", {"com.example:lib": pin_x}, {"com.example:lib": mark}, "x"),

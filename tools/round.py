@@ -960,6 +960,7 @@ def outside_repins(d, versions, libraries, releases=None):
         return {}, None
     fb = mod("fb")
     releases = releases or (lambda slug: gh(f"repos/{slug}/releases?per_page=100") or [])
+    libs = {lb.lower(): lb for lb in libraries}            # a slug's case is GitHub's choice: compared without it
     rn = lambda t: int((re.search(r"-r(\d+)$", t) or [0, 1])[1])
     got, cache = {}, {}
     try:
@@ -968,8 +969,8 @@ def outside_repins(d, versions, libraries, releases=None):
             pinned = {}
             for k, val in sorted(fb.parse_props(text).items()):
                 m = fb.PIN_URL.match((val.split() or [""])[0]) if k.startswith("port_jar.") else None
-                if m and m.group(1) in libraries:
-                    pinned.setdefault(m.group(1), m.group(2))
+                if m and m.group(1).lower() in libs:
+                    pinned.setdefault(libs[m.group(1).lower()], m.group(2))
             for lb, tag in sorted(pinned.items()):
                 if lb not in cache:
                     cache[lb] = [r for r in releases(lb) if not r.get("draft")]
@@ -3046,9 +3047,9 @@ def t_repin(st, it, log):
         pins.append(f"{x['library']}@{x['tag']}")
     fb = mod("fb")
     props = fb.parse_props(fb.read_file(pathlib.Path(d) / fb.REC / v / fb.BRANCH_PROPS))
-    released = {pin.split("@", 1)[0] for pin in pins}
+    released = {pin.split("@", 1)[0].lower() for pin in pins}
     lib_ga = {k[len("port_jar."):] for k, val in props.items() if k.startswith("port_jar.") and val
-              and (fb.PIN_URL.match(val.split()[0]) or [None, None])[1] in released}
+              and ((fb.PIN_URL.match(val.split()[0]) or [None, ""])[1] or "").lower() in released}
     skipped = []
     for b in it["extra"]["bumps"]:
         if b.get("ga") in lib_ga:
@@ -3061,7 +3062,7 @@ def t_repin(st, it, log):
         sh(st, it, [sys.executable if c == "python3" else c for c in cmd], log)
     for lb, tag in [x.split("@", 1) for x in pins]:
         got = sorted({m.group(2) for val in fb.parse_props(fb.read_file(pathlib.Path(d) / fb.REC / v / fb.BRANCH_PROPS)).values()
-                      for m in [fb.PIN_URL.match((val.split() or [""])[0])] if m and m.group(1) == lb})
+                      for m in [fb.PIN_URL.match((val.split() or [""])[0])] if m and m.group(1).lower() == lb.lower()})
         if got and got != [tag]:
             raise StepError(f"{lb} {v}: the re-pin left {', '.join(got)} pinned, not this round's release {tag}")
     # the order (issue #304): the re-pin, then ci --run renders the version's workflows from it, then the fork's
@@ -8904,6 +8905,9 @@ def self_check_outside_repin(expect):
                f"outside_repins: the newest release of that mod and version, drafts and other mods not: {got} {why}")
         expect(outside_repins(str(d), ["26.3"], ["o/other"], releases=lambda slug: rels) == ({}, None),
                "outside_repins: a library the version does not pin: nothing")
+        got_c, _w = outside_repins(str(d), ["26.3"], ["O/Lib"], releases=lambda slug: rels)
+        expect(got_c == {"26.3": [{"library": "O/Lib", "tag": "lib-1.1-mc26.3-r2", "pinned": "lib-1.0-mc26.3"}]},
+               f"outside_repins: the slug's case is not the pin URL's: the same library, named as the round names it: {got_c}")
         bad = lambda slug: (_ for _ in ()).throw(OSError("HTTP 403"))
         got_b, why_b = outside_repins(str(d), ["26.3"], ["o/lib"], releases=bad)
         expect(got_b == {} and "could not be read" in (why_b or ""), f"outside_repins fails soft, said: {why_b}")
