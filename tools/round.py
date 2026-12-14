@@ -2234,6 +2234,38 @@ def ff_local(d, branch):
             git(d, "merge-base", "--is-ancestor", f"origin/{branch}", f"refs/heads/{branch}", check=True)
 
 
+PUSH_ERROR_REMOTE_CAP = 20
+
+
+def push_error(r):
+    """Why a `git push` was refused, in one line: its first line; every line the remote sent (`remote: `, which is where
+    GitHub puts the reasons: a rule set's `- Changes must be made through a pull request.`, push protection's secret,
+    a pre-receive hook's message), up to PUSH_ERROR_REMOTE_CAP of them, decoration-only lines dropped; every line git
+    marks as the reason (`!` refs, `error:`, `hint:`); then the last line. In order, a repeated line once. Never only
+    the tail: a cut to the last characters hid why a push was refused (#424)."""
+    lines = [x.strip() for x in (r.stderr or r.stdout or "").splitlines() if x.strip()]
+    if not lines:
+        return f"exit {r.returncode}"
+    keep, remote, more = [], set(), 0
+    for i, x in enumerate(lines):
+        m = re.match(r"^remote:\s*(.*)$", x)
+        if m:
+            body = m.group(1).strip()
+            if not re.search(r"\w", body) or body in remote:
+                continue                   # a blank or rule-only line (GitHub draws boxes), or one already kept
+            if len(remote) >= PUSH_ERROR_REMOTE_CAP:
+                more += 1
+                continue
+            remote.add(body)
+            keep.append("remote: " + body)
+        elif i == 0 or re.match(r"^(?:!|error:|hint:)", x):
+            keep.append(x)
+    if more:
+        keep.append(f"({more} more remote line(s))")
+    keep.append(lines[-1])
+    return " | ".join(dict.fromkeys(keep))
+
+
 def push_ahead(d, branch):
     """Push `branch` when it holds commits origin's lacks -- whether this run made them or an interrupted one did. When
     origin moved only by the driver's saved round state (ROUND_STATE_PATH, #357), the local commits are put on top of
@@ -2243,7 +2275,7 @@ def push_ahead(d, branch):
     if git(d, "rev-list", f"origin/{branch}..refs/heads/{branch}").stdout.strip():
         r = git(d, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
         if r.returncode:
-            raise StepError(f"push {branch}: {(r.stderr or r.stdout).strip()[-300:]}")
+            raise StepError(f"push {branch}: {push_error(r)}")
         return True
     return False
 
@@ -2631,7 +2663,7 @@ def t_bump(st, it, log):
                 raise StepError(f"setting {said} changed nothing")
             r = git(wt, "push", "-q", "origin", f"{sha}:refs/heads/{work}")
             if r.returncode:
-                raise StepError(f"push {work}: {(r.stderr or r.stdout).strip()[-300:]}")
+                raise StepError(f"push {work}: {push_error(r)}")
         finally:
             git(d, "worktree", "remove", "--force", str(wt))
         n = gh(f"repos/{slug}/pulls", "POST", {
@@ -4000,12 +4032,21 @@ def local_layout(d, ref):
     return None
 
 
+def frozen_path(st):
+    """The round's frozen plan: the path `init` recorded (--frozen, anywhere), else round/frozen.json in the round
+    directory (an adopted round writes it there). None when neither is a file (#424)."""
+    for p_ in ((st.data or {}).get("frozen"), st.rdir / "round/frozen.json"):
+        if p_ and pathlib.Path(p_).is_file():
+            return pathlib.Path(p_)
+    return None
+
+
 def t_freeze(st, it, log):
     v = it["version"]
     d = vco(st, it["fork"], v)
     cmd = [sys.executable, TOOLS / "fork-branches.py", "freeze", "--repo", d, "--target", v]
-    fz = st.rdir / "round/frozen.json"
-    if fz.is_file():                        # a plan that leaves the authors' code out freezes at the merge-base
+    fz = frozen_path(st)
+    if fz is not None:                      # a plan that leaves the authors' code out freezes at the merge-base
         cmd += ["--untaken-ok", fz]
     for lb in it["extra"]["libraries"]:
         tag = st.item(f"{st.fork(lb)['name']}@{v}:release")["result"].get("tag")
@@ -4246,7 +4287,7 @@ def t_pr(st, it, log):
              or (p.get("merged_at") and (p.get("head") or {}).get("sha") == sha)]
     r = git(d, "push", "-q", "origin", f"{local}:refs/heads/{work}")
     if r.returncode:
-        raise StepError(f"push {local} -> {work}: {(r.stderr or r.stdout).strip()[-300:]}")
+        raise StepError(f"push {local} -> {work}: {push_error(r)}")
     if open_:
         n = open_[0]["number"]
     else:
@@ -4651,6 +4692,15 @@ def t_ledger(st, it, log):
                                             # suspected lines with no reason, added confirmed (titles)
     # N5: what this step refused before and the owner retried it over: left as it is, never a stop again
     held, refusing = set(it.get("result", {}).get("refused_disproofs", [])), set()
+    led_new = pathlib.Path(d) / ".port/KNOWN-ISSUES.json"
+    per_mod = any((pathlib.Path(d) / ".port").glob("*/KNOWN-ISSUES.json"))
+    if not led_new.is_file() and not per_mod and any(fd.get("title") and "invalid" not in fd for x in st.items
+                                     if x["fork"] == it["fork"] and x["status"] == "ok" and x["version"] in order
+                                     for fd in x["result"].get("findings", [])):
+        # the round's first finding on a fork with no ledger yet: the ledger is made (empty, known-issues.py's own
+        # format) and the finding filed in it, never refused for want of the file (#425). Not on a multi-mod fork that
+        # keeps per-mod ledgers (.port/<mod>/KNOWN-ISSUES.json): a root ledger there is one nothing else reads
+        mod("ki").write_ledger(led_new, mod("ki").empty())
     if (pathlib.Path(d) / ".port/KNOWN-ISSUES.json").is_file():
         # LOWEST FIRST's findings: open at the lower versions, `lowest` moved down -- before the fixed@ statuses
         late = late_lowest(st, it["fork"])
@@ -4881,8 +4931,9 @@ def t_ledger(st, it, log):
     else:
         lost = sum(len(x["result"].get("findings", [])) for x in st.items if x["fork"] == it["fork"] and x["status"] == "ok")
         if lost:
-            refused.append(f"{lost} finding(s) not ledgered: the fork has no .port/KNOWN-ISSUES.json; they are in the "
-                           "jobs' summaries")
+            refused.append(f"{lost} finding(s) not ledgered: the fork has no .port/KNOWN-ISSUES.json"
+                           + (" (it keeps per-mod ledgers, .port/<mod>/KNOWN-ISSUES.json, which this step does not file "
+                              "into)" if per_mod else "") + "; they are in the jobs' summaries")
     # a single-version fork with no known-issues ledger gets no README Ports block (nothing for it to link)
     if merged and not (F["kind"] == "single" and not (pathlib.Path(d) / ".port/KNOWN-ISSUES.json").is_file()):
         sh(st, it, [sys.executable, TOOLS / "known-issues.py", "render-ports", "--repo", d, "--head", F["head"],
@@ -4951,7 +5002,7 @@ def fold_strays(F, d):
                                              f"{F['head']} (keep-current round)", check=True)
             r = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
             if r.returncode:
-                raise StepError(f"push {br} (the stray ledger removed): {(r.stderr or r.stdout).strip()[-300:]}")
+                raise StepError(f"push {br} (the stray ledger removed): {push_error(r)}")
             removed.append(br)
         finally:
             git(d, "worktree", "remove", "--force", str(tmp / "wt"))
@@ -5176,7 +5227,7 @@ def send_upstream(st, it, F, log):
                 continue
             p_ = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
             if p_.returncode:
-                out.append(f"- {full[:10]} {subj} ({v}): not pushed ({(p_.stderr or p_.stdout).strip()[-160:]})")
+                out.append(f"- {full[:10]} {subj} ({v}): not pushed ({push_error(p_)})")
                 continue
             pr = gh(f"repos/{it['fork']}/pulls", "POST", {
                 "title": f"{subj} (from the keep-current round's fix at {v})", "head": br, "base": default,
@@ -9819,6 +9870,61 @@ def self_check():
             ok = False
             print("FAIL:", msg)
 
+    # #424: a refused push says why: its first line and every `!`/`error:`/`hint:` line the remote sent, however long
+    # the output, never only its last 300 characters
+    pe = push_error(subprocess.CompletedProcess([], 1, "", "To github.com:o/r.git\n"
+                                                "remote: error: GH013: Repository rule violations found for refs/heads/w.\n"
+                                                + "remote: - a long explanation line that goes on and on\n" * 30
+                                                + " ! [remote rejected] w -> w (push declined due to repository rule violations)\n"
+                                                "error: failed to push some refs to 'github.com:o/r.git'\n"
+                                                "hint: Updates were rejected because the remote contains work\n"))
+    expect(pe.startswith("To github.com:o/r.git") and "GH013" in pe and "! [remote rejected]" in pe
+           and "error: failed to push" in pe and "hint: Updates were rejected" in pe
+           and pe.count("long explanation") == 1,
+           f"#424: a refused push keeps its first line and the remote's reasons, a repeated line once: {pe}")
+    # GitHub's own reasons are `remote: - ...` lines after the `remote: error:` line: a rule set, push protection
+    gh013 = push_error(subprocess.CompletedProcess([], 1, "", (
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.\n"
+        "remote: Review all repository rules at https://github.com/o/r/rules?ref=refs%2Fheads%2Fmain\n"
+        "remote: \n"
+        "remote: - Changes must be made through a pull request.\n"
+        "remote: \n"
+        "remote: - Required status check \"build\" is expected.\n"
+        "remote: \n"
+        "To github.com:o/r.git\n"
+        " ! [remote rejected] main -> main (push declined due to repository rule violations)\n"
+        "error: failed to push some refs to 'github.com:o/r.git'\n")))
+    expect("remote: - Changes must be made through a pull request." in gh013
+           and 'remote: - Required status check "build" is expected.' in gh013 and "GH013" in gh013
+           and "! [remote rejected]" in gh013 and " | remote:  | " not in gh013,
+           f"#424: a rule set's refusal keeps every reason GitHub gave: {gh013}")
+    pp = push_error(subprocess.CompletedProcess([], 1, "", (
+        "remote: error: GH013: Repository rule violations found for refs/heads/w.\n"
+        "remote: \n"
+        "remote: - GITHUB PUSH PROTECTION\n"
+        "remote:   \u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\n"
+        "remote:     Resolve the following violations before pushing again\n"
+        "remote: \n"
+        "remote:     - Push cannot contain secrets\n"
+        "remote: \n"
+        "remote:       \u2014\u2014 Example Access Token \u2014\u2014\u2014\u2014\n"
+        "remote:        locations:\n"
+        "remote:          - commit: 0123456789abcdef\n"
+        "remote:            path: notes.txt:1\n"
+        "remote: \n"
+        "To github.com:o/r.git\n"
+        " ! [remote rejected] w -> w (push declined due to repository rule violations)\n"
+        "error: failed to push some refs to 'github.com:o/r.git'\n")))
+    expect("GITHUB PUSH PROTECTION" in pp and "remote: - Push cannot contain secrets" in pp
+           and "path: notes.txt:1" in pp and "remote: \u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014 |" not in pp,
+           f"#424: push protection's refusal keeps what it found and where: {pp}")
+    many = push_error(subprocess.CompletedProcess([], 1, "", "".join(f"remote: reason {i}\n" for i in range(30))
+                                                  + "error: failed to push some refs\n"))
+    expect(many.count("reason ") == PUSH_ERROR_REMOTE_CAP and "(10 more remote line(s))" in many,
+           f"#424: a long remote message is capped and says how much it left out: {many}")
+    expect(push_error(subprocess.CompletedProcess([], 128, "", "")) == "exit 128",
+           "#424: a push that said nothing reports its exit code")
+
     # #330: a gate run fork-port judged environmental (here: Gate B stopped at its time budget) blocks the step with
     # fork-port's reason and no fixer job; a code failure is a StepError (the fixer's) as before
     with tempfile.TemporaryDirectory() as td_:
@@ -11430,6 +11536,21 @@ def self_check():
                 c_ = seen_cmds[-1]
                 expect(("--untaken-ok" in c_ and c_[c_.index("--untaken-ok") + 1] == str(fz_)) == present,
                        f"the freeze step passes --untaken-ok <round/frozen.json> exactly when the round has one: {c_}")
+            # #424: the plan recorded at init elsewhere (init --frozen PATH): the freeze reads that path, as every
+            # other step does, not only round/frozen.json
+            fz_else = tmp / "elsewhere" / "plan-frozen.json"
+            fz_else.parent.mkdir(parents=True, exist_ok=True)
+            fz_else.write_text("{}", encoding="utf-8")
+            fz_.unlink()
+            class _StFz(_St2):
+                data = {"plan": {"issue": 9}, "allow": [], "frozen": str(fz_else)}
+            seen_cmds.clear()
+            sh = rec_out("")
+            t_freeze(_StFz(), {"fork": "o/x", "version": "1.21.4", "extra": {"libraries": []}}, log_)
+            c_ = seen_cmds[-1]
+            expect("--untaken-ok" in c_ and c_[c_.index("--untaken-ok") + 1] == str(fz_else),
+                   f"#424: the freeze step passes the frozen plan recorded at init, wherever it is: {c_}")
+            fz_.write_text("{}", encoding="utf-8")
             # a head fix with no head cascade goes up on its fix/<ID> branch (--port-ref); a missing branch is a stop
             class _St3(_St2):
                 data = {"plan": {"issue": 9}, "frozen": str(fz_)}
@@ -11515,6 +11636,42 @@ def self_check():
                    and any("X-1" in r and "did not reach neoforge-1.21.4" in r for r in r_["refused"]),
                    f"the ledger step: fixed only where the branch carries the fix, review fixes and subject-found fixes "
                    f"counted: {note} {st1} {r_}")
+            # #425: a fork with no ledger yet (here single-version): its first finding makes .port/KNOWN-ISSUES.json,
+            # in known-issues.py's format, with the finding filed and committed -- never refused for want of the file
+            ln = tmp / "ledger-none"
+            ln.mkdir()
+            git(ln, "init", "-q", "-b", "neoforge-1.21.1")
+            (ln / "a.txt").write_text("a\n", encoding="utf-8")
+            git(ln, "add", "-A"); git(ln, "commit", "-qm", "start")
+            subprocess.run(["git", "clone", "-q", "--bare", str(ln), str(tmp / "ledger-none-origin.git")], check=True,
+                           capture_output=True)
+            git(ln, "remote", "add", "origin", str(tmp / "ledger-none-origin.git"))
+            git(ln, "fetch", "-q", "origin")
+
+            class _StNone(_St4):
+                path = str(tmp / "ledger-none-state.json")
+                items = [{"fork": "o/n", "version": "1.21.1", "step": "review", "status": "ok", "extra": {}, "result": {
+                    "findings": [{"title": "Tooltips are blank", "failure": "cosmetic", "visibility": "common",
+                                  "reach": "normal", "workaround": "no", "lowest": "1.21.1"}]}}]
+                def fork(self, _):
+                    return {"dir": str(ln), "head": "neoforge-1.21.1", "base": "1.21.1", "versions": [], "kind": "single",
+                            "name": "n"}
+            note_n, r_n = t_ledger(_StNone(), {"fork": "o/n", "version": "1.21.1", "extra": {}, "result": {}}, log_)
+            led_n = ln / ".port/KNOWN-ISSUES.json"
+            rows_n = mod("ki").read_ledger(led_n)["issues"] if led_n.is_file() else []
+            expect([e["title"] for e in rows_n] == ["Tooltips are blank"] and r_n.get("added") == [rows_n[0]["id"]]
+                   and not any("not ledgered" in r for r in r_n.get("refused", []))
+                   and git(ln, "ls-files", "--error-unmatch", ".port/KNOWN-ISSUES.json").returncode == 0,
+                   f"#425: the first finding on a fork with no ledger makes it and is filed there: {note_n} {r_n} {rows_n}")
+            # ... but a multi-mod fork with per-mod ledgers gets no root ledger nothing would read: refused as before
+            (ln / ".port/examplemod").mkdir(parents=True)
+            git(ln, "rm", "-q", "--cached", ".port/KNOWN-ISSUES.json")
+            (ln / ".port/KNOWN-ISSUES.json").unlink()
+            mod("ki").write_ledger(ln / ".port/examplemod/KNOWN-ISSUES.json", mod("ki").empty())
+            git(ln, "add", "-A"); git(ln, "commit", "-qm", "per-mod ledger")
+            note_m, r_m = t_ledger(_StNone(), {"fork": "o/n", "version": "1.21.1", "extra": {}, "result": {}}, log_)
+            expect(not led_n.is_file() and any("per-mod ledgers" in r for r in r_m.get("refused", [])),
+                   f"#425: a fork with per-mod ledgers gets no root ledger: {note_m} {r_m}")
             # a version branch's disproval: closed at the backlog job's version only, the entry's other versions as they
             # were (open stays open)
             subprocess.run([sys.executable, str(TOOLS / "known-issues.py"), "add", "--repo", str(lr), "--id", "X-7",

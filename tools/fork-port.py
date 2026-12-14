@@ -94,7 +94,8 @@ freeze whose authors' branch cannot be read (no such remote, never fetched) stop
 never a way past it. A weekly round whose frozen input does not take the authors' code (`take_authors: false` in
 round/frozen.json, read from the working directory, or the file --untaken-ok names) goes on: the drift is recorded in
 DRIFT.md as left out by the plan (with take_authors true, only what came after the plan's upstream_commit, once the
-checkout carries it). A library release other than the frozen one still stops. A --to-stage run is not checked.
+checkout carries it). DRIFT.md keeps one line per drift: a later run that meets the same drift adds none. A library
+release other than the frozen one still stops. A --to-stage run is not checked.
 
 THE SWEEP. `--chain FROM..TO` is tools/fork-branches.py cascade FROM..TO (merge each branch into the next, then the
 no-model gates per branch; --gates auto means ab).
@@ -1286,7 +1287,8 @@ def untaken_ok(repo, a, rec, compared=True):
     e, f, why = frozen_entry(repo, getattr(a, "untaken_ok", None))
     if e is None:
         return None, why
-    src = f"the frozen plan {f.as_posix()}" + (f" (plan issue #{e['_issue']})" if e.get("_issue") else "")
+    # the file's name only: the note goes into a committed DRIFT.md, where a machine-local path has no place (#425)
+    src = f"the frozen plan {f.name}" + (f" (plan issue #{e['_issue']})" if e.get("_issue") else "")
     if e.get("take_authors") is False:
         return f"left out on purpose by {src}: take_authors false for {e.get('repo')}", None
     uc = e.get("upstream_commit")
@@ -1299,6 +1301,22 @@ def untaken_ok(repo, a, rec, compared=True):
         return (f"pushed after {src} saw {uc[:12]} (taken): waits for next week's plan", None)
     return None, (f"{src} takes the authors' code for {e.get('repo')} and this checkout does not carry its "
                   f"upstream_commit {str(uc or '?')[:12]} yet: merge it first")
+
+
+DRIFT_DAY = re.compile(r"^- \d{4}-\d{2}-\d{2} ")
+
+
+def append_drift(df, day, body):
+    """Append `- <day> <body>` to DRIFT.md, unless a line with the same body (any day) is already there: every gate run
+    and freeze of a round meets the same drift, and it is recorded once (#425). -> True when a line was added."""
+    df = pathlib.Path(df)
+    have = df.read_text(encoding="utf-8").splitlines() if df.is_file() else []
+    if any(DRIFT_DAY.sub("", x, count=1) == body for x in have if DRIFT_DAY.match(x)):
+        return False
+    df.parent.mkdir(parents=True, exist_ok=True)
+    with open(df, "a", encoding="utf-8") as fh:
+        fh.write(f"- {day} {body}\n")
+    return True
 
 
 def drift_stop(repo, a, props_file, drift_file, fetch=True):
@@ -1354,10 +1372,9 @@ def drift_stop(repo, a, props_file, drift_file, fetch=True):
     if upstream_reasons and not getattr(a, "accept_upstream_drift", False):
         note, why_not = untaken_ok(repo, a, rec, compared)
         if note:
-            with open(df, "a", encoding="utf-8") as fh:
-                fh.write(f"- {day} {a.target}: {note}: {'; '.join(upstream_reasons)}\n")
-            print(f"fork-port: upstream: drift not taken on purpose ({note}; recorded in "
-                  f"{df.relative_to(repo).as_posix()}): {'; '.join(upstream_reasons)}")
+            added = append_drift(df, day, f"{a.target}: {note}: {'; '.join(upstream_reasons)}")
+            print(f"fork-port: upstream: drift not taken on purpose ({note}; {'recorded' if added else 'already recorded'} "
+                  f"in {df.relative_to(repo).as_posix()}): {'; '.join(upstream_reasons)}")
             upstream_reasons = []
         elif why_not:
             print(f"fork-port: upstream: the round's frozen input does not cover this drift: {why_not}")
@@ -1370,9 +1387,9 @@ def drift_stop(repo, a, props_file, drift_file, fetch=True):
     if not reasons:
         return None
     if getattr(a, "accept_upstream_drift", False):
-        with open(df, "a", encoding="utf-8") as fh:
-            fh.write(f"- {day} {a.target}: accepted with --accept-upstream-drift: {'; '.join(reasons)}\n")
-        print(f"fork-port: upstream: drift ACCEPTED (--accept-upstream-drift, recorded in {df.relative_to(repo).as_posix()}): {'; '.join(reasons)}")
+        added = append_drift(df, day, f"{a.target}: accepted with --accept-upstream-drift: {'; '.join(reasons)}")
+        print(f"fork-port: upstream: drift ACCEPTED (--accept-upstream-drift, {'recorded' if added else 'already recorded'} "
+              f"in {df.relative_to(repo).as_posix()}): {'; '.join(reasons)}")
         return None
     return {"stop": "upstream moved since the buildout started: " + "; ".join(reasons), "code": DRIFT_EXIT,
             "detail": reasons, "choices": [f"bring it in: {kc}",
@@ -4329,10 +4346,16 @@ def self_check_freeze():
                and any("--accept-upstream-drift (recorded in .port/1.21.3/DRIFT.md)" in c for c in st["choices"]),
                f"the authors pushed: exit 19 naming the keep-current command and the version's DRIFT.md: {st}")
         a_.accept_upstream_drift = True
-        with contextlib.redirect_stdout(io.StringIO()):
+        said1, said2 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(said1):
             st = drift_stop(fork, a_, vbp, vdrift)
-        expect(st is None and "accepted" in vdrift.read_text(encoding="utf-8"),
-               "--accept-upstream-drift continues, recorded in DRIFT.md")
+        with contextlib.redirect_stdout(said2):
+            st2 = drift_stop(fork, a_, vbp, vdrift)
+        expect(st is None and st2 is None and vdrift.read_text(encoding="utf-8").count("accepted") == 1
+               and "(--accept-upstream-drift, recorded in" in said1.getvalue()
+               and "(--accept-upstream-drift, already recorded in" in said2.getvalue(),
+               f"--accept-upstream-drift continues, recorded in DRIFT.md once; again: already recorded: "
+               f"{said1.getvalue()!r} {said2.getvalue()!r}")
         vdrift.unlink()
         a_.accept_upstream_drift = False
         gf("merge", "-q", "--no-edit", "upstream/main")
@@ -4394,8 +4417,10 @@ def self_check_freeze():
             st = drift_stop(fork, a_, fetch=False, props_file=vbp, drift_file=vdrift)
         expect(st is None, f"a frozen input under a week old is this round's: {st}")
         rec_ = vdrift.read_text(encoding="utf-8") if vdrift.exists() else ""
-        expect(rec_.count("\n") == 2 and "left out on purpose by the frozen plan" in rec_ and "plan issue #7" in rec_,
+        expect(rec_.count("\n") == 1 and "left out on purpose by the frozen plan frozen.json" in rec_ and "plan issue #7" in rec_,
                f"the accepted drift is recorded once in the version's DRIFT.md, naming the plan: {rec_!r}")
+        expect(not any(x in rec_ for x in {str(d), pathlib.Path(d).as_posix(), pathlib.Path(d).resolve().as_posix()}),
+               f"#425: DRIFT.md (committed) names the frozen plan by its file name, no machine-local path: {rec_!r}")
         # round/frozen.json in the working directory is read without the flag
         a_.untaken_ok = None
         freeze_file(False)
@@ -4408,8 +4433,25 @@ def self_check_freeze():
                 st = drift_stop(fork, a_, fetch=False, props_file=vbp, drift_file=vdrift)
         finally:
             os.chdir(old_cwd)
-        expect(st is None and vdrift.read_text(encoding="utf-8").count("\n") == 3,
-               f"the round's round/frozen.json is read from the working directory: {st}")
+        expect(st is None and vdrift.read_text(encoding="utf-8").count("\n") == 1,
+               f"the round's round/frozen.json is read from the working directory; the same drift is not recorded twice: {st}")
+        # #425: every gate run and freeze meets the same drift: DRIFT.md keeps one line for it, on any later day too
+        before = vdrift.read_text(encoding="utf-8")
+        for _i in range(2):
+            said_ = io.StringIO()
+            with contextlib.redirect_stdout(said_):
+                drift_stop(fork, argparse.Namespace(**dict(vars(a_), untaken_ok=str(frozen))), fetch=False,
+                           props_file=vbp, drift_file=vdrift)
+            expect("already recorded in" in said_.getvalue(),
+                   f"#425: a run that records nothing says the drift is already recorded: {said_.getvalue()!r}")
+        expect(vdrift.read_text(encoding="utf-8") == before, f"#425: a repeated run appends nothing: {vdrift.read_text(encoding='utf-8')!r}")
+        vdrift.write_text(re.sub(r"^- \d{4}-\d{2}-\d{2} ", "- 2000-01-01 ", before, flags=re.M), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            drift_stop(fork, a_, fetch=False, props_file=vbp, drift_file=vdrift)
+        expect(vdrift.read_text(encoding="utf-8").count("\n") == 1, "#425: the same drift recorded on an earlier day is not added again")
+        expect(append_drift(vdrift, "2026-12-14", "1.21.3: something new") and vdrift.read_text(encoding="utf-8").count("\n") == 2,
+               "#425: a different drift is still recorded")
+        vdrift.write_text(before, encoding="utf-8")
         # a real authors' branch ahead of the freeze (the remote exists and is fetched): a plan that does not take their
         # code goes on; one that takes it goes on only for what came after the commit it took, once that is carried
         rbp = fork / ".port/1.21.4/branch.properties"

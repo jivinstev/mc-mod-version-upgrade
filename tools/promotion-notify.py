@@ -27,8 +27,8 @@ inside it), from the tags whose record came in; with --upload it puts a copy on 
 prints one `page: <key> <path>` line per page: the round's job publishes each page where the owner can open it on a
 phone (a private Claude artifact) and passes the links to `post`.
 
-`post` writes ONE comment on the plan issue, or updates the one it wrote before (it carries the marker below; a
-re-cut `-rN` re-run updates it): per rung its tag and verdict -- green, red (what failed, the run), no record yet,
+`post` writes ONE comment on the plan issue per fork set, or updates the one it wrote before (it carries a marker
+naming the fork set, so two rounds that share a plan issue keep a comment each; a re-cut `-rN` re-run updates it): per rung its tag and verdict -- green, red (what failed, the run), no record yet,
 no playtests -- each page's link (else the release-asset copy), and the exact lines to reply with: `/promote` (the
 owner played them: always promotes, plan-promote notes a red or missing record) and, with "playtest_gate": true,
 `/promote verified <the green versions>` (the playtests accepted them; only a green record is promoted). The comment
@@ -38,7 +38,33 @@ Exit 0 done (nothing to review included); 1 a GitHub call failed; 2 bad input. S
 import argparse, datetime, importlib.util, json, os, pathlib, re, subprocess, sys, tempfile, time
 
 TOOLS = pathlib.Path(__file__).resolve().parent
-MARK = "<!-- mmvu:promotion-review -->"
+MARK = "<!-- mmvu:promotion-review -->"      # the unscoped marker a comment before #425 carries
+SCOPED = "<!-- mmvu:promotion-review fork={} -->"
+
+
+def forks_of(data):
+    """The fork set a review comment is for, lower case, sorted: notify.json's `forks` (build's --fork / --config),
+    else the rows' repositories (a notify.json written before #425)."""
+    return sorted({f.lower() for f in data.get("forks") or [r["repo"] for r in data.get("rows") or []]})
+
+
+def marker(data):
+    """The comment's marker, scoped to its fork set: two rounds that share one plan issue (a library's, then its
+    dependent's) each keep their own comment (#425)."""
+    return SCOPED.format(",".join(forks_of(data)))
+
+
+def is_ours(body, data):
+    """The plan issue's comment `post` updates: the one with this fork set's marker; or, for a single-fork set, a
+    comment with the old unscoped marker whose every table row is that fork's."""
+    body = body or ""
+    if marker(data) in body:
+        return True
+    fs = forks_of(data)
+    if len(fs) != 1 or not re.search(r"^" + re.escape(MARK) + r"$", body, re.M):
+        return False
+    repos = {m.group(1).lower() for m in re.finditer(r"^\| ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) \| ", body, re.M)}
+    return repos <= set(fs)
 PLAYTEST_WF = "playtest-ci.yml"
 ASSET = "promotion-review.html"
 PLAN_RE = re.compile(r"^(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<n>\d+)$")
@@ -215,15 +241,19 @@ def build_pages(rows, out, pr, upload, say=print):
     return pages
 
 
-def upload_asset(api, repo, tag, path):
-    """The page as `promotion-review.html` on the release `tag`, replacing an older copy. -> its download URL."""
+UPLOAD_TYPE = "application/octet-stream"   # GitHub refuses a text/html release asset with HTTP 415 (#424)
+
+
+def upload_asset(api, repo, tag, path, run=subprocess.run):
+    """The page as `promotion-review.html` on the release `tag`, replacing an older copy. -> its download URL. Sent
+    as UPLOAD_TYPE: a release asset is always a download, and GitHub answered a text/html upload with HTTP 415."""
     rel = api(f"/repos/{repo}/releases/tags/{tag}") or {}
     for x in rel.get("assets") or []:
         if x.get("name") == ASSET:
             api(f"/repos/{repo}/releases/assets/{x['id']}", "DELETE")
     url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={ASSET}"
-    r = subprocess.run(["gh", "api", "-X", "POST", "-H", "Content-Type: text/html", url, "--input", str(path)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+    r = run(["gh", "api", "-X", "POST", "-H", f"Content-Type: {UPLOAD_TYPE}", url, "--input", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if r.returncode:
         raise Bad((r.stderr or r.stdout).strip()[-300:])
     return (json.loads(r.stdout) if r.stdout.strip() else {}).get("browser_download_url") or \
@@ -244,7 +274,7 @@ def verdict_text(r):
 
 def comment(data, links):
     rows, pages, plan_repo = data["rows"], data["pages"], data["plan_repo"]
-    out = [MARK, "### Promotion review: the carrier playtests of this round's pre-releases", "",
+    out = [marker(data), "### Promotion review: the carrier playtests of this round's pre-releases", "",
            "| repository | Minecraft | pre-release | carrier playtests |", "|---|---|---|---|"]
     for r in rows:
         out.append(f"| {r['repo']} | {r['mc']} | `{r['tag']}` | {verdict_text(r)} |")
@@ -292,7 +322,7 @@ def post(api, data, links, dry=False, say=print):
         return None
     repo, n = data["plan_repo"], data["number"]
     k = load("known_issues_pn", "known-issues.py")
-    mine = [c for c in k.gh_pages(f"/repos/{repo}/issues/{n}/comments", api) if MARK in (c.get("body") or "")]
+    mine = [c for c in k.gh_pages(f"/repos/{repo}/issues/{n}/comments", api) if is_ours(c.get("body"), data)]
     for c in reversed(mine):
         try:
             return (api(f"/repos/{repo}/issues/comments/{c['id']}", "PATCH", {"body": text}) or {}).get("html_url") \
@@ -322,7 +352,7 @@ def cmd_build(a, api=None, fetch=None, sleep=time.sleep, clock=None, upload=None
     pages = build_pages(rows, out, pr, up, say=say) if rows else []
     m = PLAN_RE.match(a.plan)
     data = {"schema": 1, "plan_repo": m.group("repo"), "number": int(m.group("n")), "gate": bool(a.playtest_gate),
-            "rows": rows, "pages": pages, "waited_minutes": waited}
+            "forks": sorted({f.lower() for f in a.fork}), "rows": rows, "pages": pages, "waited_minutes": waited}
     (out / "notify.json").write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
     if not rows:
         say("promotion-notify: nothing to review (no carrier playtests, or no pre-release this round): no comment")
@@ -504,7 +534,7 @@ def self_check():
                  {"repo": "o/lib", "mc": "26.3", "tag": "lib-1.0-mc26.3", "state": "green", "why": "", "run": "https://r/2"},
                  {"repo": "o/dep", "mc": "26.3", "tag": "dep-1.0-mc26.3", "state": "none", "why": "", "run": None}]}
     c = comment(data, {"o/lib": "https://claude.ai/artifact/x"})
-    expect(c.startswith(MARK) and "| o/lib | 1.21.1 | `lib-1.0-mc1.21.1-r2` | **red**: failed: a/1 ([run](https://r/1)) |" in c
+    expect(c.startswith("<!-- mmvu:promotion-review fork=o/dep,o/lib -->") and "| o/lib | 1.21.1 | `lib-1.0-mc1.21.1-r2` | **red**: failed: a/1 ([run](https://r/1)) |" in c
            and "| o/lib | 26.3 | `lib-1.0-mc26.3` | green ([run](https://r/2)) |" in c and "no record yet" in c
            and "Review page, o/lib: https://claude.ai/artifact/x" in c and "\n- `/promote` --" in c
            and "- `/promote 1.21.1 26.3` --" in c and "- `/promote verified 26.3` -- the carrier playtests accepted the green ones" in c
@@ -519,6 +549,36 @@ def self_check():
     u2 = post(api, dict(data, rows=data["rows"][1:]), {}, say=say)
     expect(len(store) == 1 and u1 == u2 == "https://c/0" and "lib-1.0-mc1.21.1-r2" not in store[0]["body"]
            and any(m_ == "PATCH" for m_, *_r in log), f"post creates once, then updates the same comment: {store}")
+    # #425: the marker names the fork set: a second round on the same plan issue keeps its own comment; a single-fork
+    # set still updates its comment from before the scoped marker, never another fork's
+    store = [{"id": 40, "body": MARK + "\n| o/lib | 26.3 | `lib-1.0-mc26.3` | green |\n", "html_url": "https://c/old"}]
+    api, fetch, log, st = world({}, comments=store)
+    lib_only = dict(data, forks=["o/lib"], rows=[r for r in data["rows"] if r["repo"] == "o/lib"])
+    dep_only = dict(data, forks=["O/Dep"], rows=[r for r in data["rows"] if r["repo"] == "o/dep"])
+    u_dep = post(api, dep_only, {}, say=say)
+    u_lib = post(api, lib_only, {}, say=say)
+    u_lib2 = post(api, lib_only, {}, say=say)
+    expect(len(store) == 2 and u_lib == u_lib2 == "https://c/old" and u_dep != u_lib
+           and store[0]["body"].startswith("<!-- mmvu:promotion-review fork=o/lib -->")
+           and store[1]["body"].startswith("<!-- mmvu:promotion-review fork=o/dep -->") and "| o/lib |" not in store[1]["body"],
+           f"#425: one comment per fork set; the old unscoped one is the single fork's own: {store}")
+    expect(forks_of({"rows": data["rows"]}) == ["o/dep", "o/lib"], "a notify.json without forks: the rows' repositories")
+    # #424: the page goes up as a binary download (a text/html upload was refused with HTTP 415), replacing an older copy
+    up_log, up_cmd = [], []
+
+    def up_api(path, method="GET", data=None):
+        up_log.append((method, path))
+        return {"id": 77, "assets": [{"name": ASSET, "id": 5}]} if method == "GET" else None
+
+    def up_run(cmd, **kw):
+        up_cmd.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"browser_download_url": "https://d/" + ASSET}), "")
+    got = upload_asset(up_api, "o/lib", "lib-1.0-mc26.3", "/x/index.html", run=up_run)
+    ct = [up_cmd[0][i + 1] for i, x in enumerate(up_cmd[0]) if x == "-H"] if up_cmd else []
+    expect(got == "https://d/" + ASSET and ct == ["Content-Type: application/octet-stream"]
+           and ("DELETE", "/repos/o/lib/releases/assets/5") in up_log
+           and "releases/77/assets?name=" + ASSET in up_cmd[0][6],
+           f"#424: the upload's Content-Type is a binary one, the older copy deleted: {got} {up_cmd} {up_log}")
     # build end to end, pages faked: notify.json, a `page:` line per page, nothing promoted or dispatched
     with tempfile.TemporaryDirectory() as d:
         api, fetch, log, st = world({"lib-1.0-mc26.3": rec("lib-1.0-mc26.3", True)})

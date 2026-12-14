@@ -129,7 +129,8 @@ jobs:
           distribution: temurin
           java-version: "{{JAVA}}"{{GRADLE_CACHE}}
       - name: Software OpenGL for the client gate
-        run: sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
+        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail the step
+        run: sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {} {}.off \; && sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
 {{PRE_BUILD}}{{VARIANT_STEPS}}{{DEP_OVERRIDE_STEP}}
       - name: Build and gates
         run: |
@@ -527,7 +528,8 @@ jobs:
       contents: read
     steps:
       - name: A virtual display and software OpenGL for the boot
-        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-utils libgl1-mesa-dri libegl1 libegl-mesa0
+        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail the step
+        run: sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {} {}.off \; && sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-utils libgl1-mesa-dri libegl1 libegl-mesa0
       - name: Install the promoted release as a player does, then boot it
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

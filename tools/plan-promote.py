@@ -224,15 +224,28 @@ def branch_for(version, head):
 
 # ---------------------------------------------------------------- the playtest record
 
-def raw_file(slug, branch, path):
+def raw_file(slug, branch, path, urlopen=None):
     """`path` on `branch` of `slug`, as text, from raw.githubusercontent.com (the token, when one is set, for a private
-    repository); raises on a 404 or any failure."""
-    import urllib.request
+    repository); raises on a 404 or any failure. A 401 or 404 with a token is read once more without it: a session
+    whose GITHUB_TOKEN / GH_TOKEN is a placeholder, not a token, gets a 404 for a public repository's file that
+    exists, and every playtest record then read as missing (#424, #425)."""
+    import urllib.error, urllib.request
+    urlopen = urlopen or urllib.request.urlopen
+    url = f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
     tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    req = urllib.request.Request(f"https://raw.githubusercontent.com/{slug}/{branch}/{path}",
-                                 headers={"Authorization": f"token {tok}"} if tok else {})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8")
+    try:
+        with urlopen(urllib.request.Request(url, headers={"Authorization": f"token {tok}"} if tok else {}),
+                     timeout=30) as r:
+            return r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        if not tok or e.code not in (401, 404):
+            raise
+        first = e
+    try:                    # a public repository: the same file with no token
+        with urlopen(urllib.request.Request(url), timeout=30) as r:
+            return r.read().decode("utf-8")
+    except urllib.error.HTTPError:
+        raise first from None
 
 
 def playtests_cover(slug, tag, branch, fetch=raw_file):
@@ -460,6 +473,42 @@ def self_check():
             parse_command(g); bad.append(f"garbage is refused: {g!r}")
         except Bad:
             pass
+    # #424/#425: a placeholder token answers 404 for a public repository's file that exists: read once more without it
+    import io, urllib.error
+    seen_auth = []
+
+    def fake_open(req, timeout=None):
+        auth = req.get_header("Authorization")
+        seen_auth.append(auth)
+        if auth or "missing" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        return io.BytesIO(b'{"green": true}')
+    env_keep = {v: os.environ.get(v) for v in ("GITHUB_TOKEN", "GH_TOKEN")}
+    os.environ["GITHUB_TOKEN"] = "placeholder"
+    try:
+        got = raw_file("o/lib", "gate-data", "playtest/t.json", urlopen=fake_open)
+        expect(got == '{"green": true}' and seen_auth == ["token placeholder", None],
+               f"#424: a 404 with a token is read again without it: {got!r} {seen_auth}")
+        seen_auth.clear()
+        try:
+            raw_file("o/lib", "gate-data", "playtest/missing.json", urlopen=fake_open)
+            bad.append("#424: a file missing with and without the token raised nothing")
+        except urllib.error.HTTPError as e:
+            expect(e.code == 404 and len(seen_auth) == 2, f"#424: missing both ways is the first 404: {e} {seen_auth}")
+        os.environ.pop("GITHUB_TOKEN")
+        os.environ.pop("GH_TOKEN", None)
+        seen_auth.clear()
+        try:
+            raw_file("o/lib", "gate-data", "playtest/missing.json", urlopen=fake_open)
+        except urllib.error.HTTPError:
+            pass
+        expect(seen_auth == [None], f"#424: no token, one read: {seen_auth}")
+    finally:
+        for v_, x_ in env_keep.items():
+            if x_ is None:
+                os.environ.pop(v_, None)
+            else:
+                os.environ[v_] = x_
     # the plan issue: the bot's, with the marker and the data block
     body = k.PLAN_MARK + "\n" + k.data_block({"schema": 1, "forks": []})
     plan = {"number": 7, "user": {"login": BOT}, "body": body, "created_at": "2026-11-17T15:00:00Z",
