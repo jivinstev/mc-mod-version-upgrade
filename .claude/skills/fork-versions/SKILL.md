@@ -44,7 +44,9 @@ helpers, catalogue entries and a cost figure; the next fork, and the next versio
   in turn (`fork-branches.py cascade`); the authors' new code arrives on the port branch (keep-current) and cascades
   up the same way. Never a rebase, a force-push, or a deleted or moved branch. A version's **generated files**
   (`.port/GENERATED.json`: the paths and the Gradle tasks of the fork's own build that remake them; #368) are kept as
-  the version's own for the merge, then remade from the merged code and committed on their own before the hop's gates;
+  the version's own for the merge (or, for an entry with `"merge": "parent"`, taken from the version below: a store whose
+  entries come from the shared code and whose task only recompiles what it holds; the version's own entries are
+  replaced, so a store a version adds to stays `own`), then remade from the merged code and committed on their own before the hop's gates;
   a task that fails stops the cascade red there.
 - **Rename rows are a tool.** The rows (the shared library's tables, the version's own `renames.tsv`, the generated
   class moves) are kept per version so that a merge can apply them: each file the merge changed that both sides had
