@@ -907,7 +907,8 @@ def gatec_values(values, g=None):
           distribution: temurin
           java-version: "{v["JAVA"]}"{v["GRADLE_CACHE"]}
       - name: Software OpenGL for the client gate
-        run: sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
+        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail the step
+        run: sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {{}} {{}}.off \\; && sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
 {v["PRE_BUILD"]}{v["DEP_OVERRIDE_STEP"]}
       - name: Build and the fork's own Gate C
         run: |
@@ -2328,6 +2329,7 @@ def _without_reuse(wf):
     if "\n\n  player-install:\n" in wf:
         wf = wf[:wf.index("\n\n  player-install:\n") + 1]
     pre, post = gradle_cache_steps()                # a later change: the Gradle cache of every Gradle job
+    wf = wf.replace(APT_NOTE, "").replace(APT_OFF, "")   # a later change: third-party apt sources off (#425)
     wf = wf.replace('".port/ROUND-STATE.json", ', "")    # a later change: the round's saved state (#357) ignored too
     wf = wf.replace(OVERWRITE_LINES, "")                 # a later change: a re-run job replaces its artifact
     if "      accepted_by:\n" in wf:                                      # a later change: accepted_by (#382)
@@ -3142,6 +3144,39 @@ def diagnosis_check():
     return ok
 
 
+# #425: before an apt-get update, every apt source but Ubuntu's own is moved aside (the template's three steps, and the
+# gate-c job here): a third-party repository that refuses the runner must not fail a step that installs Ubuntu packages
+APT_NOTE = ("        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail "
+            "the step\n")
+APT_OFF = "sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {} {}.off \\; && "
+
+
+def apt_sources_check():
+    """#425: every apt-get update a rendered workflow runs (the gates' client step, the gate-c job, the player-install
+    boot) first moves aside every apt source but Ubuntu's own, so a third-party repository that refuses the runner
+    (Microsoft's answered 403) cannot fail a step that installs Ubuntu packages; and that command, run on a fixture
+    sources.list.d, keeps ubuntu.sources and turns the others off."""
+    import tempfile
+    ok = True
+    off = APT_OFF + "sudo apt-get update"
+    for name, wf in (("plain", fixture(False)), ("deps", fixture(True)), ("gate-c", fixture(False, gatec=GATEC_FIX))):
+        runs = [l for l in wf.splitlines() if "apt-get update" in l]
+        ok &= want(f"apt sources: {name}: every apt-get update first turns third-party sources off",
+                   bool(runs) and all(off in l for l in runs), "all", runs)
+    if os.name != "nt":            # compat-ok: a fixture directory and find(1); the runner is ubuntu
+        with tempfile.TemporaryDirectory() as d:
+            sl = pathlib.Path(d) / "sources.list.d"
+            sl.mkdir()
+            for f in ("ubuntu.sources", "microsoft-prod.list", "azure-cli.sources"):
+                (sl / f).write_text("x\n", encoding="utf-8")
+            cmd = APT_OFF[:-len(" && ")].replace("sudo ", "").replace("/etc/apt/sources.list.d", str(sl))
+            subprocess.run(["sh", "-c", cmd], check=False, capture_output=True)
+            got = sorted(p_.name for p_ in sl.iterdir())
+            ok &= want("apt sources: Ubuntu's kept, the others turned off", got == [
+                "azure-cli.sources.off", "microsoft-prod.list.off", "ubuntu.sources"], "", got)
+    return ok
+
+
 def gatec_check():
     """The fork's own Gate C in a job of its own: (a) no gate-c.json, the golden byte for byte (covered by the goldens
     and release_gate_check); (b) with one, a `gate-c` job that needs nothing and runs on the gates' runs, the author's
@@ -3574,6 +3609,7 @@ def self_check():
     ok &= pinned_gradle_ci_check()
     ok &= release_gate_check()
     ok &= gatec_check()
+    ok &= apt_sources_check()
     ok &= diagnosis_check()
     print("self-check:", "OK" if ok else "FAIL")
     return 0 if ok else 1

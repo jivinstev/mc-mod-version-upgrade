@@ -162,7 +162,8 @@ jobs:
       - name: Gradle cache (artifacts before the build)
         run: echo "PORT_CACHE_BEFORE=$(find ~/.gradle/caches/modules-2/files-2.1 -type f 2>/dev/null | wc -l)" >> "$GITHUB_ENV"
       - name: Software OpenGL for the client gate
-        run: sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
+        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail the step
+        run: sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {} {}.off \; && sudo apt-get update && sudo apt-get install -y xvfb mesa-utils libgl1-mesa-dri
       - name: lib 1.0 from the lib-1.0-mc1.21.1 release into mavenLocal (pinned by sha256)
         run: |
           mkdir -p "$HOME/.m2/repository/com/example/lib/lib/1.0"
@@ -676,7 +677,8 @@ jobs:
       contents: read
     steps:
       - name: A virtual display and software OpenGL for the boot
-        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-utils libgl1-mesa-dri libegl1 libegl-mesa0
+        # Ubuntu's own archive only: a third-party apt source (Microsoft's answered 403) must not fail the step
+        run: sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu*' -exec mv {} {}.off \; && sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-utils libgl1-mesa-dri libegl1 libegl-mesa0
       - name: Install the promoted release as a player does, then boot it
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
