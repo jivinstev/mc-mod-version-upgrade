@@ -1878,12 +1878,33 @@ def _names_version(line, v):
     return re.search(rb"(?<![\d.])" + re.escape(v.encode()) + rb"(?![\d]|\.\d)", line) is not None
 
 
-def resolve_side_conflict(ours, base, theirs, t, parent_version):
-    """#425 item 5: a conflict of a merge-up that has one right answer, whatever the file is called. -> (how, bytes) or
-    None. "own pin": every line each side changed names its own Minecraft version (t's side t, never the parent's;
+ROW_LIST_FILES = ("tools/leak-rules.txt",)    # rows of one rules list, one rule a line: a merge-up's conflict on
+                                               # lines both sides only added is their union (#425 item 5)
+_ROW_KEY = re.compile(rb"^\s*([^\s#=:\[][^=:]*?)\s*(?:=|:(?=\s|$))")
+
+
+def _row_key(line):
+    """The key a line sets (`k=v`, `k = v`, `k: v`, `k:`), or None: a row like `re:pattern` (no space after the
+    colon) sets none."""
+    m = _ROW_KEY.match(line)
+    return m.group(1).strip() if m else None
+
+
+def _row_like(line):
+    """A line that is a row on its own (not blank, not indented, no header, no comment, opening no block): only such a
+    line both sides added is kept once in a union."""
+    k = line.rstrip(b"\r\n")
+    return bool(k.strip()) and k[:1] not in (b" ", b"\t", b"#", b"[") and not k.rstrip().endswith((b":", b"{", b"[", b"("))
+
+
+def resolve_side_conflict(ours, base, theirs, t, parent_version, union=False):
+    """#425 item 5: a conflict of a merge-up that has one right answer. -> (how, bytes) or None. "own pin", whatever the
+    file is called: every line each side changed names its own Minecraft version (t's side t, never the parent's;
     the parent's side the parent's, never t's): a per-version pin (a lock file, a pinned dependency line) made from
-    the version's own branch.properties, so t keeps its own, never the parent's. "union": both sides only ADDED lines
-    (rows of one table, lines of a rules list): git merge-file --union keeps both, and a line both added once."""
+    the version's own branch.properties, so t keeps its own, never the parent's. "union", only for a declared row list
+    (`union`: ROW_LIST_FILES): both sides only ADDED lines: git merge-file --union keeps both, and a row-like line both
+    added is kept once; never when two added lines set one key (`k=`, `k:`: one would silently win). Any other
+    conflict (a YAML block, a properties key both changed) stays a conflict."""
     if base is None or ours is None or theirs is None:
         return None
     o_lines, o_add = _side_lines(base, ours)
@@ -1892,21 +1913,26 @@ def resolve_side_conflict(ours, base, theirs, t, parent_version):
             and all(_names_version(ln, t) and not _names_version(ln, parent_version) for ln in o_lines) \
             and all(_names_version(ln, parent_version) and not _names_version(ln, t) for ln in p_lines):
         return "own pin", ours
-    if o_add and p_add:
-        with tempfile.TemporaryDirectory() as d:
-            d = pathlib.Path(d)
-            for n, data in (("o", ours), ("b", base), ("t", theirs)):
-                (d / n).write_bytes(data)
-            r = subprocess.run(["git", "merge-file", "-p", "-q", "--union", str(d / "o"), str(d / "b"), str(d / "t")],
-                               capture_output=True)
-        out, seen, have = [], set(), set(base.splitlines())
-        for ln in r.stdout.splitlines(keepends=True):     # a line both sides added, in two places: kept once
-            k = ln.rstrip(b"\r\n")
-            if k in have or not k.strip() or k not in seen:
-                out.append(ln)
-            seen.add(k)
-        return "union", b"".join(out)
-    return None
+    if not (union and o_add and p_add):
+        return None
+    keys = {}
+    for ln in o_lines + p_lines:
+        k = _row_key(ln)
+        if k is not None and keys.setdefault(k, ln) != ln:
+            return None                  # two alternatives for one key: a person's call
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        for n, data in (("o", ours), ("b", base), ("t", theirs)):
+            (d / n).write_bytes(data)
+        r = subprocess.run(["git", "merge-file", "-p", "-q", "--union", str(d / "o"), str(d / "b"), str(d / "t")],
+                           capture_output=True)
+    out, seen, have = [], set(), set(base.splitlines())
+    for ln in r.stdout.splitlines(keepends=True):     # a row both sides added, in two places: kept once
+        k = ln.rstrip(b"\r\n")
+        if k in have or not _row_like(k) or k not in seen:
+            out.append(ln)
+        seen.add(k)
+    return "union", b"".join(out)
 
 
 def port_taken(read, t):
@@ -2514,7 +2540,7 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
         if f.endswith(".java") or head_only(f) or f in side_skip or under_any(f, side_gen):
             continue                     # the rows, the head's files, generated and branch-owned files: handled below
         side = resolve_side_conflict(blob_at(repo, pre, f), blob_at(repo, side_base, f) if side_base else None, theirs,
-                                     t, parent_version)
+                                     t, parent_version, union=f in ROW_LIST_FILES)
         if side is not None:
             (work / f).write_bytes(side[1])
             git(work, "add", "--", f)
@@ -7719,8 +7745,22 @@ def _check_side_conflicts(expect):
     """#425 item 5: a merge-up whose only conflicts are a per-version pin both sides re-pinned (t keeps its own) and a
     rules list both sides only added lines to (the union) merges by itself, never stopping at a conflict."""
     lock, rules = "examplemod/core.lock", "tools/leak-rules.txt"
-    ok = resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4")
-    expect(ok == ("union", b"a\nb\nc\n"), f"side conflicts: two added lines are a union: {ok}")
+    ok = resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4", union=True)
+    expect(ok == ("union", b"a\nb\nc\n"), f"side conflicts: two added lines of a row list are a union: {ok}")
+    expect(resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4") is None,
+           "side conflicts: lines both added to a file that is no declared row list stay a conflict")
+    yb, yo = b"steps:\n  - run: a\n", b"steps:\n  - run: a\n  - uses: x/y@v1\n    with:\n      k: 1\n"
+    yt = b"steps:\n  - run: a\n  - uses: z/w@v2\n    with:\n      k: 2\n"
+    expect(resolve_side_conflict(yo, yb, yt, "1.21.5", "1.21.4") is None
+           and resolve_side_conflict(yo, yb, yt, "1.21.5", "1.21.4", union=True) is None,
+           "side conflicts: two YAML blocks added at one place stay a conflict (never a union that loses a `with:`)")
+    expect(resolve_side_conflict(b"x=0\nfoo=1\n", b"x=0\n", b"x=0\nfoo=2\n", "1.21.5", "1.21.4", union=True) is None
+           and resolve_side_conflict(b"x=0\nfoo = 1\n", b"x=0\n", b"x=0\nfoo: 2\n", "1.21.5", "1.21.4", union=True)
+           is None, "side conflicts: two added lines setting one key (k=, k =, k:) stay a conflict")
+    rl = resolve_side_conflict(b"[a]\nre:x\nre:y\n  i\nre:w\nre:u\n", b"[a]\nre:x\n",
+                               b"[a]\nre:x\nre:z\n  i\nre:v\nre:u\n", "1.21.5", "1.21.4", union=True)
+    expect(rl is not None and rl[1].count(b"  i\n") == 2 and rl[1].count(b"re:u\n") == 1 and rl[1].count(b"re:") == 6,
+           f"side conflicts: `re:` rows set no key; an indented (structural) line both added is never dropped: {rl}")
     pin = resolve_side_conflict(b"v=1-mc1.21.5\n", b"v=0-mc1.21.4\n", b"v=1-mc1.21.4\n", "1.21.5", "1.21.4")
     expect(pin == ("own pin", b"v=1-mc1.21.5\n"), f"side conflicts: each side's pin names its own version: {pin}")
     expect(resolve_side_conflict(b"x=2\n", b"x=1\n", b"x=3\n", "1.21.5", "1.21.4") is None
