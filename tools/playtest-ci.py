@@ -206,7 +206,31 @@ def slug_of(repo):
     return m.group(1) if m else None
 
 
-def cmd_check(a):
+RECORD_RUNS_GUARD = "fromJSON(needs.plan.outputs.out).runs == 'true'"
+NO_LEG_STALE = ("its record job runs for a tag no leg runs for (installed before #413's no-leg skip): such a tag, another "
+                "mod's in a repository of several, stores a red record with no legs")
+DEAD_TRIGGER_STALE = ("it keeps the `release: prereleased` trigger, which never fires for a Port CI pre-release (#413): "
+                      "Port CI's release job dispatches it")
+
+
+def stale_workflow(wf, cfg):
+    """Why an installed playtest-ci.yml is out of date: the record job lacks the no-leg guard, the dead release trigger
+    is still there, or -- either way -- the file is not what `install` writes from this kit's template and the config
+    at the kit it pins (a template change since, a config changed without reinstalling, a hand edit). -> [reasons]."""
+    wf = wf.replace("\r\n", "\n")
+    why = []
+    if "\n  record:\n" in wf and RECORD_RUNS_GUARD not in wf:
+        why.append(NO_LEG_STALE)
+    if re.search(r"(?m)^  release:\n", wf):
+        why.append(DEAD_TRIGGER_STALE)
+    ref = re.search(r"(?m)^  KIT_REF: (\S+)$", wf)
+    kit = re.search(r"(?m)^  KIT_REPO: (\S+)$", wf)
+    if not (ref and kit) or render(cfg, ref.group(1), kit.group(1)) != wf:
+        why.append("it is not what `playtest-ci.py install` writes from this kit's template and the config")
+    return why
+
+
+def cmd_check(a, stale=True):
     repo = pathlib.Path(a.repo)
     p = repo / CONFIG
     if not p.is_file():
@@ -222,12 +246,17 @@ def cmd_check(a):
               f"{'Minecraft ' + ', '.join(leg['versions']) if leg['versions'] else 'every version'}"
               + (f", environment {leg['environment']} ({', '.join(leg['secrets']) or 'no secrets'})"
                  if leg["environment"] else ""))
+    wf = repo / WORKFLOW
+    if stale and wf.is_file():               # a warning: never the exit code (install reads it, and fixes it)
+        for w in stale_workflow(wf.read_text(encoding="utf-8", errors="replace"), cfg):
+            print(f"playtest-ci: WARNING: {WORKFLOW} is stale: {w}; reinstall it: python3 tools/playtest-ci.py install "
+                  f"--repo {repo.as_posix()}")
     return 1 if missing else 0
 
 
 def cmd_install(a):
     repo = pathlib.Path(a.repo)
-    if cmd_check(a) != 0:
+    if cmd_check(a, stale=False) != 0:
         return 2
     cfg = load_config((repo / CONFIG).read_text(encoding="utf-8"), slug_of(repo))
     ref = a.kit_ref or git(ROOT, "rev-parse", "HEAD")
@@ -584,6 +613,36 @@ def self_check():
                 expect(False, f"{what} is never a known good")
             except Bad:
                 pass
+    # #425: an installed playtest-ci.yml older than the template is named stale by `check` (a warning, exit unchanged)
+    cur = render(cfg, "0123456789abcdef0123456789abcdef01234567", "o/kit")
+    expect(stale_workflow(cur, cfg) == [] and stale_workflow(cur.replace("\n", "\r\n"), cfg) == [],
+           "a workflow install writes, at its own kit, is current (CRLF too)")
+    old_wf = (cur.replace(" && " + RECORD_RUNS_GUARD, "")
+              .replace("\non:\n", "\non:\n  release:\n    types: [prereleased]\n", 1))
+    got = stale_workflow(old_wf, cfg)
+    expect(NO_LEG_STALE in got and DEAD_TRIGGER_STALE in got and len(got) == 3,
+           f"a workflow installed before #413 is stale, with its reasons: {got}")
+    other = load_config(json.dumps(dict(good, legs=dict(good["legs"], extra={"playtests": ["p/07.playtest"]}))))
+    expect(len(stale_workflow(cur, other)) == 1, "a leg added to the config since the install is stale")
+    with tempfile.TemporaryDirectory() as d:
+        rp = pathlib.Path(d).resolve()
+        (rp / ".github/workflows").mkdir(parents=True)
+        (rp / CONFIG).write_text(json.dumps(good), encoding="utf-8")
+        for f_ in ("p/01.playtest", "p/02.playtest", "p/06.playtest", "p/05m.playtest", "p/setup.ps1"):
+            (rp / f_).parent.mkdir(parents=True, exist_ok=True)
+            (rp / f_).write_text("x\n", encoding="utf-8")
+        (rp / WORKFLOW).write_text(old_wf, encoding="utf-8")
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_check(argparse.Namespace(repo=str(rp)))
+        expect(rc == 0 and "WARNING: .github/workflows/playtest-ci.yml is stale" in buf.getvalue()
+               and "install --repo" in buf.getvalue(), f"check warns, exit 0: {rc} {buf.getvalue()}")
+        (rp / WORKFLOW).write_text(cur, encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_check(argparse.Namespace(repo=str(rp)))
+        expect(rc == 0 and "WARNING" not in buf.getvalue(), f"a current workflow: no warning: {buf.getvalue()}")
     tpl = TEMPLATE.read_text(encoding="utf-8")
     expect("known_good:" in tpl and "promotion-review.py pack" in tpl and "gh release upload \"$TAG\"" in tpl
            and "playtest-ci.py\" known-good" in tpl and "continue-on-error: true" in tpl,

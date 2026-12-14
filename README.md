@@ -452,7 +452,9 @@ frames.
 
 **Carrier playtests in a repository's CI (Windows).** `python3 tools/playtest-ci.py install --repo DIR` installs the workflow
 `playtest-ci.yml`, under the repository's `.github` folder (from `templates/playtest-ci.yml`, pinned to this repository's commit) into a
-repository that has a `playtest-ci.json` in its `.github` folder; `playtest-ci.py check --repo DIR` reads that config back. The config
+repository that has a `playtest-ci.json` in its `.github` folder; `playtest-ci.py check --repo DIR` reads that config back, and warns (exit
+code unchanged) when the installed `playtest-ci.yml` is not what `install` would write from this repository's template and the
+config, naming why (for one installed before the no-leg skip, the record job that stores a red record for a tag no leg runs). The config
 names the forks to install, and the playtests in "legs" (each leg its own job, split into shards). A leg may run on
 some Minecraft versions only, and may name an Actions environment and the secrets from it that its playtests get (a
 model's API key for real wishes, say). A leg without one never sees a secret. In a repository that releases several
