@@ -1864,6 +1864,51 @@ def merge_file(ours, base, theirs):
         return r.returncode == 0, r.stdout
 
 
+def _side_lines(base, side):
+    """(lines `side` added or rewrote against `base`, whether it only ADDED lines): difflib over the lines."""
+    import difflib
+    b, s = base.splitlines(), side.splitlines()
+    ops = difflib.SequenceMatcher(None, b, s, autojunk=False).get_opcodes()
+    return [ln for tag, _i1, _i2, j1, j2 in ops if tag != "equal" for ln in s[j1:j2]], \
+        all(tag in ("equal", "insert") for tag, *_ in ops)
+
+
+def _names_version(line, v):
+    """Does `line` (bytes) name Minecraft version v as a whole version (1.21.8 not inside 1.21.80 or 11.21.8)?"""
+    return re.search(rb"(?<![\d.])" + re.escape(v.encode()) + rb"(?![\d]|\.\d)", line) is not None
+
+
+def resolve_side_conflict(ours, base, theirs, t, parent_version):
+    """#425 item 5: a conflict of a merge-up that has one right answer, whatever the file is called. -> (how, bytes) or
+    None. "own pin": every line each side changed names its own Minecraft version (t's side t, never the parent's;
+    the parent's side the parent's, never t's): a per-version pin (a lock file, a pinned dependency line) made from
+    the version's own branch.properties, so t keeps its own, never the parent's. "union": both sides only ADDED lines
+    (rows of one table, lines of a rules list): git merge-file --union keeps both, and a line both added once."""
+    if base is None or ours is None or theirs is None:
+        return None
+    o_lines, o_add = _side_lines(base, ours)
+    p_lines, p_add = _side_lines(base, theirs)
+    if parent_version and parent_version != t and o_lines and p_lines \
+            and all(_names_version(ln, t) and not _names_version(ln, parent_version) for ln in o_lines) \
+            and all(_names_version(ln, parent_version) and not _names_version(ln, t) for ln in p_lines):
+        return "own pin", ours
+    if o_add and p_add:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for n, data in (("o", ours), ("b", base), ("t", theirs)):
+                (d / n).write_bytes(data)
+            r = subprocess.run(["git", "merge-file", "-p", "-q", "--union", str(d / "o"), str(d / "b"), str(d / "t")],
+                               capture_output=True)
+        out, seen, have = [], set(), set(base.splitlines())
+        for ln in r.stdout.splitlines(keepends=True):     # a line both sides added, in two places: kept once
+            k = ln.rstrip(b"\r\n")
+            if k in have or not k.strip() or k not in seen:
+                out.append(ln)
+            seen.add(k)
+        return "union", b"".join(out)
+    return None
+
+
 def port_taken(read, t):
     """The port branch commit version t has fully taken (.port/<t>/branch.properties port_taken=): the next carry starts
     there, so an authors' change a run did not take is offered again. None on a branch written before the key."""
@@ -2256,7 +2301,8 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
     the port branch it now carries, t's equal to t's rows over the port branch it carried) is re-made from the port
     branch's new file through t's rows; a file t dropped stays dropped; a conflicting derived file (gradle.properties,
     mods.toml, a mixin config) is the parent's with t's build keys applied; t's own generated workflows (port-ci.yml,
-    or each mod's port-ci-<NAME>.yml: branch_owned) are kept; the append-only records (DECISIONS.md, AUTHORS-REVIEWS.md) are a union. The authors' change to a file the parent does
+    or each mod's port-ci-<NAME>.yml: branch_owned) are kept; the append-only records (DECISIONS.md, AUTHORS-REVIEWS.md) are a union. A conflict resolve_side_conflict answers (a pin each
+    side made at its own version: t's kept; lines both sides only added: their union) is resolved too. The authors' change to a file the parent does
     not carry is carried from port_taken (the port commit t fully took) up, so a change a run did not take is offered
     again; when the parent is already in t only that carry runs.
     resolve=None: any other conflict aborts the merge, and a carried file t changed by hand gets an open REMERGE.json
@@ -2423,6 +2469,11 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
         notes.append(f"{len(unmerged)} file(s) the authors changed that {parent_name} does not carry and {t} changed by "
                      f"hand: {', '.join(unmerged[:4])}")
     props = parse_props(read_file(work / REC / t / BRANCH_PROPS))
+    side_base = git(repo, "merge-base", pre, parent_ref).stdout.strip() if conflicted else ""
+    side_skip = branch_owned(repo, pre, parent_ref) if conflicted else set()
+    side_gen = (generated_paths(repo, pre, t, "own", parent_ref) + generated_paths(repo, pre, t, "parent", parent_ref)
+                if conflicted else [])
+    under_any = lambda x, gs: any(x == g_ or x.startswith(g_.rstrip("/") + "/") for g_ in gs)
     for f in sorted(conflicted - resolved):
         if f in UNION_FILES:
             ours, theirs = blob_at(repo, pre, f) or b"", blob_at(repo, parent_ref, f) or b""
@@ -2459,6 +2510,18 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
             git(work, "add", "--", f)
             resolved.add(f)
             notes.append(f"{f}: {parent_name}'s, with {t}'s build keys")
+            continue
+        if f.endswith(".java") or head_only(f) or f in side_skip or under_any(f, side_gen):
+            continue                     # the rows, the head's files, generated and branch-owned files: handled below
+        side = resolve_side_conflict(blob_at(repo, pre, f), blob_at(repo, side_base, f) if side_base else None, theirs,
+                                     t, parent_version)
+        if side is not None:
+            (work / f).write_bytes(side[1])
+            git(work, "add", "--", f)
+            resolved.add(f)
+            notes.append(f"{f}: {t}'s own pin kept ({parent_name}'s names {parent_version}; regenerate it from {t}'s "
+                         "branch.properties if it is made from it)" if side[0] == "own pin" else
+                         f"{f}: both sides only added lines: the union kept")
     for f in sorted(x for x in changed if head_only(x)):
         if blob_at(repo, pre, f) is not None:
             git(work, "checkout", pre, "--", f)
@@ -7652,6 +7715,37 @@ def _check_decision_carried(expect):
                f"a patch already in the file: carried (it reverse-applies), the entry cleared, logged: {left} {out[-600:]}")
 
 
+def _check_side_conflicts(expect):
+    """#425 item 5: a merge-up whose only conflicts are a per-version pin both sides re-pinned (t keeps its own) and a
+    rules list both sides only added lines to (the union) merges by itself, never stopping at a conflict."""
+    lock, rules = "examplemod/core.lock", "tools/leak-rules.txt"
+    ok = resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4")
+    expect(ok == ("union", b"a\nb\nc\n"), f"side conflicts: two added lines are a union: {ok}")
+    pin = resolve_side_conflict(b"v=1-mc1.21.5\n", b"v=0-mc1.21.4\n", b"v=1-mc1.21.4\n", "1.21.5", "1.21.4")
+    expect(pin == ("own pin", b"v=1-mc1.21.5\n"), f"side conflicts: each side's pin names its own version: {pin}")
+    expect(resolve_side_conflict(b"x=2\n", b"x=1\n", b"x=3\n", "1.21.5", "1.21.4") is None
+           and resolve_side_conflict(b"v=1-mc1.21.40\n", b"v=0\n", b"v=1-mc1.21.4\n", "1.21.5", "1.21.4") is None,
+           "side conflicts: a rewritten line naming no version (or 1.21.40, not 1.21.4) stays a conflict")
+    with tempfile.TemporaryDirectory() as d:
+        r, _g, _run = _migrated_fixture(d)
+        w4, _w = worktree_for(r, "1.21.4")
+        _hand(w4, {lock: "tag=examplemod-1.0.0-mc1.21.4\n", rules: "alpha\n"}, "1.21.4: a pin and a rules list")
+        rc, out = _quiet(cascade, r, "1.21.4..1.21.5", "none")
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {lock: "tag=examplemod-1.0.0-mc1.21.5\n"}, "1.21.5: its own pin")
+        w4, _w = worktree_for(r, "1.21.4")
+        _hand(w4, {lock: "tag=examplemod-1.0.1-mc1.21.4\n", rules: "alpha\nbeta\n"}, "1.21.4: re-pinned, a rule")
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {lock: "tag=examplemod-1.0.1-mc1.21.5\n", rules: "alpha\ngamma\n"}, "1.21.5: re-pinned, a rule")
+        rc2, out2 = _quiet(cascade, r, "1.21.4..1.21.5", "none")
+        f5 = ref_files(r, resolve_branch(r, "neoforge-1.21.5"))
+        expect(rc == 0 and rc2 == 0 and f5.get(lock) == b"tag=examplemod-1.0.1-mc1.21.5\n"
+               and sorted((f5.get(rules) or b"").split()) == [b"alpha", b"beta", b"gamma"]
+               and "own pin kept" in out2 and "union kept" in out2,
+               f"side conflicts: the merge-up keeps 1.21.5's pin and the rules' union: {f5.get(lock)} {f5.get(rules)} "
+               f"{out[-300:]} {out2[-600:]}")
+
+
 def _check_random_sequences(expect, n=None, seed=20261017, say=None):
     """The invariant, under random sequences: after EVERY step, each authors' change a version has reached (its port
     commit at or under the version's port_taken) is in that version's file, or held there by an entry the done check
@@ -9058,6 +9152,7 @@ def self_check():
         _check_deferred_integration(expect)
         _check_untaken_head(expect)
         _check_decision_carried(expect)
+        _check_side_conflicts(expect)
         _check_prerelease_pin(expect)
         _check_ungated_rerun(expect)
         _check_regenerate(expect)
