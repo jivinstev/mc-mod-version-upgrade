@@ -316,7 +316,8 @@ def generated_spec(repo, mc):
     ["remakeX"]}, ...]}. An entry's optional "merge" says which copy a version branch's merge keeps before the remake
     (fork-branches.py merge_up): "own" (the default) the version's own, "parent" the merged-in one -- for a store whose
     entries come from the shared code (a remake that only recompiles what the store holds would otherwise keep the
-    version's older entries). A single-version fork never reads it. Only Gradle task names of the fork's own build -- never a shell line, never an option: the
+    version's older entries; the version's own entries are replaced, so a store a version adds entries to stays
+    "own"). A single-version fork never reads it. Only Gradle task names of the fork's own build -- never a shell line, never an option: the
     round already runs that build, so this asks no new trust. -> (entries, None), ([], None) with no file, or
     ([], why) when the file is malformed."""
     repo = pathlib.Path(repo)

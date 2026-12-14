@@ -3563,6 +3563,16 @@ def cascade(repo, spec, gates="ab", dry_run=False, say=print, runner=None, mode=
             if work is None:
                 rows.append((t, "STOPPED", why)); break
             say(f"fork-branches: cascade: {t}: {what}: gating it now")
+            # #368: the merge may have stopped before its remake (a red regenerate, a hand-diff stop), and a
+            # "merge": "parent" path then still holds the parent's build output: remake before gating (a no-op when
+            # current)
+            _c, _commit, rwhy = fp().regenerate_generated(work, t, TRAILER, say=lambda x: say(f"fork-branches: cascade: {t}: {x}"))
+            if rwhy:
+                drop_ab_green(repo, t)
+                rows.append((t, "merged earlier, RED (regenerate)", rwhy))
+                say(f"fork-branches: cascade STOPPED at {t}: the generated files (.port/GENERATED.json) could not be "
+                    f"remade: {rwhy} -- fix it on {branch_name(t)}, commit, then cascade {t}..{to}")
+                break
             rc = runner(work, t, gates, say)          # the record stays until this run is green
             if rc not in (0, 17, UNDONE_EXIT):
                 drop_ab_green(repo, t)
@@ -5996,6 +6006,13 @@ def _check_regenerate(expect):
                    and git(r, "show", f"neoforge-{vs[0]}:gen/store.txt").stdout.strip() == "made from v = 3"
                    and vs[1] in ungated(r),
                    f"a regeneration that fails stops the cascade red there, the merge recorded ungated: {out[-500:]}")
+            # the fix lands; the re-run gates the earlier merge -- and remakes first, or it gates the stale store
+            red.discard(vs[1])
+            rc, out = _quiet(cascade, r, "port..1.21.5", "ab", runner=lambda w_, t_, g_, s_=print: 0)
+            got = {v: git(r, "show", f"neoforge-{v}:gen/store.txt").stdout.strip() for v in vs}
+            expect(rc == 0 and all(s_ == "made from v = 3" for s_ in got.values()) and vs[1] not in ungated(r)
+                   and "gating it now" in out,
+                   f"a re-run that gates an earlier merge remakes its generated files first: {got} {out[-500:]}")
         finally:
             m.regenerate_generated = real
 
