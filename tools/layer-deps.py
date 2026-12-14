@@ -1226,6 +1226,24 @@ def write(repo, target, rows, stop):
     return True
 
 
+def move_library_line(repo, target, rows, name, tag):
+    """The freeze's record of a library release (`library.<owner/repo>=TAG` in branch.properties, fork-port.py
+    freeze_upstream) moved to `tag` when this resolve pinned that release (#425 item 2: a re-pin left it at the old
+    release, and the next freeze refused, or kept the old library, until it was re-run with --library). Only an existing
+    line moves (a branch that never froze the library gets none), and only when a row's pin is that release.
+    -> "library.<name>=<tag>" when the line moved, else None."""
+    if not any(f"/{name}/releases/download/{tag}/" in str(r.get("pin") or "") for r in rows):
+        return None
+    p = props_file(repo, target)
+    text = p.read_text(encoding="utf-8")
+    pat = re.compile(r"(?m)^(library\." + re.escape(name) + r"[ \t]*=[ \t]*)(\S*)[ \t]*$")
+    m = pat.search(text)
+    if not m or m.group(2) == tag:
+        return None
+    p.write_text(text[:m.start()] + m.group(1) + tag + text[m.end():], encoding="utf-8")
+    return f"library.{name}={tag}"
+
+
 def parse_bumps(specs, bump_all, deps):
     """--bump DEP[=COORD|=VERSION] (repeatable) and --bump-all -> {group:module: coordinate or None}, "*" for all. DEP is
     a group:module, a module or a CurseForge slug the build pins; VERSION alone keeps the pinned group:module. Raises
@@ -1326,6 +1344,11 @@ def cmd_resolve(a):
                   f"with that library release published): "
                   f"{r['prerelease']}")
     wrote = False if a.dry_run else write(repo, a.target, rows, stop)
+    if wrote and not stop:
+        for s in getattr(a, "port_release", []):
+            moved = move_library_line(repo, a.target, rows, *s.partition("@")[::2])
+            if moved:
+                print(f"layer-deps: {a.target}: the freeze's {moved} (branch.properties) moved with the re-pin")
     n_sub, n_drop = sum(1 for r in rows if r.get("to")), sum(1 for r in rows if r.get("drop"))
     if stop:
         print(f"layer-deps: STOP {stop}")
@@ -2040,6 +2063,17 @@ def self_check():
                              (pathlib.Path(tempfile.gettempdir()) / "tmpx").as_posix()) if x in txt]
         expect(stop is None and PRERELEASE_KEY in txt and not local and "<mmvu-cache>/git/owner__lib" in txt
                and "<tmp>/tmpx/tree" in txt, f"the pre-release mark names no path of this machine: {stop} {local} {txt[-900:]}")
+        # #425 item 2: the re-pin moves the freeze's `library.<repo>` line to the release it pinned (only an existing
+        # line, only when a row's pin is that release)
+        bpx = props_file(repo, "1.21.4")
+        bpx.write_text(bpx.read_text(encoding="utf-8") + "library.owner/lib=lib-0.9-mc1.21.4\n", encoding="utf-8")
+        got_ = [move_library_line(repo, "1.21.4", rows, "owner/lib", "x"), move_library_line(repo, "1.21.4", rows, "owner/lib", "x"),
+                move_library_line(repo, "1.21.4", rows, "owner/lib", "y"), move_library_line(repo, "1.21.4", rows, "owner/other", "x")]
+        lib_lines = [ln for ln in bpx.read_text(encoding="utf-8").splitlines() if ln.startswith("library.")]
+        expect(got_ == ["library.owner/lib=x", None, None, None] and lib_lines == ["library.owner/lib=x"],
+               f"the freeze's library line moves with the re-pin, once, and only to the release pinned: {got_} {lib_lines}")
+        bpx.write_text("".join(ln for ln in bpx.read_text(encoding="utf-8").splitlines(True) if not ln.startswith("library.")),
+                       encoding="utf-8")
         for why_, pins_, pre_x, co_ in (("a full Release", {"com.example:lib": pin_x}, {"com.example:lib": mark}, "x"),
                                         ("another tag", {"com.example:lib": pin_x}, {"com.example:lib": mark}, "y"),
                                         ("never marked", {"com.example:lib": pin_x}, {}, "x")):
