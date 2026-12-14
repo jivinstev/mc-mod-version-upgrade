@@ -513,18 +513,6 @@ def _rules_of(table_text):
         rows = ps.load_renames(str(f))
     tokens, regexes = ps.split_rules(rows)
     vers = row_versions(table_text)
-    members = [(frm[len("member:"):], to, vers.get(frm)) for frm, to, _ex in rows if frm.startswith("member:")]
-    if members:          # the member rows: one pass, each chain followed newer-ward (#424 item 6 for members)
-        final = dict(compose_rows(members))
-        rx = re.compile(r"(?<=\.)(" + "|".join(re.escape(k) for k in sorted(final, key=len, reverse=True)) + r")\b")
-        one, out = (rx, lambda m: final[m.group(1)], False), []
-        for (frm, _to, _ex), r in zip([x for x in rows if x[0].startswith(("re:", "member:"))], regexes):
-            if not frm.startswith("member:"):
-                out.append(r)
-            elif one is not None:
-                out.append(one)          # at the first member row's place, as the first of them ran before
-                one = None
-        regexes = out
     pattern, table = ps.build_pattern(compose_type_rows(tokens, vers))
     return regexes, pattern, table
 
@@ -555,8 +543,10 @@ def compose_type_rows(tokens, versions=None):
     """The type rows of a chain table with each chain followed to its end (compose_rows, by each row's section version
     in `versions`): the type sweep is one pass over the text (a name it wrote is not read again), so a class renamed
     A->B at one version and B->C at a newer one stopped at its middle name B. [(from, to, exhaustive)] in, the same
-    rows out, each `to` the end of its chain. Member rows are composed the same way in _rules_of; re: rows run in
-    table order, as before."""
+    rows out, each `to` the end of its chain. Member and re: rows run in table order, as before: composing member rows
+    the same way changes what the rows alone make of a file a cascade already made, so such a file of an existing fork
+    would read as changed by hand (the fixture's 1.21.4 ExampleMod.java: x.newCall(), made by table order, where the
+    composed rows make x.newerCall()); that needs a migration first."""
     versions = versions or {}
     ends = compose_rows([(frm, to, versions.get(frm)) for frm, to, _ex in tokens])
     return [(frm, end, ex) for (frm, end), (_f, _t, ex) in zip(ends, tokens)]
@@ -8672,15 +8662,8 @@ def self_check():
     for tbl in ("# ---- 1.21.5\na.A\ta.B\na.B\ta.A\n", "a.A\ta.B\na.B\ta.A\n"):
         got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
         expect(got == "class X { a.B x; a.A y; }\n", f"a swap within one version stays a swap ({tbl!r}): {got!r}")
-    # the same for member rows (they run as regexes, in table order, nearest first: f->g at 1.21.3 then g->h at 1.21.5
-    # left o.f() at o.g())
-    for tbl, src_, want_ in (("# ---- 1.21.5\nmember:g\th\n# ---- 1.21.3\nmember:f\tg\n", "o.f(); o.g();", "o.h(); o.h();"),
-                             ("# ---- 1.21.5\nmember:W\tX\n# ---- 1.21.3\nmember:X\tY\n", "o.W(); o.X();", "o.X(); o.Y();"),
-                             ("# ---- 1.21.5\nmember:f\tg\nmember:g\tf\n", "o.f(); o.g(); f();", "o.g(); o.f(); f();")):
-        got = apply_rules(src_, rules_of(tbl))
-        expect(got == want_, f"member rows composed by version ({tbl!r}): {got!r}, want {want_!r}")
     got = apply_rules("o.f(); a.B b;", rules_of("re:\\bo\\.f\\(\\)\to.f(1)\nmember:f\tg\na.B\ta.C\n"))
-    expect(got == "o.g(1); a.C b;", f"a re: row still runs before the member rows after it, then the types: {got!r}")
+    expect(got == "o.g(1); a.C b;", f"a re: row still runs before the member row after it, then the types: {got!r}")
     # #424 item 7: a row in a version's own table and again in a shared table (the library shipped it later) is kept
     # once, not refused by the loader; the same type `from` with another target keeps the first (nearest) row, with a
     # warning; the same member name with another target (maybe another class's method) is refused by the loader
