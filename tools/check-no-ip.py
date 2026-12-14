@@ -161,8 +161,9 @@ def env_names():
     never the name, so a finding does not print what it guards. They add to a --names list and never stand in for
     one: --strict still needs the file."""
     raw = [n.strip() for n in re.split(r"[,\n]", os.environ.get(NAMES_VAR, "")) if n.strip()]
-    return [(f"${NAMES_VAR} #{k}", re.compile(r"(?<![A-Za-z0-9])" + re.escape(n) + r"(?![A-Za-z0-9])", re.I))
-            for k, n in enumerate(raw, 1)]
+    return [(f"${NAMES_VAR} #{k}", re.compile(r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(w) for w in n.split())
+                                              + r"(?![A-Za-z0-9])", re.I))
+            for k, n in enumerate(raw, 1)]   # a two-word name matches across a line wrap too
 
 
 def staged_text(root):
@@ -177,9 +178,20 @@ def staged_text(root):
 
 
 def message_text(path):
-    """A commit message file as git will record it: comment lines dropped."""
+    """A commit message file as git will record it: comment lines (core.commentChar, default #) dropped, and nothing
+    from the scissors line on (`commit -v` puts the staged diff, removed lines included, below it)."""
     text = pathlib.Path(path).read_text(errors="replace", encoding="utf-8")
-    return "\n".join(l for l in text.splitlines() if not l.startswith("#"))
+    r = subprocess.run(["git", "config", "core.commentChar"], capture_output=True, text=True, encoding="utf-8")
+    cc = (r.stdout.strip() if r.returncode == 0 else "") or "#"
+    if cc == "auto":
+        cc = "#"
+    out = []
+    for l in text.splitlines():
+        if l.startswith(cc) and l.rstrip().endswith(">8 ------------------------"):
+            break
+        if not l.startswith(cc):
+            out.append(l)
+    return "\n".join(out)
 
 
 def push_range_text(root, rev_args):
@@ -326,7 +338,8 @@ def main():
             text = f"{f.relative_to(root).as_posix()}\n{text}"   # / on Windows too: re: entries use /
             for n, rx in names:
                 if rx.search(text):
-                    violations.append((f, f"names a third-party mod: {n!r}"))
+                    what = "a name kept in the environment" if n.startswith("$" + NAMES_VAR) else "a third-party mod"
+                    violations.append((f, f"names {what}: {n!r}"))
         print(f"check-no-ip: name check ran against {len(names)} forbidden name(s)")
 
     if violations:

@@ -42,14 +42,15 @@ python3 "$root/tools/check-no-ip.py" "$@" || {
   echo "pre-push: REFUSED — the IP gate failed. Nothing has been pushed." >&2
   exit 1
 }
-# With a name list, also check what THIS push publishes: commit messages and added lines of the pushed
-# commits (the tree scan above cannot see a message, or a name added and removed within the push).
-if [ -n "$names" ]; then
+# With a name list or $FORBIDDEN_NAMES, also check what THIS push publishes: commit messages and added lines of the
+# pushed commits (the tree scan above cannot see a message, or a name added and removed within the push).
+if [ -n "$names" ] || [ -n "${FORBIDDEN_NAMES:-}" ]; then
   zero="0000000000000000000000000000000000000000"
+  nameargs=(); [ -n "$names" ] && nameargs=(--names "$names")
   while read -r lsha rsha; do
     [ -z "$lsha" ] || [ "$lsha" = "$zero" ] && continue
     if [ "$rsha" = "$zero" ]; then range=("$lsha" --not --remotes); else range=("$rsha..$lsha"); fi
-    python3 "$root/tools/check-no-ip.py" --root "$root" --names "$names" --push-range "${range[@]}" || {
+    python3 "$root/tools/check-no-ip.py" --root "$root" ${nameargs[@]+"${nameargs[@]}"} --push-range "${range[@]}" || {
       echo "pre-push: REFUSED — the push names a forbidden name (see above). Nothing has been pushed." >&2
       exit 1
     }
@@ -157,7 +158,7 @@ if [ -f "$root/tools/check-no-ip.py" ]; then
   . "$root/tools/python.sh" || exit 1
   out="$(python3 "$root/tools/check-no-ip.py" --root "$root" --staged 2>&1)" || {
     printf '%s\n' "$out" | grep -v '^check-no-ip: names from' >&2
-    echo "pre-commit: REFUSED — the staged lines name a forbidden name (above). Nothing was committed." >&2
+    echo "pre-commit: REFUSED — the name check failed (above). Nothing was committed." >&2
     exit 1
   }
 fi
@@ -191,7 +192,7 @@ root="$(git rev-parse --show-toplevel)"
 . "$root/tools/python.sh" || exit 1
 out="$(python3 "$root/tools/check-no-ip.py" --root "$root" --message "$1" 2>&1)" || {
   printf '%s\n' "$out" | grep -v '^check-no-ip: names from' >&2
-  echo "commit-msg: REFUSED — the commit message names a forbidden name (above). Nothing was committed." >&2
+  echo "commit-msg: REFUSED — the name check failed on the message (above). Nothing was committed." >&2
   exit 1
 }
 exit 0
