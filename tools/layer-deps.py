@@ -880,6 +880,24 @@ def cache_dir():
     return pathlib.Path(os.environ.get(CACHE_ENV) or pathlib.Path.home() / ".mmvu/cache")
 
 
+def portable(text):
+    """`text` with this machine's paths in a form any machine reads the same (#425 item 3): a library-done answer can
+    name the library's cached clone or a temporary tree, and the pre-release mark that carries it is committed (a public
+    branch.properties and DEPS.md). The cache directory becomes `<mmvu-cache>`, the temporary directory `<tmp>`, the
+    home directory `~`; slashes are `/`."""
+    text = str(text)
+    roots = []
+    for p_, word in ((cache_dir(), "<mmvu-cache>"), (pathlib.Path(tempfile.gettempdir()), "<tmp>"),
+                     (pathlib.Path.home(), "~")):
+        for q in {p_, p_.resolve()}:
+            roots += [(str(q), word), (q.as_posix(), word)]
+    for frm, word in sorted({r for r in roots if len(r[0]) > 1}, key=lambda r: -len(r[0])):
+        # the root where a path starts with it (not a longer name: /tmp is not /tmpx), the rest of that path with `/`
+        text = re.sub(r"(?<![\w.~<>-])" + re.escape(frm) + r"(?![\w.-])([^\s;,()'\"`]*)",
+                      lambda m, w=word: w + m.group(1).replace("\\", "/"), text)
+    return text
+
+
 def library_clone(repo):
     """A bare clone of `repo` under <cache>/git/ ($MMVU_CACHE_DIR, default ~/.mmvu/cache), fetched each call from the
     URL as it is now (a cached clone's origin is re-pointed when the URL changed): the library's history and tags,
@@ -1029,21 +1047,21 @@ def resolve(repo, target, checkouts, lookups=None, dry_run=False, pins=None, all
                 elif not done and pre[0]:
                     # a dependent's pre-release may pin the library's pre-release; DEPS.md marks it, and the dependent's
                     # version is not done until the library's is (it publishes only with that library release published)
-                    row["prerelease"] = was if pre[1] is None else f"{pre[1]}; its {target} is not done: {why}"
-                    row["library"] = f"{target} NOT done, pre-release pinned: {pre[1] or was}"
+                    row["prerelease"] = portable(was if pre[1] is None else f"{pre[1]}; its {target} is not done: {why}")
+                    row["library"] = portable(f"{target} NOT done, pre-release pinned: {pre[1] or was}")
                 elif not done:
                     row.update({"refused": f"{spec['repo']}'s {target} target is not done: {why}", "source": spec["repo"]})
                     refused.append(f"{ga} ({row['refused']})")
                     rows.append(row)
                     continue
                 else:
-                    row["library"] = "; ".join([f"{target} done: {why}"] + notes)
+                    row["library"] = portable("; ".join([f"{target} done: {why}"] + notes))
             if spec["repo"] not in checkouts and pin and pin[0] == ver and pin[1]:
                 # pinned by an earlier `resolve --port-release`, and nothing this run names the sibling: keep the pin
                 row.update({"to": ver, "pin": pin[1], "source": f"{spec['repo']}: kept the earlier --port-release pin"})
                 if (prereleases or {}).get(ga):
                     # a kept pin keeps what it was: a library pre-release whose version was not done when it was pinned
-                    row["prerelease"] = prereleases[ga]
+                    row["prerelease"] = portable(prereleases[ga])
                 if not dry_run:
                     # the pin alone serves CI (the version's workflow pins it); put the jar into this machine's
                     # mavenLocal too, so a fresh checkout's compile resolves the substitute -- a sha256-checked download
@@ -2006,6 +2024,22 @@ def self_check():
         lib_row = [r for r in rows if r["module"] == "lib"][0]
         expect(stop is None and lib_row.get("prerelease") == mark and not lib_row.get("refused"),
                f"the same pre-release re-named when the API cannot be read: kept with its mark: {stop} {lib_row}")
+        # #425 item 3: a library-done answer naming the cached clone or a temporary tree is committed in the pre-release
+        # mark (branch.properties, DEPS.md): written in a portable form, no path of this machine
+        cache_why = (f"GATES.md at {cache_dir() / 'git' / 'owner__lib'} has no green Gate C (tree "
+                     f"{pathlib.Path(tempfile.gettempdir()) / 'tmpx' / 'tree'})")
+        lk_z = dict(lk_p, port=lk["port"], library_done=lambda r, co, t: (False, cache_why, []),
+                    prerelease=lambda r, co, t: (True, f"{co} is a pre-release with green gates"))
+        rows, stop = resolve(repo, "1.21.4", {"owner/lib": "x"}, lk_z, pins={"com.example:lib": pin_x})
+        for r_ in rows:
+            if r_["module"] == "lib":
+                r_.setdefault("pin", pin_x[1])          # the fake port lookup pins nothing; the release's pin, as a real one
+        write(repo, "1.21.4", rows, stop)
+        txt = props_file(repo, "1.21.4").read_text(encoding="utf-8") + (repo / ".port/1.21.4/DEPS.md").read_text(encoding="utf-8")
+        local = [x for x in (str(cache_dir()), cache_dir().as_posix(), str(pathlib.Path(tempfile.gettempdir()) / "tmpx"),
+                             (pathlib.Path(tempfile.gettempdir()) / "tmpx").as_posix()) if x in txt]
+        expect(stop is None and PRERELEASE_KEY in txt and not local and "<mmvu-cache>/git/owner__lib" in txt
+               and "<tmp>/tmpx/tree" in txt, f"the pre-release mark names no path of this machine: {stop} {local} {txt[-900:]}")
         for why_, pins_, pre_x, co_ in (("a full Release", {"com.example:lib": pin_x}, {"com.example:lib": mark}, "x"),
                                         ("another tag", {"com.example:lib": pin_x}, {"com.example:lib": mark}, "y"),
                                         ("never marked", {"com.example:lib": pin_x}, {}, "x")):
