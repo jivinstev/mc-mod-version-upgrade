@@ -548,9 +548,14 @@ def build_queue(frozen, cfg, forks, date):
             while it releases, and the close names the hand re-pin otherwise)."""
             return (lb, v) in release_of and (v == base or forks[lb]["kind"] != "single")
 
+        def outside_at(v):
+            """A library released outside this round, newer than v pins (init's outside_repins): v re-pins to it,
+            unless this round releases that library at v (its own re-pin then)."""
+            return [x for x in (F.get("outside_repins") or {}).get(v, []) if not rel_at(x["library"], v)]
+
         def other_work(v):
             return (authors_up or (lowest_fix is not None and rank[v] >= lowest_fix) or bool(bumps.get(v))
-                    or any(rel_at(lb, v) for lb in libs))
+                    or any(rel_at(lb, v) for lb in libs) or bool(outside_at(v)))
 
         def work(v):
             return other_work(v) or v in sync_v or v in rec_v or v in adopt_v
@@ -633,9 +638,10 @@ def build_queue(frozen, cfg, forks, date):
                                                        "decisions_file": authors_up and bool(casc.get("decisions")),
                                                        **pmp})
             rel = [lb for lb in libs if rel_at(lb, v)]
-            if rel or bumps.get(v):
+            if rel or bumps.get(v) or outside_at(v):
                 addv("repin", deps=[release_of[(lb, v)] for lb in rel],
-                     extra={"bumps": bumps.get(v, []), "libraries": rel, **arp})
+                     extra={"bumps": bumps.get(v, []), "libraries": rel, **arp,
+                            **({"outside": outside_at(v)} if outside_at(v) else {})})
             # the version directly below works this round: its merge comes up again before anything of v is pushed (a
             # version the round skips is untouched, so v's merge-up from it is final)
             below_works = prev_seg in merge_of and prev_seg == prev
@@ -941,6 +947,48 @@ def origin_mismatch(d, slug):
     return None
 
 
+def outside_repins(d, versions, libraries, releases=None):
+    """#425 item 1: each version branch whose library has a newer release of that version than the branch pins -- a
+    library released in a SEPARATE round, after this round's plan was frozen, so no plan row re-pins it and every
+    version's review would grade the old pin not-ok. Read at init: each version's pins at origin
+    (.port/<v>/branch.properties, port_jar.<g:a> URLs), each pinned library's releases (`releases(slug)`, default the
+    GitHub API; drafts never), of the same mod (the pinned tag's name before its version) and Minecraft version, the
+    newest published. -> ({version: [{"library", "tag", "pinned"}]}, a warning or None). A library this round releases
+    at that version is the round's own re-pin (build_queue drops it from these). Fails soft: nothing read, nothing
+    queued, said."""
+    if not libraries or not versions:
+        return {}, None
+    fb = mod("fb")
+    releases = releases or (lambda slug: gh(f"repos/{slug}/releases?per_page=100") or [])
+    rn = lambda t: int((re.search(r"-r(\d+)$", t) or [0, 1])[1])
+    got, cache = {}, {}
+    try:
+        for v in versions:
+            text = git(d, "show", f"origin/neoforge-{v}:{fb.REC}/{v}/{fb.BRANCH_PROPS}").stdout
+            pinned = {}
+            for k, val in sorted(fb.parse_props(text).items()):
+                m = fb.PIN_URL.match((val.split() or [""])[0]) if k.startswith("port_jar.") else None
+                if m and m.group(1) in libraries:
+                    pinned.setdefault(m.group(1), m.group(2))
+            for lb, tag in sorted(pinned.items()):
+                if lb not in cache:
+                    cache[lb] = [r for r in releases(lb) if not r.get("draft")]
+                name = re.sub(r"-[0-9][^/]*$", "", tag)            # the mod's name in its tags (lib-1.0-mc1.21.4: lib)
+                rx = re.compile(re.escape(name) + r"-[0-9].*" + TAG_RE.format(v=re.escape(v)))
+                rels = [r for r in cache[lb] if rx.fullmatch(r.get("tag_name", ""))]
+                if not rels:
+                    continue
+                key = lambda r: (r.get("published_at") or r.get("created_at") or "", rn(r["tag_name"]))
+                newest = max(rels, key=key)
+                was = next((r for r in rels if r["tag_name"] == tag), None)
+                if newest["tag_name"] != tag and (was is None or key(newest) > key(was)):
+                    got.setdefault(v, []).append({"library": lb, "tag": newest["tag_name"], "pinned": tag})
+    except Exception as e:                       # noqa: BLE001 -- said; no outside re-pin is queued
+        return {}, f"the library releases could not be read ({type(e).__name__}: {str(e)[:200]}): no re-pin to a " \
+                   "library released outside this round is queued; re-pin by hand if one was"
+    return got, None
+
+
 def shared_of(d, versions, slug):
     """The fork's shared-library status for the round (fork-branches.py sync-shared --check, read-only: no checkout is
     touched): per version what sync-shared would change, the hand-edited copies whose library copy moved (an agent
@@ -1153,6 +1201,11 @@ def cmd_init(a):
             if forks[slug]["lowest_check"].get("error"):
                 print(f"round: {slug}: WARNING: the lowest check failed ({forks[slug]['lowest_check']['error']}): the "
                       "fixes stay where the plan put them")
+        outside, why = outside_repins(d, forks[slug]["versions"], cf.get("depends_on") or [])
+        if outside:              # only a fork with one has the key: every other fork's state is as before
+            forks[slug]["outside_repins"] = outside
+        if why:
+            print(f"round: {slug}: WARNING: {why}")
         forks[slug]["shared"], forks[slug]["harvest"], why = shared_of(d, forks[slug]["versions"], slug)
         if why:
             print(f"round: {slug}: WARNING: the shared-library check failed ({why}): no sync, reconcile or adopt item "
@@ -2986,6 +3039,11 @@ def t_repin(st, it, log):
         sh(st, it, [sys.executable, TOOLS / "layer-deps.py", "resolve", "--repo", d, "--target", v,
                     "--port-release", f"{lb}@{tag}"], log)
         pins.append(f"{lb}@{tag}")
+    for x in it["extra"].get("outside", []):
+        # a library released in a separate round (init's outside_repins): its newest release of v, as the round's own
+        sh(st, it, [sys.executable, TOOLS / "layer-deps.py", "resolve", "--repo", d, "--target", v,
+                    "--port-release", f"{x['library']}@{x['tag']}"], log)
+        pins.append(f"{x['library']}@{x['tag']}")
     fb = mod("fb")
     props = fb.parse_props(fb.read_file(pathlib.Path(d) / fb.REC / v / fb.BRANCH_PROPS))
     released = {pin.split("@", 1)[0] for pin in pins}
@@ -8818,6 +8876,56 @@ def self_check_rung_on(expect):
            f"#365: the rung's version re-pins (rung-off.py on), then is reviewed, gated and released; 26.2 untouched: {q}")
 
 
+def self_check_outside_repin(expect):
+    """#425 item 1: a library released in a SEPARATE round, newer than a version branch pins (init's outside_repins),
+    gives that version a re-pin step like a release of this round, then its review, gates, PR, CI, merge and release;
+    a library this round releases at that version is its own re-pin instead; no other version gets work from it."""
+    with tempfile.TemporaryDirectory() as t:
+        d = pathlib.Path(t)
+        git(d, "init", "-q")
+        git(d, "config", "user.email", "a@b"); git(d, "config", "user.name", "a")
+        for v, tag in (("26.2", "lib-1.0-mc26.2"), ("26.3", "lib-1.0-mc26.3")):
+            (d / f".port/{v}").mkdir(parents=True)
+            (d / f".port/{v}/branch.properties").write_text(
+                f"port_jar.com.example\\:lib=https://github.com/o/lib/releases/download/{tag}/lib.jar {'a' * 64}\n",
+                encoding="utf-8")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "pins")
+        for v in ("26.2", "26.3"):
+            git(d, "update-ref", f"refs/remotes/origin/neoforge-{v}", "HEAD")
+        rels = [{"tag_name": "lib-1.0-mc26.2", "published_at": "2026-12-01T00:00:00Z"},
+                {"tag_name": "lib-1.0-mc26.3", "published_at": "2026-12-01T00:00:00Z"},
+                {"tag_name": "lib-1.1-mc26.3", "published_at": "2026-12-08T00:00:00Z", "prerelease": True},
+                {"tag_name": "lib-1.1-mc26.3-r2", "published_at": "2026-12-09T00:00:00Z", "prerelease": True},
+                {"tag_name": "lib-2.0-mc26.3", "published_at": "2026-12-10T00:00:00Z", "draft": True},
+                {"tag_name": "libextra-9.0-mc26.3", "published_at": "2026-12-11T00:00:00Z", "prerelease": True}]
+        got, why = outside_repins(str(d), ["26.2", "26.3"], ["o/lib"], releases=lambda slug: rels)
+        expect(why is None and got == {"26.3": [{"library": "o/lib", "tag": "lib-1.1-mc26.3-r2", "pinned": "lib-1.0-mc26.3"}]},
+               f"outside_repins: the newest release of that mod and version, drafts and other mods not: {got} {why}")
+        expect(outside_repins(str(d), ["26.3"], ["o/other"], releases=lambda slug: rels) == ({}, None),
+               "outside_repins: a library the version does not pin: nothing")
+        bad = lambda slug: (_ for _ in ()).throw(OSError("HTTP 403"))
+        got_b, why_b = outside_repins(str(d), ["26.3"], ["o/lib"], releases=bad)
+        expect(got_b == {} and "could not be read" in (why_b or ""), f"outside_repins fails soft, said: {why_b}")
+    fz = {"schema": 1, "issue": 1, "repo": "o/dep", "grades": [], "decisions": [],
+          "forks": [{"repo": "o/dep", "head": "neoforge-1.21.8", "take_authors": False, "head_cascade": False,
+                     "selected": [], "fixes": [], "cascade": {"range": "neoforge-1.21.8..26.3", "decisions": []},
+                     "dep_bumps": []}]}
+    out_ = {"26.3": [{"library": "o/lib", "tag": "lib-1.1-mc26.3-r2", "pinned": "lib-1.0-mc26.3"}]}
+    F = {"o/dep": {"dir": ".", "name": "dep", "kind": "branches", "head": "neoforge-1.21.8", "base": "1.21.8",
+                   "versions": ["26.2", "26.3"], "outside_repins": out_}}
+    q = build_queue(fz, {"forks": [{"repo": "o/dep", "depends_on": ["o/lib"]}]}, F, "2026-12-14")
+    at = lambda v: [x["step"] for x in q if x["version"] == v]
+    rp = next((x for x in q if x["step"] == "repin"), {})
+    s3 = at("26.3")
+    expect(rp.get("version") == "26.3" and rp["extra"].get("outside") == out_["26.3"] and rp["extra"]["libraries"] == []
+           and all(s_ in s3 for s_ in ("mergeup", "repin", "review", "gates", "pr", "ci", "merge", "release"))
+           and s3.index("repin") < s3.index("gates") and not at("26.2"),
+           f"#425 item 1: the version re-pins to the outside release, then is reviewed, gated and released: {q}")
+    F0 = json.loads(json.dumps(F)); F0["o/dep"].pop("outside_repins")
+    expect(not build_queue(fz, {"forks": [{"repo": "o/dep", "depends_on": ["o/lib"]}]}, F0, "2026-12-14")[:-1],
+           "control: no outside release, no work (only the close)")
+
+
 def self_check_bump(expect):
     """An OWNED fork's release bump (weekly-plan.py install --release-bump): the queue puts `bump` between setup and the
     authors' take only when the fork has one; the step needs merge-fork-prs and the fork's automerge; on a local origin
@@ -9781,6 +9889,7 @@ def self_check():
     self_check_mod_records(expect)
     self_check_review(expect)
     self_check_rung_on(expect)
+    self_check_outside_repin(expect)
     # a version branch's gate run fixes nothing (weekly round 2026-10-21: a gate re-run with the default budget started
     # the file loop and rewrote unrelated files); the single-version route's commands (sv_gate_cmds) are not this one
     gc_ = [str(x) for x in gate_run_cmd("co", "1.21.4", "measure", "frozen.json", "--allow-undone-library")]
@@ -11498,6 +11607,22 @@ def self_check():
             expect(dirty_at_ci == [""] and "Re-pin o/lib@lib-1.0-mc1.21.4-r2 at 1.21.4" in
                    git(rp_, "log", "-1", "--format=%s").stdout,
                    f"the re-pin is committed before ci --run reads branch.properties (weekly round 2026-10-27): {dirty_at_ci}")
+            # #425 item 1: a library released in a separate round (init's outside_repins): the version re-pins to that
+            # release by the same resolve, ci --run and commit
+            def sh_out_(st_, it_, cmd, log, **k_):
+                if "--port-release" in [str(c) for c in cmd]:
+                    pin_("lib-1.0-mc1.21.4-r3")
+                return rec_out("")(st_, it_, cmd, log, **k_)
+            sh = sh_out_
+            seen_cmds.clear()
+            rpo = {"fork": "o/dep", "version": "1.21.4", "extra": {"libraries": [], "bumps": [], "outside": [
+                {"library": "o/lib", "tag": "lib-1.0-mc1.21.4-r3", "pinned": "lib-1.0-mc1.21.4-r2"}]}}
+            note, r_ = t_repin(_St5(), rpo, log_)
+            ran_ = [" ".join(map(str, c)) for c in seen_cmds]
+            expect(r_["pins"] == ["o/lib@lib-1.0-mc1.21.4-r3"] and any("--port-release o/lib@lib-1.0-mc1.21.4-r3" in c for c in ran_)
+                   and any(" ci " in f" {c} " and "--run" in c for c in ran_)
+                   and "Re-pin o/lib@lib-1.0-mc1.21.4-r3 at 1.21.4" in git(rp_, "log", "-1", "--format=%s").stdout,
+                   f"#425 item 1: the outside release re-pinned, its workflows rendered, committed: {note} {ran_}")
             # the fork's after_repin commands: run in the checkout after the re-pin, before its commit (their output is
             # in that commit), in order; a failing one stops the re-pin naming it. A version branch of several mods:
             # ci renders each mod's workflow, no root mod_id needed

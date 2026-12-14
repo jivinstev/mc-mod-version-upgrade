@@ -514,7 +514,13 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   whose ladder stops at that version; the weekly round never passes it. A version gets items only when it has work this round -- the head cascade of the authors' code the
   plan takes, a selected fix at or below it, a library release of this round to re-pin to, a ticked dependency bump
   at it, or this repository's shared library moved past it (below) -- so a plan that selects nothing, on forks already
-  on the current shared library, builds nothing but the close. It refuses a clone whose origin is not that fork. A
+  on the current shared library, builds nothing but the close. A version branch whose library (`depends_on`) has a
+  newer release of that version than the branch pins at origin -- the library released in a SEPARATE round, after the
+  plan froze -- gets a re-pin step too, read at `init` from the library's GitHub releases (that mod, that Minecraft
+  version, the newest published, drafts never): `layer-deps.py resolve --port-release <lib>@<tag>`, `fork-branches.py ci
+  --target V --run` at the round's kit, the fork's `after_repin` commands, one commit, then the version's review,
+  gates and release as any re-pin. A library this round releases at that version is re-pinned to this round's release
+  instead; releases that cannot be read are a warning at `init` and no such step. It refuses a clone whose origin is not that fork. A
   version-branch dependent's version BRANCH (not its head) that depends on a single-version library is never re-pinned
   by the driver (`layer-deps.py resolve --port-release` takes only a version branch's release): `init` refuses the set
   only when the library releases this round AND that branch's Port CI workflow pins it; otherwise the queue is built and
