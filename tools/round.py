@@ -5745,7 +5745,10 @@ def no_agent_work(st, it):
 def skip_idle_head(st, it):
     """After a head's re-pin was skipped: when the head's work branch holds nothing beyond origin's head (no authors'
     code, fix or bump this round), its gates, review, PR, release and records are skipped too -- one full gate run and
-    the review jobs on an unchanged branch otherwise (review 2026-10-30). -> the ids skipped."""
+    the review jobs on an unchanged branch otherwise (review 2026-10-30). -> the ids skipped. Any other skipped item --
+    a round-level one with no fork, such as the promotion review when no release was cut -- skips nothing else."""
+    if it.get("step") != "repin-head" or not it.get("fork"):
+        return []
     F = st.fork(it["fork"])
     try:
         br = st.item(f"{F['name']}@{it['version']}:setup")["extra"]["branch"]
@@ -10260,11 +10263,17 @@ def self_check():
             items = [{"id": f"idle@1.21.1:{s_}", "fork": "o/idle", "version": "1.21.1", "step": s_, "status": "pending",
                       "extra": {"branch": "keep-current/2026-10-30"} if s_ == "setup" else {}, "result": {}}
                      for s_ in ("setup", "repin-head", "gates", "review", "pr", "release")]
-            def fork(self, _):
-                return {"dir": str(ih / "w"), "head": "neoforge-1.21.1", "name": "idle"}
+            def fork(self, slug):       # as State.fork: a slug not in the round is a KeyError
+                return {"o/idle": {"dir": str(ih / "w"), "head": "neoforge-1.21.1", "name": "idle"}}[slug]
             def item(self, i_):
                 return next(x for x in self.items if x["id"] == i_)
         sh_ = _StH()
+        # a round-level item (no fork, no version) skipped with nothing to do -- the promotion review when no release
+        # was cut -- is not a head's re-pin: nothing else is skipped, and the drive does not crash on its empty fork
+        rr_ = {"id": "round:review", "fork": "", "version": "", "step": "promote-review", "status": "skipped",
+               "extra": {}, "result": {}}
+        expect(skip_idle_head(sh_, rr_) == [] and all(x["status"] == "pending" for x in sh_.items),
+               "a round-level item skipped (the promotion review) skips nothing else and needs no fork")
         skipped_ = skip_idle_head(sh_, sh_.item("idle@1.21.1:repin-head"))
         expect(sorted(skipped_) == ["idle@1.21.1:gates", "idle@1.21.1:pr", "idle@1.21.1:release", "idle@1.21.1:review"]
                and sh_.item("idle@1.21.1:release")["result"].get("skipped"),
