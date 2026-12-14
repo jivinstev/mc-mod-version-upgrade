@@ -1779,18 +1779,25 @@ def branch_owned(repo, *refs):
     return set(BRANCH_OWNED) | {path for r in refs if r for _n, path in fk.port_ci_workflows(repo, r)}
 
 
-def generated_paths(repo, ref, t):
-    """#368: the paths version t declares generated at commit `ref` (.port/<t>/GENERATED.json, else .port/GENERATED.json:
-    fork-port.py generated_spec's file): a merge keeps t's own copy of them and the cascade then remakes them, so two
-    versions' builds of the same store never conflict. A missing or malformed file declares nothing (the regeneration
-    step reports a malformed one)."""
-    for f in (f"{REC}/{t}/GENERATED.json", f"{REC}/GENERATED.json"):
-        text = blob_at(repo, ref, f)
+def generated_paths(repo, ref, t, merge="own", parent_ref=None):
+    """#368: the paths version t declares generated (.port/<t>/GENERATED.json, else .port/GENERATED.json: fork-port.py
+    generated_spec's file) whose entry's "merge" is `merge`. "own" (the default) keeps t's own copy for the merge;
+    "parent" takes the merged-in copy (a store whose ENTRIES come from the shared code and whose compiled form is the
+    version's: the regenerate step then remakes it with t's build from the parent's entries, so entries the parent
+    added are not lost to t's older copy). Either way the cascade then remakes them, so two versions' builds of the
+    same store never conflict. t's own .port/<t>/GENERATED.json is read at `ref`; the shared one at `parent_ref` when
+    given (the declaration the merge brings, which the regenerate step reads after it), else at `ref`. A missing or
+    malformed file declares nothing (the regeneration step reports a malformed one)."""
+    for f, at in ((f"{REC}/{t}/GENERATED.json", ref), (f"{REC}/GENERATED.json", parent_ref or ref)):
+        text = blob_at(repo, at, f)
+        if text is None and at != ref and f == f"{REC}/GENERATED.json":
+            text = blob_at(repo, ref, f)
         if text is None:
             continue
         try:
             ents = json.loads(text).get("generated") or []
-            return [p.replace("\\", "/") for e in ents for p in (e.get("paths") or []) if isinstance(p, str) and p.strip()]
+            return [p.replace("\\", "/") for e in ents if (e.get("merge") or "own") == merge
+                    for p in (e.get("paths") or []) if isinstance(p, str) and p.strip()]
         except (ValueError, AttributeError):
             return []
     return []
@@ -2419,8 +2426,17 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
         resolved.add(f)
         notes.append(f"{f}: " + ("the known-issues ledger" if LEDGER_PATH.match(f) else "the weekly plan's")
                      + f" stays on the head branch, not carried to {t}")
-    gen = generated_paths(repo, pre, t)       # #368: remade after the merge (fork-port.py regenerate_generated)
-    for f in sorted(x for x in changed if x not in resolved and any(x == g_ or x.startswith(g_.rstrip("/") + "/") for g_ in gen)):
+    under = lambda x, gs: any(x == g_ or x.startswith(g_.rstrip("/") + "/") for g_ in gs)
+    # #368: remade after the merge (fork-port.py regenerate_generated); "merge": "parent" takes the merged-in copy first
+    for f in sorted(x for x in changed if x not in resolved and under(x, generated_paths(repo, pre, t, "parent", parent_ref))):
+        if blob_at(repo, parent_ref, f) is not None:
+            git(work, "checkout", parent_ref, "--", f)
+        else:
+            git(work, "rm", "-q", "-f", "--", f)
+        resolved.add(f)
+        notes.append(f"{f}: {parent_name}'s taken for the merge, then remade with {t}'s build (.port/GENERATED.json, merge parent)")
+    gen = generated_paths(repo, pre, t, "own", parent_ref)
+    for f in sorted(x for x in changed if x not in resolved and under(x, gen)):
         if blob_at(repo, pre, f) is not None:
             git(work, "checkout", pre, "--", f)
         else:
@@ -3547,6 +3563,16 @@ def cascade(repo, spec, gates="ab", dry_run=False, say=print, runner=None, mode=
             if work is None:
                 rows.append((t, "STOPPED", why)); break
             say(f"fork-branches: cascade: {t}: {what}: gating it now")
+            # #368: the merge may have stopped before its remake (a red regenerate, a hand-diff stop), and a
+            # "merge": "parent" path then still holds the parent's build output: remake before gating (a no-op when
+            # current)
+            _c, _commit, rwhy = fp().regenerate_generated(work, t, TRAILER, say=lambda x: say(f"fork-branches: cascade: {t}: {x}"))
+            if rwhy:
+                drop_ab_green(repo, t)
+                rows.append((t, "merged earlier, RED (regenerate)", rwhy))
+                say(f"fork-branches: cascade STOPPED at {t}: the generated files (.port/GENERATED.json) could not be "
+                    f"remade: {rwhy} -- fix it on {branch_name(t)}, commit, then cascade {t}..{to}")
+                break
             rc = runner(work, t, gates, say)          # the record stays until this run is green
             if rc not in (0, 17, UNDONE_EXIT):
                 drop_ab_green(repo, t)
@@ -5980,8 +6006,52 @@ def _check_regenerate(expect):
                    and git(r, "show", f"neoforge-{vs[0]}:gen/store.txt").stdout.strip() == "made from v = 3"
                    and vs[1] in ungated(r),
                    f"a regeneration that fails stops the cascade red there, the merge recorded ungated: {out[-500:]}")
+            # the fix lands; the re-run gates the earlier merge -- and remakes first, or it gates the stale store
+            red.discard(vs[1])
+            rc, out = _quiet(cascade, r, "port..1.21.5", "ab", runner=lambda w_, t_, g_, s_=print: 0)
+            got = {v: git(r, "show", f"neoforge-{v}:gen/store.txt").stdout.strip() for v in vs}
+            expect(rc == 0 and all(s_ == "made from v = 3" for s_ in got.values()) and vs[1] not in ungated(r)
+                   and "gating it now" in out,
+                   f"a re-run that gates an earlier merge remakes its generated files first: {got} {out[-500:]}")
         finally:
             m.regenerate_generated = real
+
+
+def _check_regenerate_parent(expect):
+    """KI-51 (a fork's): a store whose ENTRIES come from the shared code and whose compiled form is each version's,
+    declared "merge": "parent". The head adds an entry; each hop takes the merged-in store and remakes it with its own
+    build, so the new entry reaches every version, compiled by that version. With the default ("own") the version
+    keeps its older entries and a remake that only recompiles them never sees the new one."""
+    for mode, want_entries in (("parent", "entries: a b"), ("own", "entries: a")):
+        with tempfile.TemporaryDirectory() as d:
+            r, g, _run = _migrated_fixture(d)
+            vs = [b[len("neoforge-"):] for b in git(r, "for-each-ref", "--format=%(refname:short)", "refs/heads/neoforge-*")
+                  .stdout.split() if b in ("neoforge-1.21.3", "neoforge-1.21.4", "neoforge-1.21.5")]
+            spec = json.dumps({"generated": [{"paths": ["gen/"], "gradle": ["recompileStore"], "merge": mode}]}) + "\n"
+            for v in vs:
+                w, _w = worktree_for(r, v)
+                (w / ".port").mkdir(exist_ok=True)
+                (w / ".port/GENERATED.json").write_text(spec, encoding="utf-8")
+                (w / "gen").mkdir(exist_ok=True)
+                (w / "gen/store.txt").write_text(f"entries: a\nby: {v}\n", encoding="utf-8")
+                git(w, "add", "-A", check=True); git(w, "commit", "-qm", "the generated store", check=True)
+            _authors(r, g, {".port/GENERATED.json": spec, "gen/store.txt": "entries: a b\nby: head\n"}, "a new entry")
+
+            def fake(w_, tasks, log_):      # recompiles what the store holds: keeps its entries, compiled by this version
+                t_ = next(x for x in vs if pathlib.Path(worktree_for(r, x)[0]).resolve() == pathlib.Path(w_).resolve())
+                f = pathlib.Path(w_) / "gen/store.txt"
+                f.write_text(f.read_text(encoding="utf-8").splitlines()[0] + f"\nby: {t_}\n", encoding="utf-8")
+                return 0
+            m = fp()
+            real = m.regenerate_generated
+            m.regenerate_generated = lambda *a_, **k_: real(*a_, **dict(k_, runner=fake, pins=False))
+            try:
+                rc, out = _quiet(cascade, r, "port..1.21.5", "none")
+                got = {v: git(r, "show", f"neoforge-{v}:gen/store.txt").stdout.strip() for v in vs}
+                expect(rc == 0 and vs and all(s_ == f"{want_entries}\nby: {v}" for v, s_ in got.items()),
+                       f"merge {mode}: each version's store is {want_entries!r}, compiled by that version: {got} {out[-400:]}")
+            finally:
+                m.regenerate_generated = real
 
 
 def _check_ungated_rerun(expect):
@@ -8890,6 +8960,7 @@ def self_check():
         _check_prerelease_pin(expect)
         _check_ungated_rerun(expect)
         _check_regenerate(expect)
+        _check_regenerate_parent(expect)
         _check_ab_reuse(expect)
         _check_check_done_rows(expect)
         _check_ci_check(expect)
