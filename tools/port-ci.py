@@ -3170,7 +3170,7 @@ def apt_sources_check():
             for f in ("ubuntu.sources", "microsoft-prod.list", "azure-cli.sources"):
                 (sl / f).write_text("x\n", encoding="utf-8")
             cmd = APT_OFF[:-len(" && ")].replace("sudo ", "").replace("/etc/apt/sources.list.d", str(sl))
-            subprocess.run(["sh", "-c", cmd], check=False, capture_output=True)
+            subprocess.run([_load_tool("gitbash", "gitbash.py").BASH, "-c", cmd], check=False, capture_output=True)
             got = sorted(p_.name for p_ in sl.iterdir())
             ok &= want("apt sources: Ubuntu's kept, the others turned off", got == [
                 "azure-cli.sources.off", "microsoft-prod.list.off", "ubuntu.sources"], "", got)
