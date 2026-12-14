@@ -2234,6 +2234,17 @@ def ff_local(d, branch):
             git(d, "merge-base", "--is-ancestor", f"origin/{branch}", f"refs/heads/{branch}", check=True)
 
 
+def push_error(r):
+    """Why a `git push` was refused, in one line: its first line and every line the remote or git marks as the reason
+    (`!` refs, `error:`, `hint:`, with or without the `remote: ` prefix), in order and once each, then the last line.
+    Never only the tail: a cut to the last characters hid why a push was refused (#424)."""
+    lines = [x.strip() for x in (r.stderr or r.stdout or "").splitlines() if x.strip()]
+    if not lines:
+        return f"exit {r.returncode}"
+    keep = [lines[0]] + [x for x in lines[1:] if re.match(r"^(?:remote:\s*)?(?:!|error:|hint:)", x)] + [lines[-1]]
+    return " | ".join(dict.fromkeys(keep))
+
+
 def push_ahead(d, branch):
     """Push `branch` when it holds commits origin's lacks -- whether this run made them or an interrupted one did. When
     origin moved only by the driver's saved round state (ROUND_STATE_PATH, #357), the local commits are put on top of
@@ -2243,7 +2254,7 @@ def push_ahead(d, branch):
     if git(d, "rev-list", f"origin/{branch}..refs/heads/{branch}").stdout.strip():
         r = git(d, "push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
         if r.returncode:
-            raise StepError(f"push {branch}: {(r.stderr or r.stdout).strip()[-300:]}")
+            raise StepError(f"push {branch}: {push_error(r)}")
         return True
     return False
 
@@ -2631,7 +2642,7 @@ def t_bump(st, it, log):
                 raise StepError(f"setting {said} changed nothing")
             r = git(wt, "push", "-q", "origin", f"{sha}:refs/heads/{work}")
             if r.returncode:
-                raise StepError(f"push {work}: {(r.stderr or r.stdout).strip()[-300:]}")
+                raise StepError(f"push {work}: {push_error(r)}")
         finally:
             git(d, "worktree", "remove", "--force", str(wt))
         n = gh(f"repos/{slug}/pulls", "POST", {
@@ -4255,7 +4266,7 @@ def t_pr(st, it, log):
              or (p.get("merged_at") and (p.get("head") or {}).get("sha") == sha)]
     r = git(d, "push", "-q", "origin", f"{local}:refs/heads/{work}")
     if r.returncode:
-        raise StepError(f"push {local} -> {work}: {(r.stderr or r.stdout).strip()[-300:]}")
+        raise StepError(f"push {local} -> {work}: {push_error(r)}")
     if open_:
         n = open_[0]["number"]
     else:
@@ -4960,7 +4971,7 @@ def fold_strays(F, d):
                                              f"{F['head']} (keep-current round)", check=True)
             r = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
             if r.returncode:
-                raise StepError(f"push {br} (the stray ledger removed): {(r.stderr or r.stdout).strip()[-300:]}")
+                raise StepError(f"push {br} (the stray ledger removed): {push_error(r)}")
             removed.append(br)
         finally:
             git(d, "worktree", "remove", "--force", str(tmp / "wt"))
@@ -5185,7 +5196,7 @@ def send_upstream(st, it, F, log):
                 continue
             p_ = git(tmp / "wt", "push", "-q", "origin", f"HEAD:refs/heads/{br}")
             if p_.returncode:
-                out.append(f"- {full[:10]} {subj} ({v}): not pushed ({(p_.stderr or p_.stdout).strip()[-160:]})")
+                out.append(f"- {full[:10]} {subj} ({v}): not pushed ({push_error(p_)})")
                 continue
             pr = gh(f"repos/{it['fork']}/pulls", "POST", {
                 "title": f"{subj} (from the keep-current round's fix at {v})", "head": br, "base": default,
@@ -9709,6 +9720,20 @@ def self_check():
         if not c:
             ok = False
             print("FAIL:", msg)
+
+    # #424: a refused push says why: its first line and every `!`/`error:`/`hint:` line the remote sent, however long
+    # the output, never only its last 300 characters
+    pe = push_error(subprocess.CompletedProcess([], 1, "", "To github.com:o/r.git\n"
+                                                "remote: error: GH013: Repository rule violations found for refs/heads/w.\n"
+                                                + "remote: - a long explanation line that goes on and on\n" * 30
+                                                + " ! [remote rejected] w -> w (push declined due to repository rule violations)\n"
+                                                "error: failed to push some refs to 'github.com:o/r.git'\n"
+                                                "hint: Updates were rejected because the remote contains work\n"))
+    expect(pe.startswith("To github.com:o/r.git") and "GH013" in pe and "! [remote rejected]" in pe
+           and "error: failed to push" in pe and "hint: Updates were rejected" in pe and "long explanation" not in pe,
+           f"#424: a refused push keeps its first line and the remote's reasons: {pe}")
+    expect(push_error(subprocess.CompletedProcess([], 128, "", "")) == "exit 128",
+           "#424: a push that said nothing reports its exit code")
 
     # #330: a gate run fork-port judged environmental (here: Gate B stopped at its time budget) blocks the step with
     # fork-port's reason and no fixer job; a code failure is a StepError (the fixer's) as before
