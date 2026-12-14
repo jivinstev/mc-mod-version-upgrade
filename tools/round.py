@@ -4693,11 +4693,13 @@ def t_ledger(st, it, log):
     # N5: what this step refused before and the owner retried it over: left as it is, never a stop again
     held, refusing = set(it.get("result", {}).get("refused_disproofs", [])), set()
     led_new = pathlib.Path(d) / ".port/KNOWN-ISSUES.json"
-    if not led_new.is_file() and any(fd.get("title") and "invalid" not in fd for x in st.items
+    per_mod = any((pathlib.Path(d) / ".port").glob("*/KNOWN-ISSUES.json"))
+    if not led_new.is_file() and not per_mod and any(fd.get("title") and "invalid" not in fd for x in st.items
                                      if x["fork"] == it["fork"] and x["status"] == "ok" and x["version"] in order
                                      for fd in x["result"].get("findings", [])):
         # the round's first finding on a fork with no ledger yet: the ledger is made (empty, known-issues.py's own
-        # format) and the finding filed in it, never refused for want of the file (#425)
+        # format) and the finding filed in it, never refused for want of the file (#425). Not on a multi-mod fork that
+        # keeps per-mod ledgers (.port/<mod>/KNOWN-ISSUES.json): a root ledger there is one nothing else reads
         mod("ki").write_ledger(led_new, mod("ki").empty())
     if (pathlib.Path(d) / ".port/KNOWN-ISSUES.json").is_file():
         # LOWEST FIRST's findings: open at the lower versions, `lowest` moved down -- before the fixed@ statuses
@@ -4929,8 +4931,9 @@ def t_ledger(st, it, log):
     else:
         lost = sum(len(x["result"].get("findings", [])) for x in st.items if x["fork"] == it["fork"] and x["status"] == "ok")
         if lost:
-            refused.append(f"{lost} finding(s) not ledgered: the fork has no .port/KNOWN-ISSUES.json; they are in the "
-                           "jobs' summaries")
+            refused.append(f"{lost} finding(s) not ledgered: the fork has no .port/KNOWN-ISSUES.json"
+                           + (" (it keeps per-mod ledgers, .port/<mod>/KNOWN-ISSUES.json, which this step does not file "
+                              "into)" if per_mod else "") + "; they are in the jobs' summaries")
     # a single-version fork with no known-issues ledger gets no README Ports block (nothing for it to link)
     if merged and not (F["kind"] == "single" and not (pathlib.Path(d) / ".port/KNOWN-ISSUES.json").is_file()):
         sh(st, it, [sys.executable, TOOLS / "known-issues.py", "render-ports", "--repo", d, "--head", F["head"],
@@ -11536,6 +11539,15 @@ def self_check():
                    and not any("not ledgered" in r for r in r_n.get("refused", []))
                    and git(ln, "ls-files", "--error-unmatch", ".port/KNOWN-ISSUES.json").returncode == 0,
                    f"#425: the first finding on a fork with no ledger makes it and is filed there: {note_n} {r_n} {rows_n}")
+            # ... but a multi-mod fork with per-mod ledgers gets no root ledger nothing would read: refused as before
+            (ln / ".port/examplemod").mkdir(parents=True)
+            git(ln, "rm", "-q", "--cached", ".port/KNOWN-ISSUES.json")
+            (ln / ".port/KNOWN-ISSUES.json").unlink()
+            mod("ki").write_ledger(ln / ".port/examplemod/KNOWN-ISSUES.json", mod("ki").empty())
+            git(ln, "add", "-A"); git(ln, "commit", "-qm", "per-mod ledger")
+            note_m, r_m = t_ledger(_StNone(), {"fork": "o/n", "version": "1.21.1", "extra": {}, "result": {}}, log_)
+            expect(not led_n.is_file() and any("per-mod ledgers" in r for r in r_m.get("refused", [])),
+                   f"#425: a fork with per-mod ledgers gets no root ledger: {note_m} {r_m}")
             # a version branch's disproval: closed at the backlog job's version only, the entry's other versions as they
             # were (open stays open)
             subprocess.run([sys.executable, str(TOOLS / "known-issues.py"), "add", "--repo", str(lr), "--id", "X-7",
