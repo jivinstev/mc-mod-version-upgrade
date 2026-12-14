@@ -5197,7 +5197,8 @@ def send_upstream(st, it, F, log):
     never pushed to) are listed for the close instead. Never a stop. -> [lines]."""
     d = F["dir"]
     fk = mod("fk")
-    owned = bool(fk.is_owned(d, f"origin/{F['head']}") or fk.is_owned(d))
+    owned = bool(fk.is_owned(d, f"origin/{F['head']}") or fk.is_owned(d)     # one config, or one per mod, all own_mod
+                 or fk.all_mods_owned(d, f"origin/{F['head']}") or fk.all_mods_owned(d))
     r = git(d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
     default = r.stdout.strip().split("/", 1)[1] if r.returncode == 0 and "/" in r.stdout else None
     out = []
@@ -9610,11 +9611,14 @@ def self_check_settings_state(expect):
 
         # option C: a round's fix that is not version-specific gets its own PR to an owned repository's default branch
         for kind_, v_, br in (("single", "1.21.1", "neoforge-1.21.1"), ("branches", "1.21.4", "neoforge-1.21.4")):
-            for owned in (True, False):
+            for owned in ("config", "per-mod", False):          # per-mod: a repository of several mods (#425 item 4)
                 name = f"up-{kind_}-{owned}"
                 files = {"Shared.java": "class Shared {}\n", "Ver.java": "class Ver { int v1; }\n"}
-                if owned:
+                if owned == "config":
                     files[".github/port-publish.json"] = '{"own_mod": true}\n'
+                elif owned:
+                    files[".github/port-publish-alpha.json"] = '{"own_mod": true}\n'
+                    files[".github/port-publish-beta.json"] = '{"own_mod": true}\n'
                 ur = repo(name, "main", files)
                 git(ur, "checkout", "-q", "-b", br, check=True)
                 (ur / "Ver.java").write_text("class Ver { int v2; }\n", encoding="utf-8")
