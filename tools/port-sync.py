@@ -23,7 +23,8 @@ WHAT IT DOES (a merge, never a rebase: the branch is shared, and its history is 
   2. merge them (that commit, never a newer tip) into the port branch, as "Merge <upstream> at <sha> into <port>". A conflict stops here with the files listed -- both sides edited the same
      lines, which is a person's call (or a model's, with --dry-run first to see the size);
   2a. a Port CI workflow the merge rolled back to an older kit than the port branch (or --base) had is restored to
-     that render and committed on its own (the authors' branch carrying an older render, #425);
+     that render and committed on its own (the authors' branch carrying an older render, #425); a merge a person
+     resolved and committed is guarded the same way by the re-run or --data-forms (HEAD a merge: its first parent);
   2b. put the merged data files in the checkout's version's forms (gradle.properties minecraft_version; the
      version-branch converters, tools/fork-port.py convert_data: 1.21.2 recipes, 26.2 entity predicates, 26.3 data,
      a stranded pre-1.21 layout) and commit what changed on its own, "data forms for <mc> after the authors' merge";
@@ -110,7 +111,8 @@ def sync(repo, port, upstream, dry=False, out=print, commit=None, base=None):
     if not rows:
         out(f"port-sync: {port} already has everything on {upstream}" + (f" up to {target[:12]}" if commit else ""))
         if not dry and git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == port:
-            data_forms(repo, out)          # a conflict its fixer resolved and committed: that merge's data, converted
+            merge_kit_guard(repo, [at[base]] if base else [], out)   # a conflict its fixer resolved and committed:
+            data_forms(repo, out)          # that merge's kit kept and its data converted
         return 0
     out(f"port-sync: {len(rows)} author commit(s) on {upstream}" + (f" up to {target[:12]}" if commit else "")
         + f" not on {port} ({stat or 'no file changes'}):")
@@ -191,6 +193,15 @@ def kit_guard(repo, keep_refs, out=print):
     return back
 
 
+def merge_kit_guard(repo, keep_refs, out=print):
+    """kit_guard for a merge a person (or a fixer) resolved and committed: when HEAD is a merge, a Port CI kit it rolled
+    back below its first parent (or `keep_refs`, the --base) is restored, as after a clean merge. -> kit_guard's list."""
+    if git(repo, "rev-parse", "--verify", "--quiet", "HEAD^2", check=False).returncode:
+        return []                        # not a merge: nothing merged to roll a kit back
+    first = git(repo, "rev-parse", "HEAD^1").strip()
+    return kit_guard(repo, [first] + list(keep_refs), out)
+
+
 def kit_check():
     """#425 item 8: a merge from the authors' branch whose port-ci.yml pins an older kit keeps the port branch's
     newer kit (restored and committed); a newer kit stays."""
@@ -221,6 +232,24 @@ def kit_check():
         G(fork, "commit", "-qam", "a merge that brought a newer kit")
         log = []
         ok &= kit_guard(fork, ["HEAD~1"], log.append) == [] and kit_of((fork / wf).read_text(encoding="utf-8")) == 120
+        # a merge that conflicted, resolved and committed by a fixer (the old kit taken): the re-run restores the kit
+        (up / wf).write_text("# port-ci-kit-v99\nuses: x/port-ci-kit-v99\n", encoding="utf-8")
+        (up / "A.java").write_text("a by the authors\n", encoding="utf-8"); G(up, "commit", "-qam", "authors, a conflict")
+        G(fork, "fetch", "-q", "origin")
+        conflicted = subprocess.run(["git", "-C", str(fork), "-c", "user.name=a", "-c", "user.email=a@a", "merge", "-q",
+                                     "origin/main"], capture_output=True).returncode != 0
+        (fork / "A.java").write_text("a ported, by the authors\n", encoding="utf-8")
+        (fork / wf).write_text("# port-ci-kit-v99\nuses: x/port-ci-kit-v99\n", encoding="utf-8")
+        G(fork, "add", "-A"); G(fork, "commit", "-qm", "the fixer's merge, the authors' older kit taken")
+        log = []
+        rc2 = sync(fork, "neoforge-1.21.8", "origin/main", out=log.append)
+        ok &= conflicted and rc2 == 0 and kit_of((fork / wf).read_text(encoding="utf-8")) == 120 \
+            and any("rolled the Port CI kit back (v120 -> v99)" in l for l in log) and not G(fork, "status", "--porcelain")
+        # --data-forms on a checkout whose HEAD is such a merge: the same guard
+        G(fork, "reset", "-q", "--hard", "HEAD~1")
+        log = []
+        ok &= merge_kit_guard(fork, [], log.append) == [(wf, 99, 120)] and kit_of((fork / wf).read_text(encoding="utf-8")) == 120
+        ok &= merge_kit_guard(fork, [], log.append) == []            # HEAD is the kit commit now, not a merge
     if not ok:
         print("FAIL: port-sync kit guard", log)
     return ok
@@ -405,6 +434,7 @@ def main():
     if a.data_forms:
         if not a.repo:
             ap.error("--data-forms needs --repo")
+        merge_kit_guard(a.repo, [])
         data_forms(a.repo)
         return 0
     if not (a.repo and a.port and a.upstream):
