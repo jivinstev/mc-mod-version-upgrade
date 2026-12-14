@@ -215,15 +215,19 @@ def build_pages(rows, out, pr, upload, say=print):
     return pages
 
 
-def upload_asset(api, repo, tag, path):
-    """The page as `promotion-review.html` on the release `tag`, replacing an older copy. -> its download URL."""
+UPLOAD_TYPE = "application/octet-stream"   # GitHub refuses a text/html release asset with HTTP 415 (#424)
+
+
+def upload_asset(api, repo, tag, path, run=subprocess.run):
+    """The page as `promotion-review.html` on the release `tag`, replacing an older copy. -> its download URL. Sent
+    as UPLOAD_TYPE: a release asset is always a download, and GitHub answered a text/html upload with HTTP 415."""
     rel = api(f"/repos/{repo}/releases/tags/{tag}") or {}
     for x in rel.get("assets") or []:
         if x.get("name") == ASSET:
             api(f"/repos/{repo}/releases/assets/{x['id']}", "DELETE")
     url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={ASSET}"
-    r = subprocess.run(["gh", "api", "-X", "POST", "-H", "Content-Type: text/html", url, "--input", str(path)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+    r = run(["gh", "api", "-X", "POST", "-H", f"Content-Type: {UPLOAD_TYPE}", url, "--input", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if r.returncode:
         raise Bad((r.stderr or r.stdout).strip()[-300:])
     return (json.loads(r.stdout) if r.stdout.strip() else {}).get("browser_download_url") or \
@@ -519,6 +523,22 @@ def self_check():
     u2 = post(api, dict(data, rows=data["rows"][1:]), {}, say=say)
     expect(len(store) == 1 and u1 == u2 == "https://c/0" and "lib-1.0-mc1.21.1-r2" not in store[0]["body"]
            and any(m_ == "PATCH" for m_, *_r in log), f"post creates once, then updates the same comment: {store}")
+    # #424: the page goes up as a binary download (a text/html upload was refused with HTTP 415), replacing an older copy
+    up_log, up_cmd = [], []
+
+    def up_api(path, method="GET", data=None):
+        up_log.append((method, path))
+        return {"id": 77, "assets": [{"name": ASSET, "id": 5}]} if method == "GET" else None
+
+    def up_run(cmd, **kw):
+        up_cmd.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"browser_download_url": "https://d/" + ASSET}), "")
+    got = upload_asset(up_api, "o/lib", "lib-1.0-mc26.3", "/x/index.html", run=up_run)
+    ct = [up_cmd[0][i + 1] for i, x in enumerate(up_cmd[0]) if x == "-H"] if up_cmd else []
+    expect(got == "https://d/" + ASSET and ct == ["Content-Type: application/octet-stream"]
+           and ("DELETE", "/repos/o/lib/releases/assets/5") in up_log
+           and "releases/77/assets?name=" + ASSET in up_cmd[0][6],
+           f"#424: the upload's Content-Type is a binary one, the older copy deleted: {got} {up_cmd} {up_log}")
     # build end to end, pages faked: notify.json, a `page:` line per page, nothing promoted or dispatched
     with tempfile.TemporaryDirectory() as d:
         api, fetch, log, st = world({"lib-1.0-mc26.3": rec("lib-1.0-mc26.3", True)})
