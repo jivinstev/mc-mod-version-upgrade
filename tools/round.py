@@ -5262,7 +5262,7 @@ def _swap_roots(x, pairs):
 
 
 HOME_TOKEN, TMP_TOKEN = "$LOCAL_HOME", "$LOCAL_TMP"   # a user's home and a session's temp directory, in the saved copy
-LOCAL_PATH_HOME = re.compile(r"(?:/home/|/Users/|(?i:[a-z]):[\\/]Users[\\/])[^/\\\s'\"]+")
+LOCAL_PATH_HOME = re.compile(r"(?<![\w.~$/\\-])(?:/home/|/Users/|(?i:[a-z]):[\\/]Users[\\/])[^/\\\s'\"]+")
 LOCAL_PATH_TMP = re.compile(r"(?<![\w.~$/\\-])(?:/tmp/claude-[^/\s'\"]*"
                             r"|(?:/private)?/var/folders/[^/\s'\"]+/[^/\s'\"]+(?:/T(?![\w.-]))?)")
 
@@ -9662,11 +9662,15 @@ def self_check_settings_state(expect):
                                      "summary": "/home/someone/rnd/round/summaries/o@1_review.md"},
                           "note": "seen in /home/someone/rnd-other/x, /Users/someone/y, C:\\Users\\someone\\dep\\b, "
                                   "/tmp/claude-0/s/z, /private/var/folders/ab/cd/T/q, https://github.com/o/repo/pull/5 "
-                                  "and /srv/home/someone/rnd/w"}],
+                                  "and /srv/home/someone/rnd/w, error in src/main/java/com/example/home/HomeScreen.java:12, "
+                                  "https://example.com/home/page"}],
                "waivers": [{"signature": f"{own}/.gradle/caches/x missing"}]}
         rec_ = json.dumps(state_record(json.loads(json.dumps(loc)), None))
         back = local_state(json.loads(rec_)["state"], "/r2", {"o/ex": "/c2", "o/DEP": "/d2", "o/repo": "/e2"})
-        expect(not re.search(r"/home/someone|/Users/|[A-Z]:\\\\Users|/tmp/claude-|/var/folders/", rec_)
+        expect(not re.search(r"(?<![\w/])/home/someone|(?<![\w/])/Users/|[A-Z]:\\\\Users|/tmp/claude-|/var/folders/", rec_)
+               and "com/example/home/HomeScreen.java:12" in back["items"][0]["note"]
+               and "https://example.com/home/page" in back["items"][0]["note"]
+               and "/srv/home/someone/rnd/w" in back["items"][0]["note"]
                and (own in ("/", "~") or own not in rec_)
                and back["round_dir"] == "/r2" and back["frozen"] == "/r2/frozen.json"
                and back["forks"]["o/Ex"]["dir"] == "/c2" and back["forks"]["o/dep"]["dir"] == "/d2"
@@ -9676,7 +9680,7 @@ def self_check_settings_state(expect):
                and back["waivers"] == loc["waivers"]
                and local_state(loc, "/r2", {}) == loc,
                f"the saved state names no machine path (round and clone dirs, homes and session temp dirs as tokens, a "
-               f"URL or a longer path left whole) and adopt's local_state puts this machine's back, a waiver's "
+               f"URL, a path with a home or Users segment inside it, or a longer path left whole) and adopt's local_state puts this machine's back, a waiver's "
                f"signature matching again; an old absolute copy is unchanged: {rec_} {back}")
         c1 = publish_state(sp1, force=True)
         c2 = publish_state(sp1)
