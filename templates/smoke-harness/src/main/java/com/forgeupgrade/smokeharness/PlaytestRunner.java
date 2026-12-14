@@ -1078,7 +1078,7 @@ final class PlaytestRunner {
         Object mouse;
         int t;
         boolean pressed, grabSet, asked;
-        String block = "", how = "";
+        String block = "", how = "", grabNote = "";
         volatile String server;                 // the server's answer: "" air, "?<why>" no answer, else the block's id
 
         MineOp(int no, String text, String[] c, int limit) { super(no, text); this.c = c; this.limit = limit; }
@@ -1096,7 +1096,7 @@ final class PlaytestRunner {
         String at() { return pos.getX() + " " + pos.getY() + " " + pos.getZ(); }
 
         @Override Res start(PlaytestRunner r, Minecraft mc) {
-            t = 0; pressed = false; grabSet = false; asked = true; block = ""; how = ""; server = null;
+            t = 0; pressed = false; grabSet = false; asked = true; block = ""; how = ""; grabNote = ""; server = null;
             var p = mc.player;
             double[] base = {p.getX(), p.getY(), p.getZ()};
             int[] b = new int[3];
@@ -1145,9 +1145,19 @@ final class PlaytestRunner {
                 r.pick(mc);
                 if (!pressed) { how = Input.press(mc, km, true); pressed = true; }
                 if (!km.isDown()) km.setDown(true);      // the first press of an unfocused window can grab instead
-                if (Boolean.FALSE.equals(R.call(mouse, "isMouseGrabbed")) && mc.screen == null) {
-                    Field f = mouse == null ? null : R.field(mouse.getClass(), "mouseGrabbed");
-                    try { if (f != null) { f.setBoolean(mouse, true); grabSet = true; } } catch (Exception ignored) { }
+                Object grabbed = mouse == null ? null : R.call(mouse, "isMouseGrabbed");
+                if (grabbed == null) {
+                    grabNote = "; could not ask whether the mouse is grabbed (no MouseHandler.isMouseGrabbed on this version): "
+                        + "an unfocused window may never mine";
+                } else if (Boolean.FALSE.equals(grabbed) && mc.screen == null) {
+                    Field f = R.field(mouse.getClass(), "mouseGrabbed");
+                    try {
+                        if (f == null) throw new NoSuchFieldException("mouseGrabbed");
+                        f.setBoolean(mouse, true); grabSet = true; grabNote = "";
+                    } catch (Exception e) {
+                        grabNote = "; the game window is not focused and the mouse-grab flag could not be set (" + e + "): "
+                            + "the held attack key does not mine until it is";
+                    }
                 }
                 if (!asked && t % POLL == 0) { asked = true; r.serverBlock(mc, pos, x -> server = x); }
             }
@@ -1155,7 +1165,8 @@ final class PlaytestRunner {
                 return fail(block + " at " + at() + " is still there after " + ticksText(limit) + "; crosshair " + crosshair(r, mc)
                     + "; in hand " + p.getMainHandItem().getHoverName().getString() + "; mode "
                     + String.valueOf(R.call(mc.gameMode, "getPlayerMode")).toLowerCase(Locale.ROOT)
-                    + (mc.screen != null ? "; a screen is open (" + mc.screen.getClass().getSimpleName() + "): mining needs none" : ""));
+                    + (mc.screen != null ? "; a screen is open (" + mc.screen.getClass().getSimpleName() + "): mining needs none" : "")
+                    + grabNote);
             }
             return null;
         }
