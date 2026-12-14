@@ -325,8 +325,11 @@ final class PlaytestRunner {
                 if (t.isEmpty()) throw new ScriptError(no, "@type \"<text>\"");
                 return new TypeOp(no, text, t);
             }
-            case "@expect":
+            case "@expect": {
+                String[] k = arg.split("\\s+", 2);
+                if (k[0].equalsIgnoreCase("command")) return ExpectCommandOp.parse(no, text, k.length > 1 ? k[1] : "");
                 return ExpectOp.parse(no, text, arg);
+            }
             case "@shot": {
                 if (!arg.matches("[A-Za-z0-9._-]+")) throw new ScriptError(no, "@shot <name> (letters, digits, . _ -)");
                 return new ShotOp(no, text, arg);
@@ -1259,7 +1262,7 @@ final class PlaytestRunner {
             List<String> tok = new ArrayList<>(List.of(arg.trim().split("\\s+")));
             if (tok.isEmpty() || tok.get(0).isEmpty()) throw new ScriptError(no, "@expect <kind> <match> [gone] [within <duration>]");
             String kind = tok.remove(0).toLowerCase(Locale.ROOT);
-            if (!KINDS.contains(kind)) throw new ScriptError(no, "unknown @expect kind '" + kind + "' (kinds: " + String.join(" ", new java.util.TreeSet<>(KINDS)) + ")");
+            if (!KINDS.contains(kind)) throw new ScriptError(no, "unknown @expect kind '" + kind + "' (kinds: " + String.join(" ", new java.util.TreeSet<>(KINDS)) + ", and command)");
             int within = DEFAULT_EXPECT_TICKS;
             boolean explicit = false;
             if (tok.size() >= 2 && tok.get(tok.size() - 2).equals("within")) {
@@ -1305,6 +1308,64 @@ final class PlaytestRunner {
             }
             if (hit == null) return pass(what + " gone");
             if (t++ >= window) return fail(what + " still present after " + ticksText(window) + ": " + hit);
+            return null;
+        }
+    }
+
+    /**
+     * <b>@expect command &lt;command&gt; [within &lt;duration&gt;]</b>: wait until a command succeeds. The command is sent
+     * again as soon as the server has answered the last try (about once a tick), and the line passes at the first
+     * success; at the time limit it FAILs naming the command and what its last try said. The one-line form of
+     * {@code @repeat N until <command>}: where a script would wait a fixed time for the world to catch up and then
+     * {@code @assert}, this waits exactly as long as the world needs, and no longer.
+     */
+    static final class ExpectCommandOp extends Op {
+        static final String USAGE = "@expect command <command> [within <duration>]";
+        final String cmd;
+        final int within;
+        volatile CmdResult res;
+        int t, tries;
+        String last = "";
+        ExpectCommandOp(int no, String text, String cmd, int within) { super(no, text); this.cmd = cmd; this.within = within; }
+
+        /** arg is what follows "@expect command". */
+        static ExpectCommandOp parse(int no, String text, String arg) throws ScriptError {
+            List<String> tok = new ArrayList<>(List.of(arg.trim().split("\\s+")));
+            int within = DEFAULT_EXPECT_TICKS;
+            if (tok.size() >= 2 && tok.get(tok.size() - 2).equals("within")) {
+                within = ticks(tok.remove(tok.size() - 1), no);
+                tok.remove(tok.size() - 1);
+            }
+            String c = String.join(" ", tok).trim();
+            if (c.startsWith("/")) c = c.substring(1);
+            if (c.isEmpty()) throw new ScriptError(no, USAGE);
+            return new ExpectCommandOp(no, text, c, within);
+        }
+
+        @Override Res start(PlaytestRunner r, Minecraft mc) {
+            t = 0; tries = 1; last = ""; res = null;
+            r.runCommand(mc, cmd, x -> res = x);
+            return null;
+        }
+
+        @Override Res tick(PlaytestRunner r, Minecraft mc) {
+            t++;
+            CmdResult x = res;
+            if (x != null) {
+                if (Boolean.TRUE.equals(x.success)) {
+                    return pass("/" + cmd + " succeeded after " + ticksText(t) + " (" + tries + " tr" + (tries == 1 ? "y" : "ies") + ")"
+                        + (x.said().isEmpty() ? "" : ": " + x.said()));
+                }
+                last = x.success == null ? (x.said().isEmpty() ? "no result" : x.said()) : (x.said().isEmpty() ? "failed" : x.said());
+            }
+            if (t >= within) {
+                return fail("/" + cmd + " did not succeed within " + ticksText(within) + " (" + tries + " tr"
+                    + (tries == 1 ? "y" : "ies") + "; last: " + (x == null && last.isEmpty() ? "no answer from the server" : last) + ")");
+            }
+            if (x != null) {                       // answered and not yet true: ask again
+                res = null; tries++;
+                r.runCommand(mc, cmd, y -> res = y);
+            }
             return null;
         }
     }

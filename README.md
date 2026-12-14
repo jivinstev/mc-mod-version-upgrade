@@ -377,6 +377,10 @@ A command that fails fails its step. The directives are:
 - checks: `@assert <command>`, and `@expect sound|subtitle|chat|title|actionbar|bossbar|screen|error <match> [gone]
   [within 10s]` (a chat line counts from the step's start; in the first step, from the moment he joined, so a mod's
   arrival words are seen even when they come before the script's first step starts);
+- waiting for the world: `@expect command <command> [within 10s]` sends the command again as soon as the server has
+  answered the last try (about once a tick) and passes at its first success; at the time limit it fails naming the
+  command and what its last try said. Use it where a script would otherwise `@wait` a fixed time and then `@assert`:
+  that races the world, and fails at a different step on each run while the mod is correct;
 - player inputs: `@aim entity|pos|look`, `@key <key mapping> [hold 5t]`, `@click slot N | button "text" | item "name"`
   (a button's or item's text may be `/regex/`: the first that matches is clicked, so a script takes whichever of
   several choices a page offers; a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the

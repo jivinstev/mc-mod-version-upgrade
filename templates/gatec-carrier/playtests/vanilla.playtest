@@ -20,6 +20,14 @@ say playtest-hello
 tellraw @s {"translate":"gui.done"}
 @expect chat gui.done within 5s
 
+@step wait until the world has caught up
+# sand set 12 blocks up falls for about a second: @expect command polls until it has landed, where a fixed @wait and
+# an @assert would race the fall
+@assert execute unless block ~ ~ ~3 minecraft:sand
+setblock ~ ~12 ~3 minecraft:sand
+@expect command execute if block ~ ~ ~3 minecraft:sand within 10s
+setblock ~ ~ ~3 minecraft:air
+
 @step title and actionbar
 title @s title "playtest-title"
 @expect title playtest-title within 5s

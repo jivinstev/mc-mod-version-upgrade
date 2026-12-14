@@ -30,6 +30,10 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
     @expect <kind> [<match>] [gone] [within <duration>]   kinds: sound subtitle chat title actionbar bossbar screen error;
                                    match = case-insensitive substring of the text or of a translation key, or /regex/;
                                    chat counts from the step's start (the first step's: from the join)
+    @expect command <command> [within <duration>]   wait until the command succeeds: it is sent again as soon as the
+                                   server answers the last try (about once a tick); PASS at the first success, FAIL at
+                                   the time limit (default 10s) naming the command and what its last try said. Use it
+                                   wherever a fixed @wait would give the world time to catch up before an @assert
     @shot <name>                   a screenshot <out>/<NN>-<name>.png
                                    (a name starting `hero` -- `@shot hero-boss-down` -- is the playtest's hero
                                    shot: promotion-review.py pins it above the rest)
@@ -214,9 +218,21 @@ def lint(text):
         elif d == "@type":
             if not arg.strip().strip('"'):
                 probs.append((no, '@type "<text>"'))
+        elif d == "@expect" and a and a[0].lower() == "command":
+            rest = a[1:]
+            if len(rest) >= 2 and rest[-2] == "within":
+                if not DURATION.fullmatch(rest[-1]):
+                    probs.append((no, f"within takes a duration (<N>t or <N>s), not {rest[-1]!r}"))
+                rest = rest[:-2]
+            if not " ".join(rest).lstrip("/").strip():
+                probs.append((no, "@expect command <command> [within <duration>]"))
+            else:
+                g = gamerule_problem(" ".join(rest))
+                if g:
+                    probs.append((no, g))
         elif d == "@expect":
             if not a or a[0].lower() not in KINDS:
-                probs.append((no, f"unknown @expect kind {a[0] if a else ''!r} (kinds: {' '.join(sorted(KINDS))})")); continue
+                probs.append((no, f"unknown @expect kind {a[0] if a else ''!r} (kinds: {' '.join(sorted(KINDS))}, and command)")); continue
             kind, rest = a[0].lower(), a[1:]
             if len(rest) >= 2 and rest[-2] == "within":
                 if not DURATION.fullmatch(rest[-1]):
@@ -273,10 +289,10 @@ def self_check():
         "@repeat each @e[tag=t] max 5 until execute unless entity {it}", "@aim entity {it}", "@fight {it} within 20s", "@end-repeat", "@aim pos ~ ~1 10", "@aim look 90 -10",
         "@key key.attack", "@key key.forward hold 20t", "@click slot 36", "@click slot 1 right", "@click slot 0 shift", '@click button "Done"', '@click item "Done"', '@click item "Oak Planks" shift', '@click item /Use my Claude|Use API keys/', '@click button /^Done$/', '@type "a red apple"',
         "@expect sound entity.zombie.* gone within 2s", "@expect subtitle /zombie (hurts|groans)/", "@expect error gone",
-        "@expect screen none", "@fight @e[tag=wave] within 60s", "@fight @e[type=zombie] within 30s inside -15 -15 15 15", "@fight @e[tag=w] within 30s inside ~-10 ~-10 ~10 ~10", "@shot after-fight", "@assert execute if entity @s", "@step two", "@allow error Foo.*", "@end",
+        "@expect screen none", "@expect command execute if entity @e[tag=t] within 5s", "@expect command /say ok", "@fight @e[tag=wave] within 60s", "@fight @e[type=zombie] within 30s inside -15 -15 15 15", "@fight @e[tag=w] within 30s inside ~-10 ~-10 ~10 ~10", "@shot after-fight", "@assert execute if entity @s", "@step two", "@allow error Foo.*", "@end",
         "@not-a-directive after end is ignored"])
     p, s = lint(good)
-    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 33, f"a script using every directive is clean: {p} {s}")
+    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 35, f"a script using every directive is clean: {p} {s}")
     for src, want in [("@step a\n@repeat each @e[tag=t] until execute unless entity {it}\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat until execute if entity @s\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat 3\n@wait 1t", "without @end-repeat"), ("@step a\n@end-repeat", "without @repeat"),
@@ -290,6 +306,9 @@ def self_check():
                       ("@step a\n@shot bad name", "@shot <name>"), ("@step a\n@frobnicate", "unknown directive"),
                       ("@world tilted", "@world takes"), ("# nothing", "no steps"), ("@step a\n@allow warn x", "@allow error"),
                       ("@step a\n@expect title x within soon", "within takes a duration"),
+                      ("@step a\n@expect command", "@expect command <command>"),
+                      ("@step a\n@expect command within 5s", "@expect command <command>"),
+                      ("@step a\n@expect command execute if entity @s within soon", "within takes a duration"),
                       ("@step a\n@fight zombie within 30s", "@fight <selector or UUID>"), ("@step a\n@fight @e within soon", "within takes a duration"),
                       ("@step a\n@fight @e within 30s inside 5 5 -5 -5", "x0 <= x1"),
                       ("@step a\n@fight @e within 10t", "at least 1s")):
