@@ -462,9 +462,11 @@ def rules_of(table_text):
 def dedupe_table(table_text, warn=None):
     """A chain table with each repeated row kept once (#424 item 7): a chain table joins a version's own rows, its
     moves and the shared tables, and one row in two of them (a fork row the library later shipped) is a duplicate
-    prepare-sources' loader refuses, so a sync stopped on it. The same `from` with the same `to` again is dropped; with
-    a DIFFERENT `to` the first (nearest) one is kept and the other dropped with a warning (`warn(msg)`, default stderr):
-    the table is nearest first, so a version's own row wins over a shared one, as it did before a library row repeated it."""
+    prepare-sources' loader refuses, so a sync stopped on it. The same `from` with the same `to` again is dropped. A
+    TYPE row with a DIFFERENT `to` keeps the first (nearest) one and drops the other with a warning (`warn(msg)`,
+    default stderr): the table is nearest first, so a version's own row wins over a shared one. A `member:` or `re:`
+    row with a different `to` is kept, so the loader refuses the table as before: one member name may be two
+    classes' methods, and no row can say which."""
     warn = warn or (lambda m: print(m, file=sys.stderr))
     seen, out = {}, []
     for line in table_text.split("\n"):
@@ -472,13 +474,34 @@ def dedupe_table(table_text, warn=None):
         if body and not body.startswith("#") and "\t" in line:
             frm, to = (x.strip() for x in line.split("\t", 1))
             if frm in seen:
-                if seen[frm] != to:
+                if seen[frm] == to:
+                    continue
+                if not frm.startswith(("member:", "re:")):
                     warn(f"fork-branches: rename row {frm!r} -> {to!r} repeats an earlier row with a different target "
                          f"({seen[frm]!r}): the earlier (nearer) row is kept")
-                continue
-            seen[frm] = to
+                    continue
+            else:
+                seen[frm] = to
         out.append(line)
     return "\n".join(out)
+
+
+SECTION_RE = re.compile(r"^# ---- (?:moves |shared )?(\d[\w.-]*)")
+
+
+def row_versions(table_text):
+    """{row `from`: the Minecraft version of the chain table section it is in (`# ---- <v>`, `# ---- moves <v>
+    (generated)`, `# ---- shared <v>`)}; a row before any section header is absent (its version unknown)."""
+    out, cur = {}, None
+    for line in table_text.split("\n"):
+        m = SECTION_RE.match(line)
+        if m:
+            cur = m.group(1)
+            continue
+        body = line.strip()
+        if cur and body and not body.startswith("#") and "\t" in line:
+            out.setdefault(line.split("\t", 1)[0].strip(), cur)
+    return out
 
 
 def _rules_of(table_text):
@@ -487,27 +510,56 @@ def _rules_of(table_text):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "t.tsv"
         f.write_text(table_text, encoding="utf-8")
-        tokens, regexes = ps.split_rules(ps.load_renames(str(f)))
-    pattern, table = ps.build_pattern(compose_type_rows(tokens))
+        rows = ps.load_renames(str(f))
+    tokens, regexes = ps.split_rules(rows)
+    vers = row_versions(table_text)
+    members = [(frm[len("member:"):], to, vers.get(frm)) for frm, to, _ex in rows if frm.startswith("member:")]
+    if members:          # the member rows: one pass, each chain followed newer-ward (#424 item 6 for members)
+        final = dict(compose_rows(members))
+        rx = re.compile(r"(?<=\.)(" + "|".join(re.escape(k) for k in sorted(final, key=len, reverse=True)) + r")\b")
+        one, out = (rx, lambda m: final[m.group(1)], False), []
+        for (frm, _to, _ex), r in zip([x for x in rows if x[0].startswith(("re:", "member:"))], regexes):
+            if not frm.startswith("member:"):
+                out.append(r)
+            elif one is not None:
+                out.append(one)          # at the first member row's place, as the first of them ran before
+                one = None
+        regexes = out
+    pattern, table = ps.build_pattern(compose_type_rows(tokens, vers))
     return regexes, pattern, table
 
 
-def compose_type_rows(tokens):
-    """The type rows of a chain table with each chain followed to its end (#424 item 6): a class renamed A->B at one
-    version and B->C at a later one must reach C, but the type sweep is one pass over the text (a name it wrote is not
-    read again), so A stopped at its middle name B. A cycle (renamed back) ends where it would come round again.
-    [(from, to, exhaustive)] in, the same rows out, each `to` the end of its chain. Type rows only: member and re: rows run in table order, as before."""
+def compose_rows(rows):
+    """[(from, to, version or None)] -> [(from, the end of its chain)] (#424 item 6). One version's rows are one pass
+    (a swap A->B, B->A at one version stays a swap), and a version's rows rewrite the text the older versions' rows
+    made: so a row's target follows a row of a strictly NEWER version only (A->B at 1.21.3, B->C at 1.21.5: A reaches
+    C; W->X at 1.21.5, X->Y at 1.21.3: W stops at X, a name freed and reused). A row of no known version follows
+    nothing and is followed by nothing: a table with no section headers is one pass, as prepare-sources makes it."""
     first = {}
-    for frm, to, _ex in tokens:
-        first.setdefault(frm, to)
+    for frm, to, v in rows:
+        first.setdefault(frm, (to, v))
     out = []
-    for frm, to, ex in tokens:
-        seen = {frm}
-        while to in first and to not in seen:
-            seen.add(to)
-            to = first[to]
-        out.append((frm, to, ex))
+    for frm, to, v in rows:
+        cur, cv, seen = to, v, {frm}
+        while cv is not None and cur in first and cur not in seen:
+            nxt, nv = first[cur]
+            if nv is None or mc_key(nv) <= mc_key(cv):
+                break
+            seen.add(cur)
+            cur, cv = nxt, nv
+        out.append((frm, cur))
     return out
+
+
+def compose_type_rows(tokens, versions=None):
+    """The type rows of a chain table with each chain followed to its end (compose_rows, by each row's section version
+    in `versions`): the type sweep is one pass over the text (a name it wrote is not read again), so a class renamed
+    A->B at one version and B->C at a newer one stopped at its middle name B. [(from, to, exhaustive)] in, the same
+    rows out, each `to` the end of its chain. Member rows are composed the same way in _rules_of; re: rows run in
+    table order, as before."""
+    versions = versions or {}
+    ends = compose_rows([(frm, to, versions.get(frm)) for frm, to, _ex in tokens])
+    return [(frm, end, ex) for (frm, end), (_f, _t, ex) in zip(ends, tokens)]
 
 
 def apply_rules(text, rules, implied=None):
@@ -8607,23 +8659,50 @@ def self_check():
     src = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { a.b.Old o; // a.b.Old here\n'
            '  String s = "a.b.Old // not a comment"; char c = \'"\'; String t = """\n  a.b.Old\n  """; /* a.b.Old */ a.b.Old p; }\n')
     # #424 item 6: a class renamed twice (at two versions of the chain, either order in the table) reaches its last
-    # name, not the middle one; a class renamed back ends where it started; a chain's middle name in the text moves too
-    for tbl in ("a.A\ta.B\na.B\ta.C\n", "a.B\ta.C\na.A\ta.B\n"):
+    # name, not the middle one; a class renamed back ends where it started; a chain's middle name in the text moves too.
+    # A row follows only a NEWER version's row (a name freed at one version and reused later is not chained), and one
+    # version's rows are one pass (a swap stays a swap); a table with no section headers is one pass, as before
+    for tbl in ("# ---- 1.21.5\na.B\ta.C\n# ---- 1.21.4\na.A\ta.B\n", "# ---- 1.21.4\na.A\ta.B\n# ---- 1.21.5\na.B\ta.C\n"):
         got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
         expect(got == "class X { a.C x; a.C y; }\n", f"a class renamed twice reaches its last name ({tbl!r}): {got!r}")
-    got = apply_rules("class X { a.A x; }\n", rules_of("a.A\ta.B\na.B\ta.A\n"))
-    expect(got == "class X { a.A x; }\n", f"a class renamed and renamed back: no loop, its own name: {got!r}")
+    got = apply_rules("class X { a.A x; a.B y; }\n", rules_of("# ---- 1.21.5\na.B\ta.A\n# ---- 1.21.4\na.A\ta.B\n"))
+    expect(got == "class X { a.A x; a.A y; }\n", f"a class renamed and renamed back: no loop, its own name: {got!r}")
+    got = apply_rules("class X { a.W w; a.X x; }\n", rules_of("# ---- 1.21.5\na.W\ta.X\n# ---- 1.21.3\na.X\ta.Y\n"))
+    expect(got == "class X { a.X w; a.Y x; }\n", f"a name freed (1.21.3) and reused (1.21.5) is no chain: {got!r}")
+    for tbl in ("# ---- 1.21.5\na.A\ta.B\na.B\ta.A\n", "a.A\ta.B\na.B\ta.A\n"):
+        got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
+        expect(got == "class X { a.B x; a.A y; }\n", f"a swap within one version stays a swap ({tbl!r}): {got!r}")
+    # the same for member rows (they run as regexes, in table order, nearest first: f->g at 1.21.3 then g->h at 1.21.5
+    # left o.f() at o.g())
+    for tbl, src_, want_ in (("# ---- 1.21.5\nmember:g\th\n# ---- 1.21.3\nmember:f\tg\n", "o.f(); o.g();", "o.h(); o.h();"),
+                             ("# ---- 1.21.5\nmember:W\tX\n# ---- 1.21.3\nmember:X\tY\n", "o.W(); o.X();", "o.X(); o.Y();"),
+                             ("# ---- 1.21.5\nmember:f\tg\nmember:g\tf\n", "o.f(); o.g(); f();", "o.g(); o.f(); f();")):
+        got = apply_rules(src_, rules_of(tbl))
+        expect(got == want_, f"member rows composed by version ({tbl!r}): {got!r}, want {want_!r}")
+    got = apply_rules("o.f(); a.B b;", rules_of("re:\\bo\\.f\\(\\)\to.f(1)\nmember:f\tg\na.B\ta.C\n"))
+    expect(got == "o.g(1); a.C b;", f"a re: row still runs before the member rows after it, then the types: {got!r}")
     # #424 item 7: a row in a version's own table and again in a shared table (the library shipped it later) is kept
-    # once, not refused by the loader; the same `from` with another target keeps the first (nearest) row, with a warning
+    # once, not refused by the loader; the same type `from` with another target keeps the first (nearest) row, with a
+    # warning; the same member name with another target (maybe another class's method) is refused by the loader
     warned = []
-    tbl = "# ---- 1.21.5\na.Old\ta.New\nmember:f\tg\n# ---- shared 1.21.5\n#!exhaustive\na.Old\ta.New\nmember:f\th\n#!strict\n"
-    expect(dedupe_table(tbl, warned.append).count("a.Old") == 1 and "member:f\th" not in dedupe_table(tbl, lambda m: None)
-           and len(warned) == 1 and "member:f" in warned[0], f"dedupe_table: identical row once, a conflict warned: {warned}")
+    tbl = ("# ---- 1.21.5\na.Old\ta.New\nmember:f\tg\na.Two\ta.Mine\n# ---- shared 1.21.5\n#!exhaustive\na.Old\ta.New\n"
+           "member:f\tg\na.Two\ta.Theirs\n#!strict\n")
+    expect(dedupe_table(tbl, warned.append).count("a.Old") == 1 and dedupe_table(tbl, lambda m: None).count("member:f") == 1
+           and "a.Theirs" not in dedupe_table(tbl, lambda m: None) and len(warned) == 1 and "a.Two" in warned[0],
+           f"dedupe_table: identical rows once, a type conflict warned, the nearer kept: {warned}")
     try:
-        got = apply_rules("class X { a.Old o; void m() { o.f(); } }\n", rules_of(tbl))
+        got = apply_rules("class X { a.Old o; a.Two t; void m() { o.f(); } }\n", rules_of(tbl))
     except SystemExit as e:
         got = f"refused: {e}"
-    expect(got == "class X { a.New o; void m() { o.g(); } }\n", f"a chain table with a row repeated: applied: {got!r}")
+    expect(got == "class X { a.New o; a.Mine t; void m() { o.g(); } }\n", f"a chain table with a row repeated: applied: {got!r}")
+    mtbl = "# ---- 1.21.5\nmember:f\tg\n# ---- shared 1.21.5\nmember:f\th\n"
+    try:
+        rules_of(mtbl)
+        got = "applied"
+    except SystemExit as e:
+        got = f"refused: {e}"
+    expect("member:f" in dedupe_table(mtbl, lambda m: None).split("shared")[1] and got.startswith("refused")
+           and "DIFFERENT" in got, f"a member name with two targets is refused, as before: {got}")
     mv = rules_of("a.b.Old\tc.d.Old\n")
     want = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { c.d.Old o; // a.b.Old here\n'
             '  String s = "c.d.Old // not a comment"; char c = \'"\'; String t = """\n  c.d.Old\n  """; /* a.b.Old */ c.d.Old p; }\n')
