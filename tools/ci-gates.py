@@ -144,30 +144,46 @@ def download_failure(log_text):
     return bool(parts) and all(DOWNLOAD_FAILURE.search(x) and not NOT_DOWNLOAD.search(x) for x in parts)
 
 
+def download_failure_text(log_text):
+    """The lines a download failure is classified by (DOWNLOAD_FAILURE matches in its `* What went wrong:` sections),
+    in order: what two attempts are compared on."""
+    parts = re.findall(r"\* What went wrong:\n(.*?)(?=\n\* Try:|\n\* What went wrong:|\Z)", log_text, re.S)
+    return tuple(x.strip() for p_ in parts for x in p_.splitlines() if DOWNLOAD_FAILURE.search(x))
+
+
 def gradle_download_retry(pu, repo, args, log, wait=None, retries=None, sleep=None, **kw):
     """pu.gradle(repo, args, log, **kw), run again while it failed on a download only (download_failure): up to
-    `retries` more times (PORT_DOWNLOAD_RETRIES, default 3), each with --refresh-dependencies, after a pause that doubles
-    from `wait` seconds (PORT_DOWNLOAD_RETRY_WAIT, default 60: 60, 120, 240). One retry after a minute was not enough: a
-    plugin repository that refused a runner did so for several minutes, and a job re-run later passed (#425). Any other
-    failure ends the retries at once. The first attempt's log is kept beside `log` (`<log>.first-attempt`). Returns
-    (result, retried)."""
+    `retries` more times (PORT_DOWNLOAD_RETRIES, default 3; 0 means none), each with --refresh-dependencies, after a
+    pause that doubles from `wait` seconds (PORT_DOWNLOAD_RETRY_WAIT, default 60: 60, 120, 240). One retry after a
+    minute was not enough: a plugin repository that refused a runner did so for several minutes, with the same message,
+    and a job re-run later passed (#425). So the first retry always runs; a later retry that fails with the same
+    download lines (download_failure_text) as the retry before it ends the retries, so a dependency that does not exist
+    costs two pauses, not three. Any other failure ends the retries at once. The first attempt's log is kept beside
+    `log` (`<log>.first-attempt`). Returns (result, retried)."""
     import time
     r = pu.gradle(repo, args, log, **kw)
     text = pathlib.Path(log).read_text(encoding="utf-8", errors="replace") if pathlib.Path(log).is_file() else ""
-    if r.returncode == 0 or not download_failure(text):
+    n = int(os.environ.get("PORT_DOWNLOAD_RETRIES", "3") if retries is None else retries)
+    if r.returncode == 0 or n <= 0 or not download_failure(text):
         return r, False
     pathlib.Path(str(log) + ".first-attempt").write_text(text, encoding="utf-8")
     secs = float(os.environ.get("PORT_DOWNLOAD_RETRY_WAIT", "60") if wait is None else wait)
-    n = int(os.environ.get("PORT_DOWNLOAD_RETRIES", "3") if retries is None else retries)
-    for i in range(max(n, 1)):
+    last = None
+    for i in range(n):
         pause = secs * (2 ** i)
-        print(f"[ci-gates] Gradle failed on a download only; retry {i + 1} of {max(n, 1)} in {pause:.0f}s with "
+        print(f"[ci-gates] Gradle failed on a download only; retry {i + 1} of {n} in {pause:.0f}s with "
               "--refresh-dependencies", flush=True)
         (sleep or time.sleep)(pause)
         r = pu.gradle(repo, ["--refresh-dependencies", *args], log, **kw)
         text = pathlib.Path(log).read_text(encoding="utf-8", errors="replace") if pathlib.Path(log).is_file() else ""
         if r.returncode == 0 or not download_failure(text):
             break
+        now = download_failure_text(text)
+        if now == last:
+            print("[ci-gates] the retry failed on the same download as the one before it; no further retry",
+                  flush=True)
+            break
+        last = now
     return r, True
 
 
@@ -1231,7 +1247,8 @@ printf '%s\\n' "$*" >> "$d/calls.txt"
 n=$(wc -l < "$d/calls.txt")
 case "$(cat "$d/mode.txt")" in
   download) [ "$n" -ge 2 ] && { echo "BUILD SUCCESSFUL"; exit 0; } ;;
-  download-thrice) [ "$n" -ge 4 ] && { echo "BUILD SUCCESSFUL"; exit 0; } ;;
+  download-thrice) [ "$n" -ge 4 ] && { echo "BUILD SUCCESSFUL"; exit 0; }
+    printf "* What went wrong:\\nCould not resolve all files for configuration ':compileClasspath'.\\n> Could not GET 'https://maven.example.invalid/a$n.pom'. Received status code 502\\n\\n* Try:\\n"; exit 1 ;;
   download-always) ;;
   compile) printf "* What went wrong:\\nExecution failed for task ':compileJava'.\\n> Compilation failed; see the compiler output.\\n\\n* Try:\\n"; exit 1 ;;
   ok) echo "BUILD SUCCESSFUL"; exit 0 ;;
@@ -1273,14 +1290,24 @@ def download_retry_check():
         (r / "gradle.properties").write_text("mod_id=examplemod\nminecraft_version=1.21.1\n", encoding="utf-8")
         (r / "gradlew").write_text(DL_GRADLEW, encoding="utf-8")
         # #425: a repository that refuses for minutes: up to three retries, the pause doubling (60, 120, 240 s)
-        for mode, rc, retried, calls, pauses in (("download", 0, True, 2, [10]), ("download-thrice", 0, True, 4, [10, 20, 40]),
-                                                 ("download-always", 1, True, 4, [10, 20, 40]),
-                                                 ("compile", 1, False, 1, []), ("ok", 0, False, 1, [])):
+        # a retry that fails on the same download as the retry before it ends the retries (a dependency that does not
+        # exist); a different download failure each time keeps going; PORT_DOWNLOAD_RETRIES=0 retries nothing
+        for mode, rc, retried, calls, pauses, n_ in (
+                ("download", 0, True, 2, [10], 3), ("download-thrice", 0, True, 4, [10, 20, 40], 3),
+                ("download-always", 1, True, 3, [10, 20], 3), ("download-always", 1, True, 2, [10], 1),
+                ("download-always", 1, False, 1, [], 0), ("compile", 1, False, 1, [], 3), ("ok", 0, False, 1, [], 3)):
             (r / "mode.txt").write_text(mode + "\n", encoding="utf-8")
             (r / "calls.txt").write_text("", encoding="utf-8")
             slept = []
-            res, did = gradle_download_retry(pu, r, ["build"], r / "g.log", wait=10, retries=3, sleep=slept.append,
-                                             timeout=60)
+            old_env = os.environ.get("PORT_DOWNLOAD_RETRIES")
+            os.environ["PORT_DOWNLOAD_RETRIES"] = str(n_)        # the variable's route, as a runner sets it
+            try:
+                res, did = gradle_download_retry(pu, r, ["build"], r / "g.log", wait=10, sleep=slept.append, timeout=60)
+            finally:
+                if old_env is None:
+                    os.environ.pop("PORT_DOWNLOAD_RETRIES", None)
+                else:
+                    os.environ["PORT_DOWNLOAD_RETRIES"] = old_env
             got = [l for l in (r / "calls.txt").read_text(encoding="utf-8").splitlines() if l.strip()]
             refresh = ["--refresh-dependencies" in l for l in got]
             good = (res.returncode == rc and did == retried and len(got) == calls and slept == pauses
@@ -1290,7 +1317,7 @@ def download_retry_check():
                 (r / "g.log.first-attempt").unlink(missing_ok=True)
             if not good:
                 ok = False
-                why.append(f"fixture, {mode}: rc={res.returncode} retried={did} calls={got} pauses={slept}")
+                why.append(f"fixture, {mode} (retries {n_}): rc={res.returncode} retried={did} calls={got} pauses={slept}")
     with tempfile.TemporaryDirectory() as d:
         # the mirror: -I on every gate Gradle call, and installed for runs ci-gates does not start; PORT_CENTRAL_MIRROR=off
         # drops both. The retry keeps the mirror: it goes through the same pu.gradle.
