@@ -130,7 +130,9 @@ their names into the list OUTSIDE this repository (`FORBIDDEN_NAMES_FILE`, defau
 sets `FORBIDDEN_NAMES_FILE` in `.env.local` when unset and installs the hooks (`tools/install-hooks.sh`); the pre-push
 hook then refuses a push whose commit messages or added lines contain any listed name, and the IP gate scans the
 whole tree for them. `guard-names.py check` with the same arguments must pass before committing or pushing here.
-Use invented placeholders (`examplemod`, `com/example/mod`) in fixtures and self-checks.
+Use invented placeholders (`examplemod`, `com/example/mod`) in fixtures and self-checks. Names that may not be written
+into any file at all (people, places) live only in the environment, `FORBIDDEN_NAMES` (comma separated); the
+pre-commit and commit-msg hooks refuse a staged line or a message naming one, and never print it.
 
 ## Portability: macOS and Windows, not just Linux CI
 

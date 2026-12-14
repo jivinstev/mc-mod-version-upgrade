@@ -584,7 +584,12 @@ def _self_check():
             for k_, v_ in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
                 sh("git", "-C", str(mm), "config", k_, v_)
             sh("git", "-C", str(mm), "add", "-A"); sh("git", "-C", str(mm), "commit", "-qm", "base")
-            sh("git", "-C", str(mm), "commit", "-q", "--allow-empty", "-m", "fix the crash of EXM-012")
+            cm = subprocess.run(["git", "-C", str(mm), "commit", "-q", "--allow-empty", "-m", "fix the crash of EXM-012"],
+                                capture_output=True, text=True, encoding="utf-8")
+            expect(cm.returncode != 0 and "commit-msg: REFUSED" in cm.stderr,
+                   f"the commit-msg hook refuses a message naming EXM-012: {cm.returncode} {cm.stderr}")
+            # the same commit made where the hooks are not installed (another clone): the push check still refuses it
+            sh("git", "-C", str(mm), "commit", "-q", "--no-verify", "--allow-empty", "-m", "fix the crash of EXM-012")
             pr = subprocess.run([sys.executable, str(mm / "tools/check-no-ip.py"), "--root", str(mm), "--names", str(lst),
                                  "--push-range", "HEAD~1..HEAD"], capture_output=True, text=True, encoding="utf-8")
             expect(pr.returncode == 1 and "EXM" in pr.stderr, f"a commit message naming EXM-012 fails the push check: {pr.stderr}")

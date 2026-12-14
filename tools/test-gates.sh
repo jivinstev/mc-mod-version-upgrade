@@ -84,6 +84,24 @@ names_case 1 "a re: entry matches its context"                     J.md 'see mod
 names_case 0 "a re: entry does not fire on the ordinary word"      K.md 'the arena path runs' 're:mods/arena\b'
 names_case 1 "a re: entry with a / matches a file PATH (/ on Windows too)" mods/arenaxyz/L.md 'nothing' 're:mods/arenaxyz/'
 
+echo "4b. names kept only in the environment (\$FORBIDDEN_NAMES): whole words, any case, never printed"
+plant; printf 'met Zorblatt at the fair\n' > "$T/M.md"
+out="$( FORBIDDEN_NAMES="Quux, zorblatt" python3 "$ROOT/tools/check-no-ip.py" --root "$T" 2>&1 )"; got=$?
+if [ "$got" = 1 ] && ! printf '%s' "$out" | grep -qi zorblatt && printf '%s' "$out" | grep -q 'FORBIDDEN_NAMES #2'; then
+  echo "  PASS  an environment name is caught and reported by number only"; pass=$((pass+1))
+else echo "  FAIL  an environment name: exit $got, output: $out"; fail=$((fail+1)); fi
+plant; printf 'the zorblatts went home\n' > "$T/N.md"
+( FORBIDDEN_NAMES="zorblatt" python3 "$ROOT/tools/check-no-ip.py" --root "$T" >/dev/null 2>&1 )
+[ $? = 0 ] && { echo "  PASS  an environment name inside a longer word is not a hit"; pass=$((pass+1)); } \
+           || { echo "  FAIL  an environment name matched inside a longer word"; fail=$((fail+1)); }
+printf 'Fix the thing\n# a comment naming Zorblatt is dropped\n' > "$T/../msg.$$"
+( FORBIDDEN_NAMES="zorblatt" python3 "$ROOT/tools/check-no-ip.py" --root "$T" --message "$T/../msg.$$" >/dev/null 2>&1 )
+r1=$?; printf 'Thanks, Zorblatt\n' > "$T/../msg.$$"
+( FORBIDDEN_NAMES="zorblatt" python3 "$ROOT/tools/check-no-ip.py" --root "$T" --message "$T/../msg.$$" >/dev/null 2>&1 )
+r2=$?; rm -f "$T/../msg.$$"
+[ "$r1/$r2" = 0/1 ] && { echo "  PASS  --message: a comment line is ignored, the message itself is refused"; pass=$((pass+1)); } \
+                   || { echo "  FAIL  --message: wanted 0/1, got $r1/$r2"; fail=$((fail+1)); }
+
 echo "5. the VENDORED.tsv / SPDX gate"
 ( python3 "$ROOT/tools/gen-vendored.py" --check >/dev/null 2>&1 )
 [ $? = 0 ] && { echo "  PASS  the real tree's manifest and headers are consistent"; pass=$((pass+1)); } \

@@ -530,6 +530,13 @@ must pass before a skill commits or pushes here. A short or ordinary-word id bec
 ordinary word this repository's own text uses is kept only in mod-specific forms (`<id>:`, `assets/<id>/`) or, for a
 display name or author, left out -- each reported.
 
+Names that must not be written into any file, this list included (people, places), go in the environment instead:
+`FORBIDDEN_NAMES`, comma or newline separated, each matched as a whole word in any case. `check-no-ip.py` adds them to
+every name check, and a finding prints `$FORBIDDEN_NAMES #k`, never the name. The hooks `./tools/install-hooks.sh`
+installs check them, with the list, at every commit: the pre-commit hook on the staged lines
+(`check-no-ip.py --staged`) and a commit-msg hook on the message (`check-no-ip.py --message FILE`), both quiet when
+neither names anything; the pre-push hook then checks the tree and the pushed range as before.
+
 In short -- what to ask, and the command it runs (the full detail is in the table after this one):
 
 | Skill | Ask | Command |
