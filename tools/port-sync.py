@@ -22,6 +22,8 @@ WHAT IT DOES (a merge, never a rebase: the branch is shared, and its history is 
      from it;
   2. merge them (that commit, never a newer tip) into the port branch, as "Merge <upstream> at <sha> into <port>". A conflict stops here with the files listed -- both sides edited the same
      lines, which is a person's call (or a model's, with --dry-run first to see the size);
+  2a. a Port CI workflow the merge rolled back to an older kit than the port branch (or --base) had is restored to
+     that render and committed on its own (the authors' branch carrying an older render, #425);
   2b. put the merged data files in the checkout's version's forms (gradle.properties minecraft_version; the
      version-branch converters, tools/fork-port.py convert_data: 1.21.2 recipes, 26.2 entity predicates, 26.3 data,
      a stranded pre-1.21 layout) and commit what changed on its own, "data forms for <mc> after the authors' merge";
@@ -121,6 +123,7 @@ def sync(repo, port, upstream, dry=False, out=print, commit=None, base=None):
     if git(repo, "status", "--porcelain").strip():
         sys.exit("port-sync: the working tree has uncommitted changes; commit or stash them first")
     git(repo, "checkout", "-q", port)
+    pre = git(repo, "rev-parse", "HEAD").strip()
     head = git(repo, "rev-parse", "--short", target).strip()            # name the commit merged: the authors can
     r = git(repo, "merge", "--no-ff", "-m", f"Merge {upstream} at {head} into {port}", target, check=False)  # push mid-run
     if r.returncode:
@@ -138,12 +141,89 @@ def sync(repo, port, upstream, dry=False, out=print, commit=None, base=None):
             " merged data files in this version's forms.")
         return 2
     out(f"port-sync: merged ({git(repo, 'rev-parse', '--short', 'HEAD').strip()}).")
+    kit_guard(repo, [pre] + ([at[base]] if base else []), out)
     data_forms(repo, out)
     out("port-sync: next:")
     out("   1. compile: tools/burndown-count.sh -- each error is new author code still on the old target;")
     out("   2. port it with the pipeline's mechanical stage (tools/port-upstream.py), then fix what is left;")
     out("   3. gates: tools/ci-gates.py --repo <clone> ...; then push (CI re-runs them and releases on a tag).")
     return 0
+
+
+KIT_RE = re.compile(r"port-ci-kit-v(\d+)")
+
+
+def kit_of(text):
+    """The Port CI kit a workflow's text pins (the highest port-ci-kit-vN it names), or None."""
+    return max((int(n) for n in KIT_RE.findall(text or "")), default=None)
+
+
+def port_ci_workflows(repo, ref):
+    """The Port CI workflows at `ref`: .github/workflows/port-ci.yml and each mod's port-ci-<NAME>.yml, sorted."""
+    r = git(repo, "ls-tree", "--name-only", ref, ".github/workflows/", check=False)
+    return sorted(f for f in (r.stdout.splitlines() if not r.returncode else [])
+                  if re.match(r"^\.github/workflows/port-ci(-[^/]+)?\.yml$", f))
+
+
+def kit_guard(repo, keep_refs, out=print):
+    """#425 item 8: after the merge (HEAD), a Port CI workflow whose kit is older than at the branch merged into or
+    its base (`keep_refs`: the release line's renders) was rolled back by the merge (the authors' branch carrying an
+    older render): that ref's copy, the release line's render at its kit, is restored and committed on its own. A kit
+    the merge raised stays. -> [(workflow, merged kit, kept kit)]."""
+    back = []
+    names = sorted(set(port_ci_workflows(repo, "HEAD")).union(*(port_ci_workflows(repo, r) for r in keep_refs)))
+    for f in names:
+        now = kit_of(git(repo, "show", f"HEAD:{f}", check=False).stdout)
+        best = None
+        for r in keep_refs:
+            k = kit_of(git(repo, "show", f"{r}:{f}", check=False).stdout)
+            if k is not None and (best is None or k > best[0]):
+                best = (k, r)
+        if best and now is not None and now < best[0]:
+            git(repo, "checkout", best[1], "--", f)
+            back.append((f, now, best[0]))
+    if back:
+        git(repo, "commit", "-qm", "Keep the release line's Port CI kit over the merged older one (tools/port-sync.py)\n\n"
+            + "".join(f"{f}: kit v{n} restored over the merged v{o}.\n" for f, o, n in back))
+        for f, o, n in back:
+            out(f"port-sync: {f}: the merge rolled the Port CI kit back (v{n} -> v{o}): the release line's v{n} kept, "
+                "committed on its own")
+    return back
+
+
+def kit_check():
+    """#425 item 8: a merge from the authors' branch whose port-ci.yml pins an older kit keeps the port branch's
+    newer kit (restored and committed); a newer kit stays."""
+    ok = True
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        G = lambda r, *a: subprocess.run(["git", "-C", str(r), "-c", "user.name=a", "-c", "user.email=a@a", *a],
+                                         check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+        wf = ".github/workflows/port-ci.yml"
+        up, fork = d / "up", d / "fork"
+        up.mkdir(); G(up, "init", "-q", "-b", "main")
+        (up / ".github/workflows").mkdir(parents=True)
+        (up / wf).write_text("# port-ci-kit-v110\nuses: x/port-ci-kit-v110\n", encoding="utf-8")
+        (up / "A.java").write_text("a\n", encoding="utf-8"); G(up, "add", "-A"); G(up, "commit", "-qm", "base")
+        subprocess.run(["git", "clone", "-q", str(up), str(fork)], check=True, capture_output=True)
+        G(fork, "config", "user.name", "a"); G(fork, "config", "user.email", "a@a")
+        G(fork, "checkout", "-qb", "neoforge-1.21.8")
+        (fork / "A.java").write_text("a ported\n", encoding="utf-8")
+        G(fork, "commit", "-qam", "the port, its workflow at kit 110 as the authors' branch had it")
+        (up / wf).write_text("# port-ci-kit-v98\nuses: x/port-ci-kit-v98\non: push\n", encoding="utf-8")
+        (up / "B.java").write_text("b\n", encoding="utf-8"); G(up, "add", "-A"); G(up, "commit", "-qm", "authors, an old render")
+        log = []
+        rc = sync(fork, "neoforge-1.21.8", "origin/main", out=log.append)
+        ok &= rc == 0 and kit_of((fork / wf).read_text(encoding="utf-8")) == 110 and (fork / "B.java").is_file() \
+            and any("rolled the Port CI kit back (v110 -> v98)" in l for l in log) \
+            and not G(fork, "status", "--porcelain") and "Port CI kit" in G(fork, "log", "-1", "--format=%s")
+        (fork / wf).write_text("# port-ci-kit-v120\nuses: x/port-ci-kit-v120\n", encoding="utf-8")
+        G(fork, "commit", "-qam", "a merge that brought a newer kit")
+        log = []
+        ok &= kit_guard(fork, ["HEAD~1"], log.append) == [] and kit_of((fork / wf).read_text(encoding="utf-8")) == 120
+    if not ok:
+        print("FAIL: port-sync kit guard", log)
+    return ok
 
 
 def base_commit_check():
@@ -279,6 +359,7 @@ def self_check():
             and any("REFUSED" in l and "has diverged" in l and "run port-sync again" in l for l in log) \
             and git(fork, "rev-parse", "HEAD").strip() == head and not (fork / ".git/MERGE_HEAD").exists()
     ok &= base_commit_check()
+    ok &= kit_check()
     print("self-check:", "OK" if ok else "FAIL")
     return 0 if ok else 1
 
