@@ -13,6 +13,9 @@
 # (tools/promotion-review.py pack) and uploads it to the tag's release, for the promotion review page; a run
 # dispatched with known_good that comes back green makes its tag the mod's known good (playtest/known-good/<mod>.json).
 # A tag no leg runs for (a mod of the repository with no playtests) runs the plan job only and stores no record.
+# The plan job first lints every playtest the tag runs (playtest-ci.py lint, the check playtest.py run makes before it
+# boots the carrier): a script the grammar refuses, or a missing one, fails the run in seconds, before any Windows job
+# installs a game, and stores no record; a lint warning fails nothing.
 name: playtest-ci
 
 on:
@@ -62,6 +65,11 @@ jobs:
           cat "$RUNNER_TEMP/m.txt"
           python3 -c "import json,sys; print('out=' + json.dumps(dict(l.rstrip('\n').split('=', 1) for l in open(sys.argv[1], encoding='utf-8') if '=' in l)))" \
             "$RUNNER_TEMP/m.txt" >> "$GITHUB_OUTPUT"
+      - name: Lint the playtests this tag runs (seconds, before any game is installed)
+        if: fromJSON(steps.m.outputs.out).runs == 'true'
+        run: |
+          python3 kit/tools/playtest-ci.py lint --config repo/.github/playtest-ci.json --tag "$TAG" \
+            --slug "${{ github.repository }}" --repo repo
 
 #LEG-BEGIN
   __LEG__:

@@ -325,14 +325,19 @@ final class PlaytestRunner {
                 if (t.isEmpty()) throw new ScriptError(no, "@type \"<text>\"");
                 return new TypeOp(no, text, t);
             }
-            case "@expect":
+            case "@expect": {
+                String[] k = arg.split("\\s+", 2);
+                if (k[0].equalsIgnoreCase("command")) return ExpectCommandOp.parse(no, text, k.length > 1 ? k[1] : "");
                 return ExpectOp.parse(no, text, arg);
+            }
             case "@shot": {
                 if (!arg.matches("[A-Za-z0-9._-]+")) throw new ScriptError(no, "@shot <name> (letters, digits, . _ -)");
                 return new ShotOp(no, text, arg);
             }
             case "@fight":
                 return FightOp.parse(no, text, arg);
+            case "@mine":
+                return MineOp.parse(no, text, arg);
             case "@goto": {
                 Matcher m = Pattern.compile("structure\\s+(#?[a-z0-9_.-]+:[a-z0-9_./-]+)(?:\\s+in\\s+([a-z0-9_.-]+:[a-z0-9_./-]+))?").matcher(arg);
                 if (!m.matches()) throw new ScriptError(no, "@goto structure <id or #tag> [in <dimension>]");
@@ -340,7 +345,7 @@ final class PlaytestRunner {
             }
             default:
                 throw new ScriptError(no, "unknown directive " + dir + " (known: @intent @step @assert @wait @aim @key @click @type "
-                    + "@expect @shot @fight @goto @repeat @allow @world @continue-on-fail @end)");
+                    + "@expect @shot @fight @mine @goto @repeat @allow @world @continue-on-fail @end)");
         }
     }
 
@@ -1052,6 +1057,143 @@ final class PlaytestRunner {
         @Override Res tick(PlaytestRunner r, Minecraft mc) { return pass(""); }
     }
 
+    /**
+     * <b>@mine pos &lt;x&gt; &lt;y&gt; &lt;z&gt; within &lt;duration&gt;</b> ({@code ~} relative to where he stands): break one
+     * block the way a player does. Every tick he looks at the block's centre and the attack key stays held, so the game's
+     * own mining does the work: its speed for what is in his hand, its cracks and sounds, the server's checks. No fixed
+     * hold: an aim that settles late or a slow tick only takes longer. PASS when the SERVER says the block is air; FAIL at
+     * the time limit (counted from the first swing) naming the block, where the crosshair is, what is in his hand and his
+     * game mode; FAIL at once when the block is already air (nothing to mine: the coordinates are wrong) or out of reach.
+     * The game mines only while it counts the mouse as grabbed (its window focused); where it does not, the grab flag is
+     * set for this line, said in the result, and put back after.
+     */
+    static final class MineOp extends Op {
+        static final String USAGE = "@mine pos <x> <y> <z> within <duration>";
+        static final int POLL = 5;              // ticks between asking the server whether the block is gone
+        final String[] c;
+        final int limit;
+        net.minecraft.core.BlockPos pos;
+        Vec3 centre;
+        KeyMapping km;
+        Object mouse;
+        int t;
+        boolean pressed, grabSet, asked;
+        String block = "", how = "", grabNote = "";
+        volatile String server;                 // the server's answer: "" air, "?<why>" no answer, else the block's id
+
+        MineOp(int no, String text, String[] c, int limit) { super(no, text); this.c = c; this.limit = limit; }
+
+        static MineOp parse(int no, String text, String arg) throws ScriptError {
+            Matcher m = Pattern.compile("pos\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+within\\s+(\\S+)").matcher(arg.trim());
+            if (!m.matches()) throw new ScriptError(no, USAGE);
+            String[] c = {m.group(1), m.group(2), m.group(3)};
+            for (String x : c) coord(x, no);
+            int limit = ticks(m.group(4), no);
+            if (limit < 1) throw new ScriptError(no, "@mine: within at least 1t");
+            return new MineOp(no, text, c, limit);
+        }
+
+        String at() { return pos.getX() + " " + pos.getY() + " " + pos.getZ(); }
+
+        @Override Res start(PlaytestRunner r, Minecraft mc) {
+            t = 0; pressed = false; grabSet = false; asked = true; block = ""; how = ""; grabNote = ""; server = null;
+            var p = mc.player;
+            double[] base = {p.getX(), p.getY(), p.getZ()};
+            int[] b = new int[3];
+            for (int i = 0; i < 3; i++) {
+                String s = c[i];
+                b[i] = (int) Math.floor(s.startsWith("~") ? base[i] + (s.length() > 1 ? Double.parseDouble(s.substring(1)) : 0) : Double.parseDouble(s));
+            }
+            pos = new net.minecraft.core.BlockPos(b[0], b[1], b[2]);
+            centre = new Vec3(b[0] + 0.5, b[1] + 0.5, b[2] + 0.5);
+            km = mc.options.keyAttack;
+            mouse = R.get(mc, "mouseHandler");
+            double d = p.getEyePosition().distanceTo(centre);
+            Object reach = R.call(p, "blockInteractionRange");     // by reflection: absent, no check
+            if (reach instanceof Double rr && d > rr + 0.87) {     // 0.87: the centre is up to half a diagonal from a face
+                return fail(String.format(Locale.ROOT, "the block at %s is out of reach (%.1f blocks from his eyes; reach %.1f): "
+                    + "tp him closer first", at(), d, rr));
+            }
+            r.serverBlock(mc, pos, x -> server = x);
+            return null;
+        }
+
+        @Override Res tick(PlaytestRunner r, Minecraft mc) {
+            t++;
+            String s = server;
+            if (block.isEmpty()) {              // the first answer: what is there to mine
+                if (s == null) return t > COMMAND_TIMEOUT_TICKS ? fail("no answer from the server about the block at " + at()) : null;
+                if (s.startsWith("?")) return fail("the block at " + at() + ": " + s.substring(1));
+                if (s.isEmpty()) return fail("the block at " + at() + " is already air: nothing to mine (wrong coordinates? "
+                    + "~ is where he stands)");
+                block = s; server = null; asked = false; t = 0;
+            } else if (s != null) {
+                if (s.isEmpty()) {
+                    return pass(block + " at " + at() + " broken after " + ticksText(t) + " (attack: " + how + ")"
+                        + (grabSet ? "; the game window was not focused: the mouse-grab flag was set for this line" : ""));
+                }
+                server = null; asked = false;
+            }
+            var p = mc.player;
+            if (mc.level.getBlockState(pos).isAir()) {
+                // gone on his side: let go at once, so the held key does not start on the block behind it, and ask the
+                // server (which can still put it back: then he takes hold again)
+                release(mc);
+                if (!asked) { asked = true; r.serverBlock(mc, pos, x -> server = x); }
+            } else {
+                lookAt(p, centre);
+                r.pick(mc);
+                if (!pressed) { how = Input.press(mc, km, true); pressed = true; }
+                if (!km.isDown()) km.setDown(true);      // the first press of an unfocused window can grab instead
+                Object grabbed = mouse == null ? null : R.call(mouse, "isMouseGrabbed");
+                if (grabbed == null) {
+                    grabNote = "; could not ask whether the mouse is grabbed (no MouseHandler.isMouseGrabbed on this version): "
+                        + "an unfocused window may never mine";
+                } else if (Boolean.FALSE.equals(grabbed) && mc.screen == null) {
+                    Field f = R.field(mouse.getClass(), "mouseGrabbed");
+                    try {
+                        if (f == null) throw new NoSuchFieldException("mouseGrabbed");
+                        f.setBoolean(mouse, true); grabSet = true; grabNote = "";
+                    } catch (Exception e) {
+                        grabNote = "; the game window is not focused and the mouse-grab flag could not be set (" + e + "): "
+                            + "the held attack key does not mine until it is";
+                    }
+                }
+                if (!asked && t % POLL == 0) { asked = true; r.serverBlock(mc, pos, x -> server = x); }
+            }
+            if (t >= limit) {
+                return fail(block + " at " + at() + " is still there after " + ticksText(limit) + "; crosshair " + crosshair(r, mc)
+                    + "; in hand " + p.getMainHandItem().getHoverName().getString() + "; mode "
+                    + String.valueOf(R.call(mc.gameMode, "getPlayerMode")).toLowerCase(Locale.ROOT)
+                    + (mc.screen != null ? "; a screen is open (" + mc.screen.getClass().getSimpleName() + "): mining needs none" : "")
+                    + grabNote);
+            }
+            return null;
+        }
+
+        String crosshair(PlaytestRunner r, Minecraft mc) {
+            r.pick(mc);
+            if (mc.hitResult instanceof net.minecraft.world.phys.BlockHitResult bh && bh.getType() == HitResult.Type.BLOCK) {
+                var q = bh.getBlockPos();
+                return "on the block at " + q.getX() + " " + q.getY() + " " + q.getZ() + (q.equals(pos) ? " (this one)" : " (another, in the way)");
+            }
+            return r.pickDesc(mc);
+        }
+
+        void release(Minecraft mc) {
+            if (pressed) { Input.press(mc, km, false); km.setDown(false); pressed = false; }
+        }
+
+        @Override void stop(PlaytestRunner r, Minecraft mc) {
+            release(mc);
+            if (grabSet) {
+                Field f = R.field(mouse.getClass(), "mouseGrabbed");
+                try { if (f != null) f.setBoolean(mouse, false); } catch (Exception ignored) { }
+                grabSet = false;
+            }
+        }
+    }
+
     /** @repeat N [until C] ... @end-repeat, and @repeat each <selector> max N [until C] ... @end-repeat.
      *  The block runs up to N times (each: up to N times for every entity the selector matched when the block began,
      *  `{it}` in its lines standing for that entity's UUID), stopping as soon as the command C succeeds (C may use
@@ -1259,7 +1401,7 @@ final class PlaytestRunner {
             List<String> tok = new ArrayList<>(List.of(arg.trim().split("\\s+")));
             if (tok.isEmpty() || tok.get(0).isEmpty()) throw new ScriptError(no, "@expect <kind> <match> [gone] [within <duration>]");
             String kind = tok.remove(0).toLowerCase(Locale.ROOT);
-            if (!KINDS.contains(kind)) throw new ScriptError(no, "unknown @expect kind '" + kind + "' (kinds: " + String.join(" ", new java.util.TreeSet<>(KINDS)) + ")");
+            if (!KINDS.contains(kind)) throw new ScriptError(no, "unknown @expect kind '" + kind + "' (kinds: " + String.join(" ", new java.util.TreeSet<>(KINDS)) + ", and command)");
             int within = DEFAULT_EXPECT_TICKS;
             boolean explicit = false;
             if (tok.size() >= 2 && tok.get(tok.size() - 2).equals("within")) {
@@ -1305,6 +1447,64 @@ final class PlaytestRunner {
             }
             if (hit == null) return pass(what + " gone");
             if (t++ >= window) return fail(what + " still present after " + ticksText(window) + ": " + hit);
+            return null;
+        }
+    }
+
+    /**
+     * <b>@expect command &lt;command&gt; [within &lt;duration&gt;]</b>: wait until a command succeeds. The command is sent
+     * again as soon as the server has answered the last try (about once a tick), and the line passes at the first
+     * success; at the time limit it FAILs naming the command and what its last try said. The one-line form of
+     * {@code @repeat N until <command>}: where a script would wait a fixed time for the world to catch up and then
+     * {@code @assert}, this waits exactly as long as the world needs, and no longer.
+     */
+    static final class ExpectCommandOp extends Op {
+        static final String USAGE = "@expect command <command> [within <duration>]";
+        final String cmd;
+        final int within;
+        volatile CmdResult res;
+        int t, tries;
+        String last = "";
+        ExpectCommandOp(int no, String text, String cmd, int within) { super(no, text); this.cmd = cmd; this.within = within; }
+
+        /** arg is what follows "@expect command". */
+        static ExpectCommandOp parse(int no, String text, String arg) throws ScriptError {
+            List<String> tok = new ArrayList<>(List.of(arg.trim().split("\\s+")));
+            int within = DEFAULT_EXPECT_TICKS;
+            if (tok.size() >= 2 && tok.get(tok.size() - 2).equals("within")) {
+                within = ticks(tok.remove(tok.size() - 1), no);
+                tok.remove(tok.size() - 1);
+            }
+            String c = String.join(" ", tok).trim();
+            if (c.startsWith("/")) c = c.substring(1);
+            if (c.isEmpty()) throw new ScriptError(no, USAGE);
+            return new ExpectCommandOp(no, text, c, within);
+        }
+
+        @Override Res start(PlaytestRunner r, Minecraft mc) {
+            t = 0; tries = 1; last = ""; res = null;
+            r.runCommand(mc, cmd, x -> res = x);
+            return null;
+        }
+
+        @Override Res tick(PlaytestRunner r, Minecraft mc) {
+            t++;
+            CmdResult x = res;
+            if (x != null) {
+                if (Boolean.TRUE.equals(x.success)) {
+                    return pass("/" + cmd + " succeeded after " + ticksText(t) + " (" + tries + " tr" + (tries == 1 ? "y" : "ies") + ")"
+                        + (x.said().isEmpty() ? "" : ": " + x.said()));
+                }
+                last = x.success == null ? (x.said().isEmpty() ? "no result" : x.said()) : (x.said().isEmpty() ? "failed" : x.said());
+            }
+            if (t >= within) {
+                return fail("/" + cmd + " did not succeed within " + ticksText(within) + " (" + tries + " tr"
+                    + (tries == 1 ? "y" : "ies") + "; last: " + (x == null && last.isEmpty() ? "no answer from the server" : last) + ")");
+            }
+            if (x != null) {                       // answered and not yet true: ask again
+                res = null; tries++;
+                r.runCommand(mc, cmd, y -> res = y);
+            }
             return null;
         }
     }
@@ -1981,7 +2181,8 @@ final class PlaytestRunner {
     private int loadWait = 0;
 
     static boolean isInput(Op op) {
-        return op instanceof KeyOp || op instanceof ClickOp || op instanceof TypeOp || op instanceof AimOp || op instanceof FightOp;
+        return op instanceof KeyOp || op instanceof ClickOp || op instanceof TypeOp || op instanceof AimOp || op instanceof FightOp
+                || op instanceof MineOp;
     }
 
     static boolean loadingScreen(Screen sc) {
@@ -2257,6 +2458,28 @@ final class PlaytestRunner {
 
     // ═══════════════════════════════════════════════════════════════════════════════════ commands
     /** Run a command as the player on the integrated server (its own command source, so the result and failure text come back). */
+    /** The block at pos in his dimension, as the SERVER has it: "" for air, the block's id ("minecraft:oak_log"), or
+     *  "?<why>" when it cannot be read. */
+    void serverBlock(Minecraft mc, net.minecraft.core.BlockPos pos, Consumer<String> done) {
+        IntegratedServer server = mc.getSingleplayerServer();
+        if (server == null || mc.level == null) { done.accept("?no integrated server"); return; }
+        Object dim = mc.level.dimension();
+        server.execute(() -> {
+            String out = "?the server has no level " + dim;
+            try {
+                for (net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
+                    if (!level.dimension().equals(dim)) continue;
+                    var st = level.getBlockState(pos);
+                    // Block.toString() is "Block{<id>}" on every version; no registry type named
+                    out = st.isAir() ? "" : st.getBlock().toString().replaceAll("^Block\\{(.*)\\}$", "$1");
+                }
+            } catch (Throwable t) {
+                out = "?" + t;
+            }
+            done.accept(out);
+        });
+    }
+
     /** The floor of the start piece of structure `what` whose start is in the chunk at block (x, z) in dimension dim:
      *  {x, y, z} at the centre of its box, one block above its bottom; {} when that chunk records no start of `what`.
      *  Only `what`'s own start: the chunk can also hold another structure's (measured: a mineshaft's, underground,

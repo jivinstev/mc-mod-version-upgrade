@@ -377,6 +377,13 @@ A command that fails fails its step. The directives are:
 - checks: `@assert <command>`, and `@expect sound|subtitle|chat|title|actionbar|bossbar|screen|error <match> [gone]
   [within 10s]` (a chat line counts from the step's start; in the first step, from the moment he joined, so a mod's
   arrival words are seen even when they come before the script's first step starts);
+- waiting for the world: `@expect command <command> [within 10s]` sends the command again as soon as the server has
+  answered the last try (about once a tick) and passes at its first success; at the time limit it fails naming the
+  command and what its last try said. Use it where a script would otherwise `@wait` a fixed time and then `@assert`:
+  that races the world, and fails at a different step on each run while the mod is correct. `playtest-lint.py` warns
+  (never blocks a run) about an `@assert` right after a fixed `@wait` that follows `@expect chat|actionbar|title`, and
+  suggests the `@expect command` line; a comment line `# playtest-lint: allow <reason>` just above the `@assert` says
+  the fixed wait is meant and silences it;
 - player inputs: `@aim entity|pos|look`, `@key <key mapping> [hold 5t]`, `@click slot N | button "text" | item "name"`
   (a button's or item's text may be `/regex/`: the first that matches is clicked, so a script takes whichever of
   several choices a page offers; a slot or item click may end in `right`, which puts one item of a carried stack down, or `shift`, which moves the
@@ -393,6 +400,11 @@ A command that fails fails its step. The directives are:
   a step aside when walking makes no headway; with a box he does not walk out of it, and walks back in if a hit knocks
   him out. Who is left is the server's answer, not the client's view. It fails at the time limit naming each one left
   and where, and fails when it matches nothing alive at all;
+- breaking a block: `@mine pos <x> <y> <z> within 20s` (`~` relative to him) looks at the block's centre every tick
+  and holds the attack key until the server says it is air, so the game mines it at the speed of what is in his hand
+  and a late aim or a slow tick only takes longer (a fixed `@key key.attack hold 80t` fails then). It fails at the
+  time limit naming the block, the crosshair, his hand and game mode, and fails at once when the block is already air
+  or out of reach;
 - control and evidence: `@wait`, `@allow error <regex>`, `@shot <name>` (a name starting `hero`, `@shot hero-boss-down`, is a hero shot the promotion review pins first), `@continue-on-fail` and `@end`.
 - header only: `@world [flat|normal] [structures] [seed=<n>]` (default flat, seed 0; `structures` adds the flat world's villages and strongholds) and `@continue-on-fail`. An `@intent` inside a
   step is that step's purpose.
@@ -463,7 +475,11 @@ lines to `$PT_PROPS`), and `"home_prop"` gives every playtest a new empty folder
 default branch with the tag of every pre-release it cuts, a `-rN` re-cut included (a workflow_dispatch: a release made
 with the workflow token starts no workflow, and a release event would run the tag's commit, which does not carry this
 workflow). Port CI workflows rendered before that are stale (`port-ci.py check`), so the weekly round regenerates them.
-It also runs by hand with a tag. A tag no leg runs for runs no playtest and stores no record. Every shard runs on `windows-latest`:
+It also runs by hand with a tag. A tag no leg runs for runs no playtest and stores no record. Before any game is
+installed, its first job lints every playtest the tag runs (`playtest-ci.py lint --config FILE --tag TAG --repo DIR`:
+the check `playtest.py run` makes before it boots the carrier), so a script the grammar refuses, or one the config
+names that is missing, fails the run in seconds and stores nothing; a lint warning fails nothing. A repository whose
+`playtest-ci.yml` was installed before this step gets it by installing again. Every shard runs on `windows-latest`:
 - it installs that tag's pre-release the way a player's launcher would (`real-install.py install --prerelease
   --with-carrier`), refusing a plan that installs any other release;
 - it puts Mesa's llvmpipe beside the game's `java.exe`;

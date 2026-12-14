@@ -6,12 +6,18 @@
     python3 tools/playtest-ci.py check   --repo DIR                                  # the config, read back and checked
     python3 tools/playtest-ci.py matrix  --config FILE --tag TAG                     # the jobs (GITHUB_OUTPUT lines)
     python3 tools/playtest-ci.py verify-plan --plan FILE --tag TAG                   # the instance runs THAT release
+    python3 tools/playtest-ci.py lint    --config FILE --tag TAG --repo DIR          # the scripts TAG runs, linted
     python3 tools/playtest-ci.py shard   --out DIR --tag TAG --leg LEG --shard N [--run-url URL]   # DIR/shard.json
     python3 tools/playtest-ci.py record  --tag TAG --shards DIR [--run-url URL] [--out FILE]      # one record per tag
     python3 tools/playtest-ci.py storable --record FILE                              # exit 0 every leg ran, 1 not
     python3 tools/playtest-ci.py verdict --record FILE                               # exit 0 green, 1 not
     python3 tools/playtest-ci.py known-good --record FILE --tag TAG --data-dir DIR   # green: DIR/playtest/known-good/<mod>.json
     python3 tools/playtest-ci.py --self-check
+
+Before any game is installed, the plan job lints every playtest the tag will run (`lint`: playtest.py's own check,
+the one `playtest.py run` makes before it boots the carrier), so a script the grammar refuses, or one the config names
+that is not there, fails the run in seconds instead of after a Windows install per shard; a warning is printed and
+fails nothing.
 
 A repository opts in with `.github/playtest-ci.json` (nothing changes for one without it):
 
@@ -382,6 +388,43 @@ def cmd_matrix(a):
     return 0
 
 
+def playtest_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("playtest_for_ci", ROOT / "tools" / "playtest.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def lint_playtests(cfg, tag, repo):
+    """-> (lines, failed): every playtest a leg runs for `tag` (each once, in the config's order), checked as
+    `playtest.py run` checks it before it boots the carrier; a missing script is a failure, a warning is not."""
+    _mc, m = matrix(cfg, tag)
+    names = []
+    for rows in m.values():
+        for row in rows:
+            names += [n for n in row["playtests"] if n not in names]
+    pt, lines, failed = playtest_mod(), [], 0
+    for n in names:
+        f = pathlib.Path(repo) / n
+        if not f.is_file():
+            lines.append(f"{n}: not found (named in {CONFIG})"); failed += 1; continue
+        probs = pt.parse(f.read_text(encoding="utf-8"))["problems"]
+        bad = [x for x in probs if not x[1].startswith(("no @intent", "warning:"))]
+        lines += [f"{n}:{no}: {msg}" for no, msg in probs]
+        lines.append(f"{n}: {'FAIL' if bad else 'OK'}"); failed += bool(bad)
+    return lines, failed
+
+
+def cmd_lint(a):
+    cfg = load_config(pathlib.Path(a.config).read_text(encoding="utf-8"), a.slug)
+    lines, failed = lint_playtests(cfg, a.tag, a.repo)
+    print("\n".join(lines) or f"playtest-ci: no playtest runs for {a.tag}")
+    print(f"playtest-ci: lint: {failed} playtest(s) the carrier would refuse" if failed
+          else f"playtest-ci: lint: every playtest {a.tag} runs is clean")
+    return 1 if failed else 0
+
+
 def cmd_verify_plan(a):
     why = verify_plan(json.loads(pathlib.Path(a.plan).read_text(encoding="utf-8")), a.tag)
     print(f"playtest-ci: {why}" if why else f"playtest-ci: the plan installs {a.tag}")
@@ -588,6 +631,28 @@ def self_check():
     expect("known_good:" in tpl and "promotion-review.py pack" in tpl and "gh release upload \"$TAG\"" in tpl
            and "playtest-ci.py\" known-good" in tpl and "continue-on-error: true" in tpl,
            "the workflow packs the screenshots onto the release and writes a green known_good run's pointer")
+    # #426: the plan job lints the scripts this tag runs before any game is installed
+    expect("playtest-ci.py lint --config repo/.github/playtest-ci.json" in tpl
+           and tpl.index("playtest-ci.py lint") < tpl.index("#LEG-BEGIN"),
+           "the plan job lints the tag's playtests, before any leg installs a game")
+    with tempfile.TemporaryDirectory() as d:
+        rp = pathlib.Path(d)
+        (rp / "p").mkdir()
+        (rp / "p/01.playtest").write_text("@intent x\n@step a\nsay hi\n", encoding="utf-8")
+        (rp / "p/02.playtest").write_text("@intent x\n@step a\n@frobnicate\n", encoding="utf-8")
+        (rp / "p/06.playtest").write_text("@intent x\n@step a\nsay go\n@expect chat go\n@wait 2s\n"
+                                          "@assert execute if entity @s\n", encoding="utf-8")
+        lines, failed = lint_playtests(cfg, "mod-1.2.3-mc1.21.10", d)
+        expect(failed == 1 and "p/02.playtest:3: unknown directive @frobnicate" in "\n".join(lines)
+               and "p/02.playtest: FAIL" in lines and "p/01.playtest: OK" in lines and "p/06.playtest: OK" in lines
+               and any(x.startswith("p/06.playtest:6: warning:") for x in lines)
+               and not any("05m" in x for x in lines),
+               f"the tag's own legs' scripts are linted; a refused one fails, a warning does not: {lines}")
+        lines, failed = lint_playtests(cfg, "mod-1.2.3-mc26.3", d)
+        expect(failed == 2 and "p/05m.playtest: not found (named in .github/playtest-ci.json)" in lines,
+               f"a playtest the config names that is not there fails: {lines}")
+        (rp / "p/02.playtest").write_text("@intent x\n@step a\nsay ok\n", encoding="utf-8")
+        expect(lint_playtests(cfg, "mod-1.2.3-mc1.21.10", d)[1] == 0, "clean scripts pass")
     print("\n".join(bad) or "self-check: OK")
     return 1 if bad else 0
 
@@ -613,6 +678,11 @@ def main(argv=None):
     s = sub.add_parser("verify-plan")
     s.add_argument("--plan", required=True)
     s.add_argument("--tag", required=True)
+    s = sub.add_parser("lint")
+    s.add_argument("--config", required=True)
+    s.add_argument("--tag", required=True)
+    s.add_argument("--repo", required=True, help="the checkout the config's playtest paths are relative to")
+    s.add_argument("--slug")
     s = sub.add_parser("shard")
     for k in ("--out", "--tag", "--leg", "--shard"):
         s.add_argument(k, required=True)
@@ -635,7 +705,7 @@ def main(argv=None):
     s.add_argument("--tag")
     a = ap.parse_args(argv)
     try:
-        return {"install": cmd_install, "check": cmd_check, "matrix": cmd_matrix, "verify-plan": cmd_verify_plan,
+        return {"install": cmd_install, "check": cmd_check, "matrix": cmd_matrix, "verify-plan": cmd_verify_plan, "lint": cmd_lint,
                 "shard": cmd_shard, "record": cmd_record, "storable": cmd_storable,
                 "verdict": cmd_verdict, "known-good": cmd_known_good}[a.cmd](a)
     except Bad as e:

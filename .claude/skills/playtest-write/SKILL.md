@@ -14,8 +14,10 @@ one `.playtest` file (UTF-8). The grammar is `tools/playtest-lint.py`'s docstrin
 - **A line without `@`** is a Minecraft command, run as the player typing it (the `/` is optional). A command that
   fails fails its step.
 - **`@intent`** says what the whole script proves. **`@step <name>`** starts a step.
-- **Checks:** `@assert <command>`, `@expect <kind> <match> [gone] [within <N>t|<N>s]`, `@allow error <regex>`.
-- **Player inputs:** `@aim`, `@key`, `@click`.
+- **Checks:** `@assert <command>`, `@expect <kind> <match> [gone] [within <N>t|<N>s]`, `@expect command <command>
+  [within <N>t|<N>s]` (waits until the command succeeds), `@allow error <regex>`.
+- **Player inputs:** `@aim`, `@key`, `@click`, `@fight`, and `@mine pos <x> <y> <z> within <N>s` (breaks one block,
+  holding attack until the server says it is air: never chop with a fixed `@key key.attack hold 80t`).
 - **Flow and evidence:** `@wait`, `@shot` (a name of letters, digits, `.`, `_` and `-`), `@end`.
 - **Header only:** `@world [flat|normal] [seed=<n>]` (default flat, seed 0) and `@continue-on-fail`.
 - **Automatic:** a new ERROR line in the log, or a WARN carrying an exception, fails the step unless `@allow error`
@@ -100,9 +102,12 @@ Each of these failed a real run:
   the `tp` and the hit. `execute as @e[type=X] run data merge entity @s {NoAI:1b}` keeps it there.
 - **Wait out death animations.** A boss with a long death (a `getDeathAnimationDuration`, say 160 ticks) is "dying"
   until it ends. It is then invisible to `@e` and refuses interaction. Wait the remaining ticks before the next step.
-- **Poll for what the mod checks periodically.** A mod that grants its quest stages from a timer (every 40 ticks,
-  say) grants them a little after the trigger, so a fixed `@wait` is either too short or slow. Poll, bounded:
-  `@repeat 20 until execute if entity @s[advancements={ns:stage=true}]`, then `@wait 10t`, then `@end-repeat`.
+- **Wait for the world, never a fixed time.** A mod that grants its quest stages from a timer (every 40 ticks, say),
+  or answers a chat line a few ticks later, changes the world a little after the trigger, so a fixed `@wait` before
+  an `@assert` is either too short (the step fails at random) or slow. Wait until it holds, in one line:
+  `@expect command execute if entity @s[advancements={ns:stage=true}] within 10s`. `playtest-lint.py` warns about an
+  `@assert` right after a fixed `@wait` that follows `@expect chat|actionbar|title`; where the fixed wait is the
+  point, a comment line `# playtest-lint: allow <reason>` just above the `@assert` says so.
 - **`@goto` lands inside the structure's start piece**, which can be enclosed: a village's start piece is its well.
   Step out onto open ground when the next step fights or trades: `spreadplayers ~ ~ 0 10 false @s`.
 - **The inventory is a hint, not a promise.** It reads lang keys, and a mod names items there that it registers only
