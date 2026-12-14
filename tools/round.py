@@ -4000,12 +4000,21 @@ def local_layout(d, ref):
     return None
 
 
+def frozen_path(st):
+    """The round's frozen plan: the path `init` recorded (--frozen, anywhere), else round/frozen.json in the round
+    directory (an adopted round writes it there). None when neither is a file (#424)."""
+    for p_ in ((st.data or {}).get("frozen"), st.rdir / "round/frozen.json"):
+        if p_ and pathlib.Path(p_).is_file():
+            return pathlib.Path(p_)
+    return None
+
+
 def t_freeze(st, it, log):
     v = it["version"]
     d = vco(st, it["fork"], v)
     cmd = [sys.executable, TOOLS / "fork-branches.py", "freeze", "--repo", d, "--target", v]
-    fz = st.rdir / "round/frozen.json"
-    if fz.is_file():                        # a plan that leaves the authors' code out freezes at the merge-base
+    fz = frozen_path(st)
+    if fz is not None:                      # a plan that leaves the authors' code out freezes at the merge-base
         cmd += ["--untaken-ok", fz]
     for lb in it["extra"]["libraries"]:
         tag = st.item(f"{st.fork(lb)['name']}@{v}:release")["result"].get("tag")
@@ -11306,6 +11315,21 @@ def self_check():
                 c_ = seen_cmds[-1]
                 expect(("--untaken-ok" in c_ and c_[c_.index("--untaken-ok") + 1] == str(fz_)) == present,
                        f"the freeze step passes --untaken-ok <round/frozen.json> exactly when the round has one: {c_}")
+            # #424: the plan recorded at init elsewhere (init --frozen PATH): the freeze reads that path, as every
+            # other step does, not only round/frozen.json
+            fz_else = tmp / "elsewhere" / "plan-frozen.json"
+            fz_else.parent.mkdir(parents=True, exist_ok=True)
+            fz_else.write_text("{}", encoding="utf-8")
+            fz_.unlink()
+            class _StFz(_St2):
+                data = {"plan": {"issue": 9}, "allow": [], "frozen": str(fz_else)}
+            seen_cmds.clear()
+            sh = rec_out("")
+            t_freeze(_StFz(), {"fork": "o/x", "version": "1.21.4", "extra": {"libraries": []}}, log_)
+            c_ = seen_cmds[-1]
+            expect("--untaken-ok" in c_ and c_[c_.index("--untaken-ok") + 1] == str(fz_else),
+                   f"#424: the freeze step passes the frozen plan recorded at init, wherever it is: {c_}")
+            fz_.write_text("{}", encoding="utf-8")
             # a head fix with no head cascade goes up on its fix/<ID> branch (--port-ref); a missing branch is a stop
             class _St3(_St2):
                 data = {"plan": {"issue": 9}, "frozen": str(fz_)}
