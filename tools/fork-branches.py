@@ -459,8 +459,31 @@ def rules_of(table_text):
     return hit
 
 
+def dedupe_table(table_text, warn=None):
+    """A chain table with each repeated row kept once (#424 item 7): a chain table joins a version's own rows, its
+    moves and the shared tables, and one row in two of them (a fork row the library later shipped) is a duplicate
+    prepare-sources' loader refuses, so a sync stopped on it. The same `from` with the same `to` again is dropped; with
+    a DIFFERENT `to` the first (nearest) one is kept and the other dropped with a warning (`warn(msg)`, default stderr):
+    the table is nearest first, so a version's own row wins over a shared one, as it did before a library row repeated it."""
+    warn = warn or (lambda m: print(m, file=sys.stderr))
+    seen, out = {}, []
+    for line in table_text.split("\n"):
+        body = line.strip()
+        if body and not body.startswith("#") and "\t" in line:
+            frm, to = (x.strip() for x in line.split("\t", 1))
+            if frm in seen:
+                if seen[frm] != to:
+                    warn(f"fork-branches: rename row {frm!r} -> {to!r} repeats an earlier row with a different target "
+                         f"({seen[frm]!r}): the earlier (nearer) row is kept")
+                continue
+            seen[frm] = to
+        out.append(line)
+    return "\n".join(out)
+
+
 def _rules_of(table_text):
     ps = _ps()
+    table_text = dedupe_table(table_text)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "t.tsv"
         f.write_text(table_text, encoding="utf-8")
@@ -8456,6 +8479,17 @@ def self_check():
         expect(got == "class X { a.C x; a.C y; }\n", f"a class renamed twice reaches its last name ({tbl!r}): {got!r}")
     got = apply_rules("class X { a.A x; }\n", rules_of("a.A\ta.B\na.B\ta.A\n"))
     expect(got == "class X { a.A x; }\n", f"a class renamed and renamed back: no loop, its own name: {got!r}")
+    # #424 item 7: a row in a version's own table and again in a shared table (the library shipped it later) is kept
+    # once, not refused by the loader; the same `from` with another target keeps the first (nearest) row, with a warning
+    warned = []
+    tbl = "# ---- 1.21.5\na.Old\ta.New\nmember:f\tg\n# ---- shared 1.21.5\n#!exhaustive\na.Old\ta.New\nmember:f\th\n#!strict\n"
+    expect(dedupe_table(tbl, warned.append).count("a.Old") == 1 and "member:f\th" not in dedupe_table(tbl, lambda m: None)
+           and len(warned) == 1 and "member:f" in warned[0], f"dedupe_table: identical row once, a conflict warned: {warned}")
+    try:
+        got = apply_rules("class X { a.Old o; void m() { o.f(); } }\n", rules_of(tbl))
+    except SystemExit as e:
+        got = f"refused: {e}"
+    expect(got == "class X { a.New o; void m() { o.g(); } }\n", f"a chain table with a row repeated: applied: {got!r}")
     mv = rules_of("a.b.Old\tc.d.Old\n")
     want = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { c.d.Old o; // a.b.Old here\n'
             '  String s = "c.d.Old // not a comment"; char c = \'"\'; String t = """\n  c.d.Old\n  """; /* a.b.Old */ c.d.Old p; }\n')
