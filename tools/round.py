@@ -4671,6 +4671,13 @@ def t_ledger(st, it, log):
                                             # suspected lines with no reason, added confirmed (titles)
     # N5: what this step refused before and the owner retried it over: left as it is, never a stop again
     held, refusing = set(it.get("result", {}).get("refused_disproofs", [])), set()
+    led_new = pathlib.Path(d) / ".port/KNOWN-ISSUES.json"
+    if not led_new.is_file() and any(fd.get("title") and "invalid" not in fd for x in st.items
+                                     if x["fork"] == it["fork"] and x["status"] == "ok" and x["version"] in order
+                                     for fd in x["result"].get("findings", [])):
+        # the round's first finding on a fork with no ledger yet: the ledger is made (empty, known-issues.py's own
+        # format) and the finding filed in it, never refused for want of the file (#425)
+        mod("ki").write_ledger(led_new, mod("ki").empty())
     if (pathlib.Path(d) / ".port/KNOWN-ISSUES.json").is_file():
         # LOWEST FIRST's findings: open at the lower versions, `lowest` moved down -- before the fixed@ statuses
         late = late_lowest(st, it["fork"])
@@ -11440,6 +11447,33 @@ def self_check():
                    and any("X-1" in r and "did not reach neoforge-1.21.4" in r for r in r_["refused"]),
                    f"the ledger step: fixed only where the branch carries the fix, review fixes and subject-found fixes "
                    f"counted: {note} {st1} {r_}")
+            # #425: a fork with no ledger yet (here single-version): its first finding makes .port/KNOWN-ISSUES.json,
+            # in known-issues.py's format, with the finding filed and committed -- never refused for want of the file
+            ln = tmp / "ledger-none"
+            ln.mkdir()
+            git(ln, "init", "-q", "-b", "neoforge-1.21.1")
+            (ln / "a.txt").write_text("a\n", encoding="utf-8")
+            git(ln, "add", "-A"); git(ln, "commit", "-qm", "start")
+            subprocess.run(["git", "clone", "-q", "--bare", str(ln), str(tmp / "ledger-none-origin.git")], check=True,
+                           capture_output=True)
+            git(ln, "remote", "add", "origin", str(tmp / "ledger-none-origin.git"))
+            git(ln, "fetch", "-q", "origin")
+
+            class _StNone(_St4):
+                path = str(tmp / "ledger-none-state.json")
+                items = [{"fork": "o/n", "version": "1.21.1", "step": "review", "status": "ok", "extra": {}, "result": {
+                    "findings": [{"title": "Tooltips are blank", "failure": "cosmetic", "visibility": "common",
+                                  "reach": "normal", "workaround": "no", "lowest": "1.21.1"}]}}]
+                def fork(self, _):
+                    return {"dir": str(ln), "head": "neoforge-1.21.1", "base": "1.21.1", "versions": [], "kind": "single",
+                            "name": "n"}
+            note_n, r_n = t_ledger(_StNone(), {"fork": "o/n", "version": "1.21.1", "extra": {}, "result": {}}, log_)
+            led_n = ln / ".port/KNOWN-ISSUES.json"
+            rows_n = mod("ki").read_ledger(led_n)["issues"] if led_n.is_file() else []
+            expect([e["title"] for e in rows_n] == ["Tooltips are blank"] and r_n.get("added") == [rows_n[0]["id"]]
+                   and not any("not ledgered" in r for r in r_n.get("refused", []))
+                   and git(ln, "ls-files", "--error-unmatch", ".port/KNOWN-ISSUES.json").returncode == 0,
+                   f"#425: the first finding on a fork with no ledger makes it and is filed there: {note_n} {r_n} {rows_n}")
             # a version branch's disproval: closed at the backlog job's version only, the entry's other versions as they
             # were (open stays open)
             subprocess.run([sys.executable, str(TOOLS / "known-issues.py"), "add", "--repo", str(lr), "--id", "X-7",
