@@ -16,7 +16,7 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
     @wait <N>t | <N>s              ticks or seconds (a second is 20 ticks)
     @aim entity <type id | selector> [if-present] | @aim pos <x> <y> <z> (~ relative) | @aim look <yaw> <pitch>
                                    (if-present: no such entity passes -- a repeated strike after the kill)
-    (before any input line -- @key, @click, @type, @aim, @fight -- the runner waits up to 60s while a vanilla loading
+    (before any input line -- @key, @click, @type, @aim, @fight, @mine -- the runner waits up to 60s while a vanilla loading
      screen is up, so an input is never lost to the level still loading)
     @key <mapping name> [hold <duration>]   a key mapping by name (key.attack, key.hotbar.1, a mod's own), or a raw
                                    key by its name (key.keyboard.escape, key.mouse.left); default hold 2t
@@ -44,6 +44,11 @@ The grammar (one line at a time; blank lines and '# comments' are ignored):
                                    walking makes no headway; with a box he does not walk out of it, and walks back in if a
                                    hit knocks him out. Who is left is the server's answer. PASS when every one is beaten;
                                    FAIL at the time limit naming each one left, or when it matches nothing alive at all
+    @mine pos <x> <y> <z> within <duration>   (~ relative to him; the block that holds that point) break one block the
+                                   way a player does: every tick he looks at its centre and the attack key stays held, so
+                                   the game mines it at the speed of what is in his hand; no fixed hold. PASS when the
+                                   server says it is air; FAIL at the time limit (from the first swing) naming the block,
+                                   the crosshair, his hand and game mode, and at once when it is already air or out of reach
     @repeat <N> [until <command>] ... @end-repeat   the block's lines up to N times, stopping when the command succeeds
     @repeat each <selector> max <N> [until <command>] ... @end-repeat
                                    the block for every entity the selector matched when it began, up to N times each
@@ -63,7 +68,7 @@ Standard library only.
 import pathlib, re, sys
 
 KINDS = ("sound", "subtitle", "chat", "title", "actionbar", "bossbar", "screen", "error")
-DIRECTIVES = ("@intent", "@step", "@assert", "@wait", "@aim", "@key", "@click", "@type", "@expect", "@shot", "@fight", "@goto", "@repeat",
+DIRECTIVES = ("@intent", "@step", "@assert", "@wait", "@aim", "@key", "@click", "@type", "@expect", "@shot", "@fight", "@mine", "@goto", "@repeat",
               "@end-repeat", "@allow",
               "@world", "@continue-on-fail", "@end")
 DURATION = re.compile(r"\d+(?:\.\d+)?[ts]")
@@ -314,6 +319,14 @@ def lint(text):
             elif m.group(3) and all(NUM.fullmatch(v) for v in m.group(3, 4, 5, 6)) and (
                     float(m.group(3)) > float(m.group(5)) or float(m.group(4)) > float(m.group(6))):
                 probs.append((no, "@fight inside <x0> <z0> <x1> <z1>: x0 <= x1 and z0 <= z1"))
+        elif d == "@mine":
+            m = re.fullmatch(r"pos\s+(\S+)\s+(\S+)\s+(\S+)\s+within\s+(\S+)", arg)
+            if not m or not all(_coord(v) for v in m.group(1, 2, 3)):
+                probs.append((no, "@mine pos <x> <y> <z> within <duration> (numbers, ~ relative)"))
+            elif not DURATION.fullmatch(m.group(4)):
+                probs.append((no, "@mine: within takes a duration (<N>t or <N>s)"))
+            elif float(m.group(4)[:-1]) * (20 if m.group(4).endswith("s") else 1) < 1:
+                probs.append((no, "@mine: within at least 1t"))
         elif d == "@goto":
             if not re.fullmatch(r"structure\s+#?[a-z0-9_.-]+:[a-z0-9_./-]+(\s+in\s+[a-z0-9_.-]+:[a-z0-9_./-]+)?", arg):
                 probs.append((no, "@goto structure <id or #tag> [in <dimension>]"))
@@ -342,10 +355,10 @@ def self_check():
         "@repeat each @e[tag=t] max 5 until execute unless entity {it}", "@aim entity {it}", "@fight {it} within 20s", "@end-repeat", "@aim pos ~ ~1 10", "@aim look 90 -10",
         "@key key.attack", "@key key.forward hold 20t", "@click slot 36", "@click slot 1 right", "@click slot 0 shift", '@click button "Done"', '@click item "Done"', '@click item "Oak Planks" shift', '@click item /Use my Claude|Use API keys/', '@click button /^Done$/', '@type "a red apple"',
         "@expect sound entity.zombie.* gone within 2s", "@expect subtitle /zombie (hurts|groans)/", "@expect error gone",
-        "@expect screen none", "@expect command execute if entity @e[tag=t] within 5s", "@expect command /say ok", "@fight @e[tag=wave] within 60s", "@fight @e[type=zombie] within 30s inside -15 -15 15 15", "@fight @e[tag=w] within 30s inside ~-10 ~-10 ~10 ~10", "@shot after-fight", "@assert execute if entity @s", "@step two", "@allow error Foo.*", "@end",
+        "@expect screen none", "@expect command execute if entity @e[tag=t] within 5s", "@expect command /say ok", "@fight @e[tag=wave] within 60s", "@fight @e[type=zombie] within 30s inside -15 -15 15 15", "@fight @e[tag=w] within 30s inside ~-10 ~-10 ~10 ~10", "@mine pos ~ ~1 ~2 within 10s", "@mine pos 10 -60 3.5 within 40t", "@shot after-fight", "@assert execute if entity @s", "@step two", "@allow error Foo.*", "@end",
         "@not-a-directive after end is ignored"])
     p, s = lint(good)
-    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 35, f"a script using every directive is clean: {p} {s}")
+    expect(p == [] and s["steps"] == ["one", "two"] and s["lines"] == 37, f"a script using every directive is clean: {p} {s}")
     for src, want in [("@step a\n@repeat each @e[tag=t] until execute unless entity {it}\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat until execute if entity @s\n@wait 1t\n@end-repeat", "bound N"),
                       ("@step a\n@repeat 3\n@wait 1t", "without @end-repeat"), ("@step a\n@end-repeat", "without @repeat"),
@@ -364,7 +377,10 @@ def self_check():
                       ("@step a\n@expect command execute if entity @s within soon", "within takes a duration"),
                       ("@step a\n@fight zombie within 30s", "@fight <selector or UUID>"), ("@step a\n@fight @e within soon", "within takes a duration"),
                       ("@step a\n@fight @e within 30s inside 5 5 -5 -5", "x0 <= x1"),
-                      ("@step a\n@fight @e within 10t", "at least 1s")):
+                      ("@step a\n@fight @e within 10t", "at least 1s"),
+                      ("@step a\n@mine ~ ~ ~ within 5s", "@mine pos"), ("@step a\n@mine pos ~ ~ within 5s", "@mine pos"),
+                      ("@step a\n@mine pos a b c within 5s", "@mine pos"), ("@step a\n@mine pos 1 2 3", "@mine pos"),
+                      ("@step a\n@mine pos 1 2 3 within soon", "@mine: within takes a duration"), ("@step a\n@mine pos 1 2 3 within 0s", "at least 1t")):
         p, _ = lint(bad)
         expect(any(want in m for _, m in p), f"{bad!r} -> a problem containing {want!r}: {p}")
     # #396: a 1.21 gamerule name runs on 26.x only through the runner's table; one it lacks is refused here

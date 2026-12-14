@@ -400,6 +400,11 @@ A command that fails fails its step. The directives are:
   a step aside when walking makes no headway; with a box he does not walk out of it, and walks back in if a hit knocks
   him out. Who is left is the server's answer, not the client's view. It fails at the time limit naming each one left
   and where, and fails when it matches nothing alive at all;
+- breaking a block: `@mine pos <x> <y> <z> within 20s` (`~` relative to him) looks at the block's centre every tick
+  and holds the attack key until the server says it is air, so the game mines it at the speed of what is in his hand
+  and a late aim or a slow tick only takes longer (a fixed `@key key.attack hold 80t` fails then). It fails at the
+  time limit naming the block, the crosshair, his hand and game mode, and fails at once when the block is already air
+  or out of reach;
 - control and evidence: `@wait`, `@allow error <regex>`, `@shot <name>` (a name starting `hero`, `@shot hero-boss-down`, is a hero shot the promotion review pins first), `@continue-on-fail` and `@end`.
 - header only: `@world [flat|normal] [structures] [seed=<n>]` (default flat, seed 0; `structures` adds the flat world's villages and strongholds) and `@continue-on-fail`. An `@intent` inside a
   step is that step's purpose.

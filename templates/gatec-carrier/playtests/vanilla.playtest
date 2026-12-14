@@ -146,6 +146,16 @@ scoreboard players add @s rep 1
 @end-repeat
 @assert execute if score @s rep matches 3
 
+@step mine a block
+# by hand in survival a log takes about 3 s: @mine holds the attack key on it until the server says it is air, so the
+# result does not hang on a fixed hold, a late aim or a slow tick
+gamemode survival
+item replace entity @s weapon.mainhand with minecraft:air
+setblock ~ ~1 ~2 minecraft:oak_log
+@mine pos ~ ~1 ~2 within 20s
+@assert execute if block ~ ~1 ~2 minecraft:air
+gamemode creative
+
 @step travel to a structure
 # the FLAT preset places villages: /locate finds one, and the player lands on the ground there
 @goto structure #minecraft:village

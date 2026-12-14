@@ -16,7 +16,8 @@ one `.playtest` file (UTF-8). The grammar is `tools/playtest-lint.py`'s docstrin
 - **`@intent`** says what the whole script proves. **`@step <name>`** starts a step.
 - **Checks:** `@assert <command>`, `@expect <kind> <match> [gone] [within <N>t|<N>s]`, `@expect command <command>
   [within <N>t|<N>s]` (waits until the command succeeds), `@allow error <regex>`.
-- **Player inputs:** `@aim`, `@key`, `@click`.
+- **Player inputs:** `@aim`, `@key`, `@click`, `@fight`, and `@mine pos <x> <y> <z> within <N>s` (breaks one block,
+  holding attack until the server says it is air: never chop with a fixed `@key key.attack hold 80t`).
 - **Flow and evidence:** `@wait`, `@shot` (a name of letters, digits, `.`, `_` and `-`), `@end`.
 - **Header only:** `@world [flat|normal] [seed=<n>]` (default flat, seed 0) and `@continue-on-fail`.
 - **Automatic:** a new ERROR line in the log, or a WARN carrying an exception, fails the step unless `@allow error`
