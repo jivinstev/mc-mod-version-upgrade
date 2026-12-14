@@ -1372,9 +1372,9 @@ def drift_stop(repo, a, props_file, drift_file, fetch=True):
     if upstream_reasons and not getattr(a, "accept_upstream_drift", False):
         note, why_not = untaken_ok(repo, a, rec, compared)
         if note:
-            append_drift(df, day, f"{a.target}: {note}: {'; '.join(upstream_reasons)}")
-            print(f"fork-port: upstream: drift not taken on purpose ({note}; recorded in "
-                  f"{df.relative_to(repo).as_posix()}): {'; '.join(upstream_reasons)}")
+            added = append_drift(df, day, f"{a.target}: {note}: {'; '.join(upstream_reasons)}")
+            print(f"fork-port: upstream: drift not taken on purpose ({note}; {'recorded' if added else 'already recorded'} "
+                  f"in {df.relative_to(repo).as_posix()}): {'; '.join(upstream_reasons)}")
             upstream_reasons = []
         elif why_not:
             print(f"fork-port: upstream: the round's frozen input does not cover this drift: {why_not}")
@@ -1387,8 +1387,9 @@ def drift_stop(repo, a, props_file, drift_file, fetch=True):
     if not reasons:
         return None
     if getattr(a, "accept_upstream_drift", False):
-        append_drift(df, day, f"{a.target}: accepted with --accept-upstream-drift: {'; '.join(reasons)}")
-        print(f"fork-port: upstream: drift ACCEPTED (--accept-upstream-drift, recorded in {df.relative_to(repo).as_posix()}): {'; '.join(reasons)}")
+        added = append_drift(df, day, f"{a.target}: accepted with --accept-upstream-drift: {'; '.join(reasons)}")
+        print(f"fork-port: upstream: drift ACCEPTED (--accept-upstream-drift, {'recorded' if added else 'already recorded'} "
+              f"in {df.relative_to(repo).as_posix()}): {'; '.join(reasons)}")
         return None
     return {"stop": "upstream moved since the buildout started: " + "; ".join(reasons), "code": DRIFT_EXIT,
             "detail": reasons, "choices": [f"bring it in: {kc}",
@@ -4345,10 +4346,16 @@ def self_check_freeze():
                and any("--accept-upstream-drift (recorded in .port/1.21.3/DRIFT.md)" in c for c in st["choices"]),
                f"the authors pushed: exit 19 naming the keep-current command and the version's DRIFT.md: {st}")
         a_.accept_upstream_drift = True
-        with contextlib.redirect_stdout(io.StringIO()):
+        said1, said2 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(said1):
             st = drift_stop(fork, a_, vbp, vdrift)
-        expect(st is None and "accepted" in vdrift.read_text(encoding="utf-8"),
-               "--accept-upstream-drift continues, recorded in DRIFT.md")
+        with contextlib.redirect_stdout(said2):
+            st2 = drift_stop(fork, a_, vbp, vdrift)
+        expect(st is None and st2 is None and vdrift.read_text(encoding="utf-8").count("accepted") == 1
+               and "(--accept-upstream-drift, recorded in" in said1.getvalue()
+               and "(--accept-upstream-drift, already recorded in" in said2.getvalue(),
+               f"--accept-upstream-drift continues, recorded in DRIFT.md once; again: already recorded: "
+               f"{said1.getvalue()!r} {said2.getvalue()!r}")
         vdrift.unlink()
         a_.accept_upstream_drift = False
         gf("merge", "-q", "--no-edit", "upstream/main")
@@ -4431,9 +4438,12 @@ def self_check_freeze():
         # #425: every gate run and freeze meets the same drift: DRIFT.md keeps one line for it, on any later day too
         before = vdrift.read_text(encoding="utf-8")
         for _i in range(2):
-            with contextlib.redirect_stdout(io.StringIO()):
+            said_ = io.StringIO()
+            with contextlib.redirect_stdout(said_):
                 drift_stop(fork, argparse.Namespace(**dict(vars(a_), untaken_ok=str(frozen))), fetch=False,
                            props_file=vbp, drift_file=vdrift)
+            expect("already recorded in" in said_.getvalue(),
+                   f"#425: a run that records nothing says the drift is already recorded: {said_.getvalue()!r}")
         expect(vdrift.read_text(encoding="utf-8") == before, f"#425: a repeated run appends nothing: {vdrift.read_text(encoding='utf-8')!r}")
         vdrift.write_text(re.sub(r"^- \d{4}-\d{2}-\d{2} ", "- 2000-01-01 ", before, flags=re.M), encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
