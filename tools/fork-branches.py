@@ -4045,7 +4045,14 @@ def apply_decisions(repo, path, gates="ab", say=print, budget=DEFAULT_BUDGET_LIN
                     patch = apply_rules(patch, rules_of(chain_table(read, t, chain(work, t))))
                 r = git(work, "apply", "--recount", "-", input=patch)
                 if r.returncode:
-                    failed.append(f"{c['id']} at {t}: the patch does not apply to {f}: {r.stderr.strip()[-200:]}"); continue
+                    # the change may be there already (a hand fix, an earlier run, a merge that carried it): the patch
+                    # then reverse-applies cleanly, and the decision is carried, not failed
+                    if git(work, "apply", "--recount", "--check", "-R", "-", input=patch).returncode:
+                        failed.append(f"{c['id']} at {t}: the patch does not apply to {f}: {r.stderr.strip()[-200:]}")
+                        continue
+                    say(f"fork-branches: --apply-decisions {t}: {c['id']} ({f}): its patch is in the file already "
+                        "(it reverse-applies): carried, the entry cleared")
+                    choice = "patch (already carried)"
             git(work, "add", "-A", "--", f)
             cleared.append(c)
             logged.append({"id": c["id"], "file": f, "version": t, "choice": choice, "by": a.get("by") or "?",
@@ -7570,6 +7577,40 @@ def _check_untaken_head(expect):
                f"a single-version fork: untaken names nothing: {out}")
 
 
+def _check_decision_carried(expect):
+    """#424 item 5: an answered `patch` whose change the version's file already holds (a hand fix, an earlier run)
+    reverse-applies: the decision counts as carried, its entry cleared, not as "not applied"."""
+    em = "src/main/java/com/example/mod/ExampleMod.java"
+    with tempfile.TemporaryDirectory() as d:
+        r, g, _run = _migrated_fixture(d)
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {em: ("Thing t;", "Thing t; int h5;")}, "1.21.5 hand change")
+        _authors(r, g, {em: ("Thing t;", "Thing t; int AUTHORS_FIX;")}, "authors")
+        pdir = pathlib.Path(d) / "plan"
+        rc, out = _quiet(cascade, r, "neoforge-1.21.1..1.21.5", "none", mode="apply", out_dir=pdir)
+        ents = [c for c in remerge_entries(ref_files(r, resolve_branch(r, "neoforge-1.21.5")).get(
+            ".port/1.21.5/REMERGE.json", b"")) if c.get("overlay") == em]
+        expect(len(ents) == 1, f"carried decision: the fixture's open entry at 1.21.5: {ents} {out[-400:]}")
+        if len(ents) != 1:
+            return
+        w5, _w = worktree_for(r, "1.21.5")
+        f = w5 / em
+        f.write_text(f.read_text(encoding="utf-8").replace("int h5;", "int h5; int AUTHORS_FIX;"), encoding="utf-8")
+        # the answer's patch is in the port branch's names (apply_decisions puts it through the version's rows)
+        patch = git(w5, "diff", "--", em).stdout.replace("new.Thing", "old.Thing").replace("newCall", "oldCall")
+        git(w5, "commit", "-qam", "1.21.5: the fixer's change, by hand", check=True)
+        dec = pathlib.Path(d) / "dec.json"
+        dec.write_text(json.dumps({"range": "neoforge-1.21.1..1.21.5", "decisions": [
+            {"id": ents[0]["id"], "choice": "patch", "patch": patch, "by": "fixer agent", "reason": "the fix"}]}),
+            encoding="utf-8")
+        rc, out = _quiet(apply_decisions, r, dec, "none", out_dir=pdir)
+        f5 = ref_files(r, resolve_branch(r, "neoforge-1.21.5"))
+        left = [c for c in remerge_entries(f5.get(".port/1.21.5/REMERGE.json", b"")) if c.get("overlay") == em]
+        expect(bool(patch.strip()) and rc == 0 and "NOT applied" not in out and "already" in out and not left
+               and f5[em].count(b"AUTHORS_FIX") == 1 and b"already carried" in f5.get(".port/DECISIONS.md", b""),
+               f"a patch already in the file: carried (it reverse-applies), the entry cleared, logged: {left} {out[-600:]}")
+
+
 def _check_random_sequences(expect, n=None, seed=20261017, say=None):
     """The invariant, under random sequences: after EVERY step, each authors' change a version has reached (its port
     commit at or under the version's port_taken) is in that version's file, or held there by an entry the done check
@@ -8957,6 +8998,7 @@ def self_check():
         _check_port_taken(expect)
         _check_deferred_integration(expect)
         _check_untaken_head(expect)
+        _check_decision_carried(expect)
         _check_prerelease_pin(expect)
         _check_ungated_rerun(expect)
         _check_regenerate(expect)
