@@ -459,19 +459,102 @@ def rules_of(table_text):
     return hit
 
 
+def dedupe_table(table_text, warn=None):
+    """A chain table with each repeated row kept once (#424 item 7): a chain table joins a version's own rows, its
+    moves and the shared tables, and one row in two of them (a fork row the library later shipped) is a duplicate
+    prepare-sources' loader refuses, so a sync stopped on it. The same `from` with the same `to` again is dropped. A
+    TYPE row with a DIFFERENT `to` keeps the first (nearest) one and drops the other with a warning (`warn(msg)`,
+    default stderr): the table is nearest first, so a version's own row wins over a shared one. A `member:` or `re:`
+    row with a different `to` is kept, so the loader refuses the table as before: one member name may be two
+    classes' methods, and no row can say which."""
+    warn = warn or (lambda m: print(m, file=sys.stderr))
+    seen, out = {}, []
+    for line in table_text.split("\n"):
+        body = line.strip()
+        if body and not body.startswith("#") and "\t" in line:
+            frm, to = (x.strip() for x in line.split("\t", 1))
+            if frm in seen:
+                if seen[frm] == to:
+                    continue
+                if not frm.startswith(("member:", "re:")):
+                    warn(f"fork-branches: rename row {frm!r} -> {to!r} repeats an earlier row with a different target "
+                         f"({seen[frm]!r}): the earlier (nearer) row is kept")
+                    continue
+            else:
+                seen[frm] = to
+        out.append(line)
+    return "\n".join(out)
+
+
+SECTION_RE = re.compile(r"^# ---- (?:moves |shared )?(\d[\w.-]*)")
+
+
+def row_versions(table_text):
+    """{row `from`: the Minecraft version of the chain table section it is in (`# ---- <v>`, `# ---- moves <v>
+    (generated)`, `# ---- shared <v>`)}; a row before any section header is absent (its version unknown)."""
+    out, cur = {}, None
+    for line in table_text.split("\n"):
+        m = SECTION_RE.match(line)
+        if m:
+            cur = m.group(1)
+            continue
+        body = line.strip()
+        if cur and body and not body.startswith("#") and "\t" in line:
+            out.setdefault(line.split("\t", 1)[0].strip(), cur)
+    return out
+
+
 def _rules_of(table_text):
     ps = _ps()
+    table_text = dedupe_table(table_text)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "t.tsv"
         f.write_text(table_text, encoding="utf-8")
-        tokens, regexes = ps.split_rules(ps.load_renames(str(f)))
-    pattern, table = ps.build_pattern(tokens)
+        rows = ps.load_renames(str(f))
+    tokens, regexes = ps.split_rules(rows)
+    vers = row_versions(table_text)
+    pattern, table = ps.build_pattern(compose_type_rows(tokens, vers))
     return regexes, pattern, table
+
+
+def compose_rows(rows):
+    """[(from, to, version or None)] -> [(from, the end of its chain)] (#424 item 6). One version's rows are one pass
+    (a swap A->B, B->A at one version stays a swap), and a version's rows rewrite the text the older versions' rows
+    made: so a row's target follows a row of a strictly NEWER version only (A->B at 1.21.3, B->C at 1.21.5: A reaches
+    C; W->X at 1.21.5, X->Y at 1.21.3: W stops at X, a name freed and reused). A row of no known version follows
+    nothing and is followed by nothing: a table with no section headers is one pass, as prepare-sources makes it."""
+    first = {}
+    for frm, to, v in rows:
+        first.setdefault(frm, (to, v))
+    out = []
+    for frm, to, v in rows:
+        cur, cv, seen = to, v, {frm}
+        while cv is not None and cur in first and cur not in seen:
+            nxt, nv = first[cur]
+            if nv is None or mc_key(nv) <= mc_key(cv):
+                break
+            seen.add(cur)
+            cur, cv = nxt, nv
+        out.append((frm, cur))
+    return out
+
+
+def compose_type_rows(tokens, versions=None):
+    """The type rows of a chain table with each chain followed to its end (compose_rows, by each row's section version
+    in `versions`): the type sweep is one pass over the text (a name it wrote is not read again), so a class renamed
+    A->B at one version and B->C at a newer one stopped at its middle name B. [(from, to, exhaustive)] in, the same
+    rows out, each `to` the end of its chain. Member and re: rows run in table order, as before: composing member rows
+    the same way changes what the rows alone make of a file a cascade already made, so such a file of an existing fork
+    would read as changed by hand (the fixture's 1.21.4 ExampleMod.java: x.newCall(), made by table order, where the
+    composed rows make x.newerCall()); that needs a migration first."""
+    versions = versions or {}
+    ends = compose_rows([(frm, to, versions.get(frm)) for frm, to, _ex in tokens])
+    return [(frm, end, ex) for (frm, end), (_f, _t, ex) in zip(ends, tokens)]
 
 
 def apply_rules(text, rules, implied=None):
     """`text` rewritten exactly as prepare-sources.py rewrites an authors' file: regex/member rules first, in table
-    order, then the type-token sweep, then the simple names that follow a renamed import (prepare-sources'
+    order, then the type-token sweep (its chains composed: compose_type_rows), then the simple names that follow a renamed import (prepare-sources'
     implied_renames: `implied`, else read from this text); CRLF kept."""
     regexes, pattern, table = rules
     crlf = "\r\n" in text
@@ -1823,6 +1906,77 @@ def merge_file(ours, base, theirs):
         return r.returncode == 0, r.stdout
 
 
+def _side_lines(base, side):
+    """(lines `side` added or rewrote against `base`, whether it only ADDED lines): difflib over the lines."""
+    import difflib
+    b, s = base.splitlines(), side.splitlines()
+    ops = difflib.SequenceMatcher(None, b, s, autojunk=False).get_opcodes()
+    return [ln for tag, _i1, _i2, j1, j2 in ops if tag != "equal" for ln in s[j1:j2]], \
+        all(tag in ("equal", "insert") for tag, *_ in ops)
+
+
+def _names_version(line, v):
+    """Does `line` (bytes) name Minecraft version v as a whole version (1.21.8 not inside 1.21.80 or 11.21.8)?"""
+    return re.search(rb"(?<![\d.])" + re.escape(v.encode()) + rb"(?![\d]|\.\d)", line) is not None
+
+
+ROW_LIST_FILES = ("tools/leak-rules.txt",)    # rows of one rules list, one rule a line: a merge-up's conflict on
+                                               # lines both sides only added is their union (#425 item 5)
+_ROW_KEY = re.compile(rb"^\s*([^\s#=:\[][^=:]*?)\s*(?:=|:(?=\s|$))")
+
+
+def _row_key(line):
+    """The key a line sets (`k=v`, `k = v`, `k: v`, `k:`), or None: a row like `re:pattern` (no space after the
+    colon) sets none."""
+    m = _ROW_KEY.match(line)
+    return m.group(1).strip() if m else None
+
+
+def _row_like(line):
+    """A line that is a row on its own (not blank, not indented, no header, no comment, opening no block): only such a
+    line both sides added is kept once in a union."""
+    k = line.rstrip(b"\r\n")
+    return bool(k.strip()) and k[:1] not in (b" ", b"\t", b"#", b"[") and not k.rstrip().endswith((b":", b"{", b"[", b"("))
+
+
+def resolve_side_conflict(ours, base, theirs, t, parent_version, union=False):
+    """#425 item 5: a conflict of a merge-up that has one right answer. -> (how, bytes) or None. "own pin", whatever the
+    file is called: every line each side changed names its own Minecraft version (t's side t, never the parent's;
+    the parent's side the parent's, never t's): a per-version pin (a lock file, a pinned dependency line) made from
+    the version's own branch.properties, so t keeps its own, never the parent's. "union", only for a declared row list
+    (`union`: ROW_LIST_FILES): both sides only ADDED lines: git merge-file --union keeps both, and a row-like line both
+    added is kept once; never when two added lines set one key (`k=`, `k:`: one would silently win). Any other
+    conflict (a YAML block, a properties key both changed) stays a conflict."""
+    if base is None or ours is None or theirs is None:
+        return None
+    o_lines, o_add = _side_lines(base, ours)
+    p_lines, p_add = _side_lines(base, theirs)
+    if parent_version and parent_version != t and o_lines and p_lines \
+            and all(_names_version(ln, t) and not _names_version(ln, parent_version) for ln in o_lines) \
+            and all(_names_version(ln, parent_version) and not _names_version(ln, t) for ln in p_lines):
+        return "own pin", ours
+    if not (union and o_add and p_add):
+        return None
+    keys = {}
+    for ln in o_lines + p_lines:
+        k = _row_key(ln)
+        if k is not None and keys.setdefault(k, ln) != ln:
+            return None                  # two alternatives for one key: a person's call
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        for n, data in (("o", ours), ("b", base), ("t", theirs)):
+            (d / n).write_bytes(data)
+        r = subprocess.run(["git", "merge-file", "-p", "-q", "--union", str(d / "o"), str(d / "b"), str(d / "t")],
+                           capture_output=True)
+    out, seen, have = [], set(), set(base.splitlines())
+    for ln in r.stdout.splitlines(keepends=True):     # a row both sides added, in two places: kept once
+        k = ln.rstrip(b"\r\n")
+        if k in have or not _row_like(k) or k not in seen:
+            out.append(ln)
+        seen.add(k)
+    return "union", b"".join(out)
+
+
 def port_taken(read, t):
     """The port branch commit version t has fully taken (.port/<t>/branch.properties port_taken=): the next carry starts
     there, so an authors' change a run did not take is offered again. None on a branch written before the key."""
@@ -2215,7 +2369,8 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
     the port branch it now carries, t's equal to t's rows over the port branch it carried) is re-made from the port
     branch's new file through t's rows; a file t dropped stays dropped; a conflicting derived file (gradle.properties,
     mods.toml, a mixin config) is the parent's with t's build keys applied; t's own generated workflows (port-ci.yml,
-    or each mod's port-ci-<NAME>.yml: branch_owned) are kept; the append-only records (DECISIONS.md, AUTHORS-REVIEWS.md) are a union. The authors' change to a file the parent does
+    or each mod's port-ci-<NAME>.yml: branch_owned) are kept; the append-only records (DECISIONS.md, AUTHORS-REVIEWS.md) are a union. A conflict resolve_side_conflict answers (a pin each
+    side made at its own version: t's kept; lines both sides only added: their union) is resolved too. The authors' change to a file the parent does
     not carry is carried from port_taken (the port commit t fully took) up, so a change a run did not take is offered
     again; when the parent is already in t only that carry runs.
     resolve=None: any other conflict aborts the merge, and a carried file t changed by hand gets an open REMERGE.json
@@ -2382,6 +2537,11 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
         notes.append(f"{len(unmerged)} file(s) the authors changed that {parent_name} does not carry and {t} changed by "
                      f"hand: {', '.join(unmerged[:4])}")
     props = parse_props(read_file(work / REC / t / BRANCH_PROPS))
+    side_base = git(repo, "merge-base", pre, parent_ref).stdout.strip() if conflicted else ""
+    side_skip = branch_owned(repo, pre, parent_ref) if conflicted else set()
+    side_gen = (generated_paths(repo, pre, t, "own", parent_ref) + generated_paths(repo, pre, t, "parent", parent_ref)
+                if conflicted else [])
+    under_any = lambda x, gs: any(x == g_ or x.startswith(g_.rstrip("/") + "/") for g_ in gs)
     for f in sorted(conflicted - resolved):
         if f in UNION_FILES:
             ours, theirs = blob_at(repo, pre, f) or b"", blob_at(repo, parent_ref, f) or b""
@@ -2418,6 +2578,18 @@ def merge_up(repo, work, t, parent_name, parent_ref, port_name, parent_version, 
             git(work, "add", "--", f)
             resolved.add(f)
             notes.append(f"{f}: {parent_name}'s, with {t}'s build keys")
+            continue
+        if f.endswith(".java") or head_only(f) or f in side_skip or under_any(f, side_gen):
+            continue                     # the rows, the head's files, generated and branch-owned files: handled below
+        side = resolve_side_conflict(blob_at(repo, pre, f), blob_at(repo, side_base, f) if side_base else None, theirs,
+                                     t, parent_version, union=f in ROW_LIST_FILES)
+        if side is not None:
+            (work / f).write_bytes(side[1])
+            git(work, "add", "--", f)
+            resolved.add(f)
+            notes.append(f"{f}: {t}'s own pin kept ({parent_name}'s names {parent_version}; regenerate it from {t}'s "
+                         "branch.properties if it is made from it)" if side[0] == "own pin" else
+                         f"{f}: both sides only added lines: the union kept")
     for f in sorted(x for x in changed if head_only(x)):
         if blob_at(repo, pre, f) is not None:
             git(work, "checkout", pre, "--", f)
@@ -4045,7 +4217,14 @@ def apply_decisions(repo, path, gates="ab", say=print, budget=DEFAULT_BUDGET_LIN
                     patch = apply_rules(patch, rules_of(chain_table(read, t, chain(work, t))))
                 r = git(work, "apply", "--recount", "-", input=patch)
                 if r.returncode:
-                    failed.append(f"{c['id']} at {t}: the patch does not apply to {f}: {r.stderr.strip()[-200:]}"); continue
+                    # the change may be there already (a hand fix, an earlier run, a merge that carried it): the patch
+                    # then reverse-applies cleanly, and the decision is carried, not failed
+                    if git(work, "apply", "--recount", "--check", "-R", "-", input=patch).returncode:
+                        failed.append(f"{c['id']} at {t}: the patch does not apply to {f}: {r.stderr.strip()[-200:]}")
+                        continue
+                    say(f"fork-branches: --apply-decisions {t}: {c['id']} ({f}): its patch is in the file already "
+                        "(it reverse-applies): carried, the entry cleared")
+                    choice = "patch (already carried)"
             git(work, "add", "-A", "--", f)
             cleared.append(c)
             logged.append({"id": c["id"], "file": f, "version": t, "choice": choice, "by": a.get("by") or "?",
@@ -7570,6 +7749,85 @@ def _check_untaken_head(expect):
                f"a single-version fork: untaken names nothing: {out}")
 
 
+def _check_decision_carried(expect):
+    """#424 item 5: an answered `patch` whose change the version's file already holds (a hand fix, an earlier run)
+    reverse-applies: the decision counts as carried, its entry cleared, not as "not applied"."""
+    em = "src/main/java/com/example/mod/ExampleMod.java"
+    with tempfile.TemporaryDirectory() as d:
+        r, g, _run = _migrated_fixture(d)
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {em: ("Thing t;", "Thing t; int h5;")}, "1.21.5 hand change")
+        _authors(r, g, {em: ("Thing t;", "Thing t; int AUTHORS_FIX;")}, "authors")
+        pdir = pathlib.Path(d) / "plan"
+        rc, out = _quiet(cascade, r, "neoforge-1.21.1..1.21.5", "none", mode="apply", out_dir=pdir)
+        ents = [c for c in remerge_entries(ref_files(r, resolve_branch(r, "neoforge-1.21.5")).get(
+            ".port/1.21.5/REMERGE.json", b"")) if c.get("overlay") == em]
+        expect(len(ents) == 1, f"carried decision: the fixture's open entry at 1.21.5: {ents} {out[-400:]}")
+        if len(ents) != 1:
+            return
+        w5, _w = worktree_for(r, "1.21.5")
+        f = w5 / em
+        f.write_text(f.read_text(encoding="utf-8").replace("int h5;", "int h5; int AUTHORS_FIX;"), encoding="utf-8")
+        # the answer's patch is in the port branch's names (apply_decisions puts it through the version's rows)
+        patch = git(w5, "diff", "--", em).stdout.replace("new.Thing", "old.Thing").replace("newCall", "oldCall")
+        git(w5, "commit", "-qam", "1.21.5: the fixer's change, by hand", check=True)
+        dec = pathlib.Path(d) / "dec.json"
+        dec.write_text(json.dumps({"range": "neoforge-1.21.1..1.21.5", "decisions": [
+            {"id": ents[0]["id"], "choice": "patch", "patch": patch, "by": "fixer agent", "reason": "the fix"}]}),
+            encoding="utf-8")
+        rc, out = _quiet(apply_decisions, r, dec, "none", out_dir=pdir)
+        f5 = ref_files(r, resolve_branch(r, "neoforge-1.21.5"))
+        left = [c for c in remerge_entries(f5.get(".port/1.21.5/REMERGE.json", b"")) if c.get("overlay") == em]
+        expect(bool(patch.strip()) and rc == 0 and "NOT applied" not in out and "already" in out and not left
+               and f5[em].count(b"AUTHORS_FIX") == 1 and b"already carried" in f5.get(".port/DECISIONS.md", b""),
+               f"a patch already in the file: carried (it reverse-applies), the entry cleared, logged: {left} {out[-600:]}")
+
+
+def _check_side_conflicts(expect):
+    """#425 item 5: a merge-up whose only conflicts are a per-version pin both sides re-pinned (t keeps its own) and a
+    rules list both sides only added lines to (the union) merges by itself, never stopping at a conflict."""
+    lock, rules = "examplemod/core.lock", "tools/leak-rules.txt"
+    ok = resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4", union=True)
+    expect(ok == ("union", b"a\nb\nc\n"), f"side conflicts: two added lines of a row list are a union: {ok}")
+    expect(resolve_side_conflict(b"a\nb\n", b"a\n", b"a\nc\n", "1.21.5", "1.21.4") is None,
+           "side conflicts: lines both added to a file that is no declared row list stay a conflict")
+    yb, yo = b"steps:\n  - run: a\n", b"steps:\n  - run: a\n  - uses: x/y@v1\n    with:\n      k: 1\n"
+    yt = b"steps:\n  - run: a\n  - uses: z/w@v2\n    with:\n      k: 2\n"
+    expect(resolve_side_conflict(yo, yb, yt, "1.21.5", "1.21.4") is None
+           and resolve_side_conflict(yo, yb, yt, "1.21.5", "1.21.4", union=True) is None,
+           "side conflicts: two YAML blocks added at one place stay a conflict (never a union that loses a `with:`)")
+    expect(resolve_side_conflict(b"x=0\nfoo=1\n", b"x=0\n", b"x=0\nfoo=2\n", "1.21.5", "1.21.4", union=True) is None
+           and resolve_side_conflict(b"x=0\nfoo = 1\n", b"x=0\n", b"x=0\nfoo: 2\n", "1.21.5", "1.21.4", union=True)
+           is None, "side conflicts: two added lines setting one key (k=, k =, k:) stay a conflict")
+    rl = resolve_side_conflict(b"[a]\nre:x\nre:y\n  i\nre:w\nre:u\n", b"[a]\nre:x\n",
+                               b"[a]\nre:x\nre:z\n  i\nre:v\nre:u\n", "1.21.5", "1.21.4", union=True)
+    expect(rl is not None and rl[1].count(b"  i\n") == 2 and rl[1].count(b"re:u\n") == 1 and rl[1].count(b"re:") == 6,
+           f"side conflicts: `re:` rows set no key; an indented (structural) line both added is never dropped: {rl}")
+    pin = resolve_side_conflict(b"v=1-mc1.21.5\n", b"v=0-mc1.21.4\n", b"v=1-mc1.21.4\n", "1.21.5", "1.21.4")
+    expect(pin == ("own pin", b"v=1-mc1.21.5\n"), f"side conflicts: each side's pin names its own version: {pin}")
+    expect(resolve_side_conflict(b"x=2\n", b"x=1\n", b"x=3\n", "1.21.5", "1.21.4") is None
+           and resolve_side_conflict(b"v=1-mc1.21.40\n", b"v=0\n", b"v=1-mc1.21.4\n", "1.21.5", "1.21.4") is None,
+           "side conflicts: a rewritten line naming no version (or 1.21.40, not 1.21.4) stays a conflict")
+    with tempfile.TemporaryDirectory() as d:
+        r, _g, _run = _migrated_fixture(d)
+        w4, _w = worktree_for(r, "1.21.4")
+        _hand(w4, {lock: "tag=examplemod-1.0.0-mc1.21.4\n", rules: "alpha\n"}, "1.21.4: a pin and a rules list")
+        rc, out = _quiet(cascade, r, "1.21.4..1.21.5", "none")
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {lock: "tag=examplemod-1.0.0-mc1.21.5\n"}, "1.21.5: its own pin")
+        w4, _w = worktree_for(r, "1.21.4")
+        _hand(w4, {lock: "tag=examplemod-1.0.1-mc1.21.4\n", rules: "alpha\nbeta\n"}, "1.21.4: re-pinned, a rule")
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {lock: "tag=examplemod-1.0.1-mc1.21.5\n", rules: "alpha\ngamma\n"}, "1.21.5: re-pinned, a rule")
+        rc2, out2 = _quiet(cascade, r, "1.21.4..1.21.5", "none")
+        f5 = ref_files(r, resolve_branch(r, "neoforge-1.21.5"))
+        expect(rc == 0 and rc2 == 0 and f5.get(lock) == b"tag=examplemod-1.0.1-mc1.21.5\n"
+               and sorted((f5.get(rules) or b"").split()) == [b"alpha", b"beta", b"gamma"]
+               and "own pin kept" in out2 and "union kept" in out2,
+               f"side conflicts: the merge-up keeps 1.21.5's pin and the rules' union: {f5.get(lock)} {f5.get(rules)} "
+               f"{out[-300:]} {out2[-600:]}")
+
+
 def _check_random_sequences(expect, n=None, seed=20261017, say=None):
     """The invariant, under random sequences: after EVERY step, each authors' change a version has reached (its port
     commit at or under the version's port_taken) is in that version's file, or held there by an entry the done check
@@ -8390,6 +8648,44 @@ def self_check():
     # re-made whole, so it stays what the rows make of the port branch's file
     src = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { a.b.Old o; // a.b.Old here\n'
            '  String s = "a.b.Old // not a comment"; char c = \'"\'; String t = """\n  a.b.Old\n  """; /* a.b.Old */ a.b.Old p; }\n')
+    # #424 item 6: a class renamed twice (at two versions of the chain, either order in the table) reaches its last
+    # name, not the middle one; a class renamed back ends where it started; a chain's middle name in the text moves too.
+    # A row follows only a NEWER version's row (a name freed at one version and reused later is not chained), and one
+    # version's rows are one pass (a swap stays a swap); a table with no section headers is one pass, as before
+    for tbl in ("# ---- 1.21.5\na.B\ta.C\n# ---- 1.21.4\na.A\ta.B\n", "# ---- 1.21.4\na.A\ta.B\n# ---- 1.21.5\na.B\ta.C\n"):
+        got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
+        expect(got == "class X { a.C x; a.C y; }\n", f"a class renamed twice reaches its last name ({tbl!r}): {got!r}")
+    got = apply_rules("class X { a.A x; a.B y; }\n", rules_of("# ---- 1.21.5\na.B\ta.A\n# ---- 1.21.4\na.A\ta.B\n"))
+    expect(got == "class X { a.A x; a.A y; }\n", f"a class renamed and renamed back: no loop, its own name: {got!r}")
+    got = apply_rules("class X { a.W w; a.X x; }\n", rules_of("# ---- 1.21.5\na.W\ta.X\n# ---- 1.21.3\na.X\ta.Y\n"))
+    expect(got == "class X { a.X w; a.Y x; }\n", f"a name freed (1.21.3) and reused (1.21.5) is no chain: {got!r}")
+    for tbl in ("# ---- 1.21.5\na.A\ta.B\na.B\ta.A\n", "a.A\ta.B\na.B\ta.A\n"):
+        got = apply_rules("class X { a.A x; a.B y; }\n", rules_of(tbl))
+        expect(got == "class X { a.B x; a.A y; }\n", f"a swap within one version stays a swap ({tbl!r}): {got!r}")
+    got = apply_rules("o.f(); a.B b;", rules_of("re:\\bo\\.f\\(\\)\to.f(1)\nmember:f\tg\na.B\ta.C\n"))
+    expect(got == "o.g(1); a.C b;", f"a re: row still runs before the member row after it, then the types: {got!r}")
+    # #424 item 7: a row in a version's own table and again in a shared table (the library shipped it later) is kept
+    # once, not refused by the loader; the same type `from` with another target keeps the first (nearest) row, with a
+    # warning; the same member name with another target (maybe another class's method) is refused by the loader
+    warned = []
+    tbl = ("# ---- 1.21.5\na.Old\ta.New\nmember:f\tg\na.Two\ta.Mine\n# ---- shared 1.21.5\n#!exhaustive\na.Old\ta.New\n"
+           "member:f\tg\na.Two\ta.Theirs\n#!strict\n")
+    expect(dedupe_table(tbl, warned.append).count("a.Old") == 1 and dedupe_table(tbl, lambda m: None).count("member:f") == 1
+           and "a.Theirs" not in dedupe_table(tbl, lambda m: None) and len(warned) == 1 and "a.Two" in warned[0],
+           f"dedupe_table: identical rows once, a type conflict warned, the nearer kept: {warned}")
+    try:
+        got = apply_rules("class X { a.Old o; a.Two t; void m() { o.f(); } }\n", rules_of(tbl))
+    except SystemExit as e:
+        got = f"refused: {e}"
+    expect(got == "class X { a.New o; a.Mine t; void m() { o.g(); } }\n", f"a chain table with a row repeated: applied: {got!r}")
+    mtbl = "# ---- 1.21.5\nmember:f\tg\n# ---- shared 1.21.5\nmember:f\th\n"
+    try:
+        rules_of(mtbl)
+        got = "applied"
+    except SystemExit as e:
+        got = f"refused: {e}"
+    expect("member:f" in dedupe_table(mtbl, lambda m: None).split("shared")[1] and got.startswith("refused")
+           and "DIFFERENT" in got, f"a member name with two targets is refused, as before: {got}")
     mv = rules_of("a.b.Old\tc.d.Old\n")
     want = ('package p;\n/** See {@link a.b.Old} -- a.b.Old moved. */\nclass X { c.d.Old o; // a.b.Old here\n'
             '  String s = "c.d.Old // not a comment"; char c = \'"\'; String t = """\n  c.d.Old\n  """; /* a.b.Old */ c.d.Old p; }\n')
@@ -8957,6 +9253,8 @@ def self_check():
         _check_port_taken(expect)
         _check_deferred_integration(expect)
         _check_untaken_head(expect)
+        _check_decision_carried(expect)
+        _check_side_conflicts(expect)
         _check_prerelease_pin(expect)
         _check_ungated_rerun(expect)
         _check_regenerate(expect)

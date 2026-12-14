@@ -24,7 +24,7 @@ SPEC is `owner/repo@HEAD_BRANCH[=UPSTREAM_URL#UPSTREAM_BRANCH]`, one per fork of
 issue opens on the first fork's repository, with a section per fork (the others are public and read without a token).
 Without `=UPSTREAM_URL#UPSTREAM_BRANCH` the authors' upstream is the GitHub fork parent and its default branch (read from
 the GitHub API) -- unless the first fork is OWNED, the author's own mod: its publishing config says `"own_mod": true`
-(tools/fork-kind.py is_owned), or, with no such record yet, GitHub says the repository is not a fork. There are no
+(tools/fork-kind.py is_owned), or every per-mod config of a repository of several mods does (all_mods_owned), or, with no such record yet, GitHub says the repository is not a fork. There are no
 outside authors, so its upstream is its own repository at its default branch (its development line flows into the head; a head that IS the default branch
 simply has nothing new). Only the first fork's repository gets the workflow and the config; the dependents get nothing.
 
@@ -1841,6 +1841,18 @@ def self_check():
                 and _first_is_own(pathlib.Path(td), "o/mod", boom) is False
                 and _first_is_own(pathlib.Path(td), "o/mod", lambda s: {}) is False):
             bad.append("own mod from GitHub's fork flag: not a fork is own; a fork, an empty answer or an error stays a port")
+        # a repository of several mods: one publishing config per mod, every one own_mod (#425 item 4)
+        gi = lambda *a: subprocess.run(["git", "-C", td, "-c", "user.name=a", "-c", "user.email=a@a", *a], check=True,
+                                       capture_output=True)
+        (pathlib.Path(td) / ".github").mkdir()
+        (pathlib.Path(td) / ".github/port-publish-alpha.json").write_text('{"own_mod": true}\n', encoding="utf-8")
+        gi("add", "-A"); gi("commit", "-qm", "per-mod configs")
+        if _first_is_own(pathlib.Path(td), "o/mod", lambda s: {"fork": True, "parent": {}}) is not True:
+            bad.append("own mod from per-mod publishing configs: every one own_mod is own, even where GitHub says fork")
+        (pathlib.Path(td) / ".github/port-publish-beta.json").write_text('{"permission": "x"}\n', encoding="utf-8")
+        gi("add", "-A"); gi("commit", "-qm", "a port's config")
+        if _first_is_own(pathlib.Path(td), "o/mod", lambda s: {"fork": True, "parent": {}}) is not False:
+            bad.append("own mod from per-mod publishing configs: one a port's config is not own")
     try:
         per_fork(["x/y=1"], forks, "--ledger-issues"); bad.append("a per-fork flag naming a repository outside the set")
     except Fail:
@@ -2577,11 +2589,12 @@ def _first_is_own(repo, slug, info):
 
 
 def _is_owned(repo):
-    """tools/fork-kind.py is_owned: the publishing config committed at HEAD says own_mod (the author's own mod)."""
+    """tools/fork-kind.py is_owned / all_mods_owned: the publishing config committed at HEAD says own_mod, or, in a
+    repository of several mods, every per-mod config does (the author's own mods)."""
     import importlib.util as _ilu
     s = _ilu.spec_from_file_location("fork_kind", pathlib.Path(__file__).resolve().parent / "fork-kind.py")
     m = _ilu.module_from_spec(s); s.loader.exec_module(m)
-    return m.is_owned(repo)
+    return bool(m.is_owned(repo) or m.all_mods_owned(repo))
 
 
 def _refuse_layer(repo, tool):

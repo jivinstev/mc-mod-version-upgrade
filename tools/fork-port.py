@@ -1111,8 +1111,8 @@ def detect_upstream(repo):
     whose tip HEAD carries (the branch keep-current / port-sync.py merge into the port). Not the remote's HEAD: that is
     the authors' default branch, often not the one the port is based on, and freezing it would stop every run (19).
     None when no branch, or more than one, qualifies: the caller then names it with --upstream.
-    The mod author's own repository (`"own_mod": true` committed in .github/port-publish.json, tools/fork-kind.py
-    is_owned) with no `upstream` remote follows its own default branch: origin/HEAD's branch (keep-current's upstream
+    The mod author's own repository (`"own_mod": true` committed in .github/port-publish.json, or in every per-mod
+    .github/port-publish-<mod>.json of a repository of several mods: tools/fork-kind.py is_owned / all_mods_owned) with no `upstream` remote follows its own default branch: origin/HEAD's branch (keep-current's upstream
     for an owned fork), whether or not HEAD carries its tip -- the freeze records the merge-base, and a round that
     leaves the newer commits for next week lets them through (untaken_ok)."""
     rc, out = _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/upstream/")
@@ -1120,7 +1120,10 @@ def detect_upstream(repo):
     carried = [r for r in refs if _git(repo, "merge-base", "--is-ancestor", r, "HEAD")[0] == 0]
     if len(carried) == 1:
         return carried[0]
-    if not refs and load("fork_kind", "fork-kind.py").is_owned(repo):
+    fk = load("fork_kind", "fork-kind.py")
+    # a repository of several mods keeps one config per mod (.github/port-publish-<mod>.json, port-publish.py --mod):
+    # owned when every one of them says so (#425 item 4: the freeze failed on such a fork at every version)
+    if not refs and (fk.is_owned(repo) or fk.all_mods_owned(repo)):
         rc, head = _git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
         if rc == 0 and head.strip().startswith("origin/"):
             return head.strip()
@@ -4523,6 +4526,13 @@ def self_check_freeze():
             gw("checkout", "-q", "-b", "neoforge-1.21.3")
             w(own / ".port/1.21.3/branch.properties", "minecraft_version=1.21.3\n"); gw("add", "-A"); gw("commit", "-qm", "vb")
             expect(detect_upstream(own) is None, "no publish config: not owned, nothing detected")
+            # a repository of several mods: one config per mod, every one own_mod (#425 item 4)
+            w(own / ".github/port-publish-alpha.json", '{"own_mod": true}\n'); gw("add", "-A"); gw("commit", "-qm", "mod alpha")
+            dflt0 = gw("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+            expect(detect_upstream(own) == dflt0, f"every per-mod config own_mod: owned, its own default branch: {detect_upstream(own)}")
+            w(own / ".github/port-publish-beta.json", '{"permission": "x"}\n'); gw("add", "-A"); gw("commit", "-qm", "mod beta")
+            expect(detect_upstream(own) is None, "one per-mod config is a port's: not owned, nothing detected")
+            gw("rm", "-q", ".github/port-publish-beta.json"); gw("commit", "-qm", "drop beta")
             w(own / ".github/port-publish.json", '{"own_mod": true}\n'); gw("add", "-A"); gw("commit", "-qm", "owned")
             dflt = gw("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
             expect(dflt.startswith("origin/") and detect_upstream(own) == dflt,
