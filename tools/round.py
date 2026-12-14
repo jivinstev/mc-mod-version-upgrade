@@ -2234,14 +2234,35 @@ def ff_local(d, branch):
             git(d, "merge-base", "--is-ancestor", f"origin/{branch}", f"refs/heads/{branch}", check=True)
 
 
+PUSH_ERROR_REMOTE_CAP = 20
+
+
 def push_error(r):
-    """Why a `git push` was refused, in one line: its first line and every line the remote or git marks as the reason
-    (`!` refs, `error:`, `hint:`, with or without the `remote: ` prefix), in order and once each, then the last line.
-    Never only the tail: a cut to the last characters hid why a push was refused (#424)."""
+    """Why a `git push` was refused, in one line: its first line; every line the remote sent (`remote: `, which is where
+    GitHub puts the reasons: a rule set's `- Changes must be made through a pull request.`, push protection's secret,
+    a pre-receive hook's message), up to PUSH_ERROR_REMOTE_CAP of them, decoration-only lines dropped; every line git
+    marks as the reason (`!` refs, `error:`, `hint:`); then the last line. In order, a repeated line once. Never only
+    the tail: a cut to the last characters hid why a push was refused (#424)."""
     lines = [x.strip() for x in (r.stderr or r.stdout or "").splitlines() if x.strip()]
     if not lines:
         return f"exit {r.returncode}"
-    keep = [lines[0]] + [x for x in lines[1:] if re.match(r"^(?:remote:\s*)?(?:!|error:|hint:)", x)] + [lines[-1]]
+    keep, remote, more = [], set(), 0
+    for i, x in enumerate(lines):
+        m = re.match(r"^remote:\s*(.*)$", x)
+        if m:
+            body = m.group(1).strip()
+            if not re.search(r"\w", body) or body in remote:
+                continue                   # a blank or rule-only line (GitHub draws boxes), or one already kept
+            if len(remote) >= PUSH_ERROR_REMOTE_CAP:
+                more += 1
+                continue
+            remote.add(body)
+            keep.append("remote: " + body)
+        elif i == 0 or re.match(r"^(?:!|error:|hint:)", x):
+            keep.append(x)
+    if more:
+        keep.append(f"({more} more remote line(s))")
+    keep.append(lines[-1])
     return " | ".join(dict.fromkeys(keep))
 
 
@@ -9737,8 +9758,49 @@ def self_check():
                                                 "error: failed to push some refs to 'github.com:o/r.git'\n"
                                                 "hint: Updates were rejected because the remote contains work\n"))
     expect(pe.startswith("To github.com:o/r.git") and "GH013" in pe and "! [remote rejected]" in pe
-           and "error: failed to push" in pe and "hint: Updates were rejected" in pe and "long explanation" not in pe,
-           f"#424: a refused push keeps its first line and the remote's reasons: {pe}")
+           and "error: failed to push" in pe and "hint: Updates were rejected" in pe
+           and pe.count("long explanation") == 1,
+           f"#424: a refused push keeps its first line and the remote's reasons, a repeated line once: {pe}")
+    # GitHub's own reasons are `remote: - ...` lines after the `remote: error:` line: a rule set, push protection
+    gh013 = push_error(subprocess.CompletedProcess([], 1, "", (
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.\n"
+        "remote: Review all repository rules at https://github.com/o/r/rules?ref=refs%2Fheads%2Fmain\n"
+        "remote: \n"
+        "remote: - Changes must be made through a pull request.\n"
+        "remote: \n"
+        "remote: - Required status check \"build\" is expected.\n"
+        "remote: \n"
+        "To github.com:o/r.git\n"
+        " ! [remote rejected] main -> main (push declined due to repository rule violations)\n"
+        "error: failed to push some refs to 'github.com:o/r.git'\n")))
+    expect("remote: - Changes must be made through a pull request." in gh013
+           and 'remote: - Required status check "build" is expected.' in gh013 and "GH013" in gh013
+           and "! [remote rejected]" in gh013 and " | remote:  | " not in gh013,
+           f"#424: a rule set's refusal keeps every reason GitHub gave: {gh013}")
+    pp = push_error(subprocess.CompletedProcess([], 1, "", (
+        "remote: error: GH013: Repository rule violations found for refs/heads/w.\n"
+        "remote: \n"
+        "remote: - GITHUB PUSH PROTECTION\n"
+        "remote:   \u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\n"
+        "remote:     Resolve the following violations before pushing again\n"
+        "remote: \n"
+        "remote:     - Push cannot contain secrets\n"
+        "remote: \n"
+        "remote:       \u2014\u2014 Example Access Token \u2014\u2014\u2014\u2014\n"
+        "remote:        locations:\n"
+        "remote:          - commit: 0123456789abcdef\n"
+        "remote:            path: notes.txt:1\n"
+        "remote: \n"
+        "To github.com:o/r.git\n"
+        " ! [remote rejected] w -> w (push declined due to repository rule violations)\n"
+        "error: failed to push some refs to 'github.com:o/r.git'\n")))
+    expect("GITHUB PUSH PROTECTION" in pp and "remote: - Push cannot contain secrets" in pp
+           and "path: notes.txt:1" in pp and "remote: \u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014 |" not in pp,
+           f"#424: push protection's refusal keeps what it found and where: {pp}")
+    many = push_error(subprocess.CompletedProcess([], 1, "", "".join(f"remote: reason {i}\n" for i in range(30))
+                                                  + "error: failed to push some refs\n"))
+    expect(many.count("reason ") == PUSH_ERROR_REMOTE_CAP and "(10 more remote line(s))" in many,
+           f"#424: a long remote message is capped and says how much it left out: {many}")
     expect(push_error(subprocess.CompletedProcess([], 128, "", "")) == "exit 128",
            "#424: a push that said nothing reports its exit code")
 
