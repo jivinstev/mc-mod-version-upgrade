@@ -5284,11 +5284,89 @@ def state_home(st):
     return (slugs[0], st.data["forks"][slugs[0]]) if slugs else (None, None)
 
 
+ROUND_DIR_TOKEN = "$ROUND_DIR"                  # the saved copy's stand-in for the round directory
+
+
+def fork_dir_token(slug):
+    """The saved copy's stand-in for fork `slug`'s clone directory."""
+    return "$FORK_DIR{" + slug + "}"
+
+
+def _path_roots(data):
+    """[(absolute root, token)] of a state's machine-local directories, longest first (a clone inside the round
+    directory is its fork's token, never $ROUND_DIR/...)."""
+    roots = [(str(F["dir"]), fork_dir_token(slug)) for slug, F in sorted((data.get("forks") or {}).items())
+             if isinstance(F, dict) and F.get("dir")]
+    if data.get("round_dir"):
+        roots.append((str(data["round_dir"]), ROUND_DIR_TOKEN))
+    return sorted([(r, t) for r, t in roots if len(r) > 1], key=lambda rt: -len(rt[0]))
+
+
+def _map_strings(x, fn):
+    if isinstance(x, dict):
+        return {k: _map_strings(v, fn) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_map_strings(v, fn) for v in x]
+    return fn(x) if isinstance(x, str) else x
+
+
+def _swap_roots(x, pairs):
+    """x with each `old` of pairs, where it is a whole path in a string (not inside a longer word, path or URL on its
+    left; followed by a separator, a non-path character or the end), replaced by its `new`, longest `old` first."""
+    pairs = sorted([(o, n) for o, n in pairs if o], key=lambda p_: -len(p_[0]))
+    if not pairs:
+        return x
+    pat = re.compile(r"(?<![\w.~$/\\-])(?:" + "|".join(re.escape(o) for o, _ in pairs) + r")(?![\w.-])")
+    by = dict(pairs)
+    return _map_strings(x, lambda s_: pat.sub(lambda m: by[m.group(0)], s_))
+
+
+HOME_TOKEN, TMP_TOKEN = "$LOCAL_HOME", "$LOCAL_TMP"   # a user's home and a session's temp directory, in the saved copy
+LOCAL_PATH_HOME = re.compile(r"(?<![\w.~$/\\-])(?:/home/|/Users/|(?i:[a-z]):[\\/]Users[\\/])[^/\\\s'\"]+")
+LOCAL_PATH_TMP = re.compile(r"(?<![\w.~$/\\-])(?:/tmp/claude-[^/\s'\"]*"
+                            r"|(?:/private)?/var/folders/[^/\s'\"]+/[^/\s'\"]+(?:/T(?![\w.-]))?)")
+
+
+def _local_dirs():
+    """[(this machine's home or temp directory, its token)], the ones worth a token (never `/` or `/tmp` itself)."""
+    out = []
+    for d_, t_ in ((os.path.expanduser("~"), HOME_TOKEN), (tempfile.gettempdir(), TMP_TOKEN)):
+        if d_ and d_ != "~" and len(d_.strip("/\\")) > 0 and pathlib.PurePath(d_).as_posix() not in ("/", "/tmp"):
+            out.append((d_, t_))
+    return out
+
+
+def portable_state(data):
+    """STATE.json as the saved copy holds it: the round directory and each fork's clone directory, wherever a string
+    names them (round_dir, each fork's dir, frozen, an item's log or summary, a note, a waiver), replaced by
+    ROUND_DIR_TOKEN and fork_dir_token(slug); then this machine's home and temp directories, any other user's home
+    (/home/NAME, /Users/NAME, X:\\Users\\NAME) and a session's temp directory (/tmp/claude-*, macOS /var/folders/..)
+    by HOME_TOKEN and TMP_TOKEN, so the published file names no path of this machine (a fork's leak rules refuse one).
+    `adopt` puts the adopting session's own directories back for every token (local_state), so a waiver's signature
+    still matches the same failure there."""
+    out = _swap_roots(_swap_roots(data, _path_roots(data)), _local_dirs())
+    return _map_strings(out, lambda s_: LOCAL_PATH_TMP.sub(TMP_TOKEN, LOCAL_PATH_HOME.sub(HOME_TOKEN, s_)))
+
+
+def local_state(data, round_dir, fork_dirs):
+    """A saved copy's state with this machine's directories back in place of the tokens portable_state wrote:
+    round_dir for ROUND_DIR_TOKEN, fork_dirs[slug] (by the slug as saved, any case) for each fork's token, and this
+    machine's home and temp directories for HOME_TOKEN and TMP_TOKEN. A copy saved before the tokens (absolute paths)
+    is returned unchanged."""
+    canon = {s_.lower(): d_ for s_, d_ in fork_dirs.items()}
+    pairs = [(fork_dir_token(slug), canon[slug.lower()]) for slug in (data.get("forks") or {})
+             if slug.lower() in canon]
+    pairs += [(ROUND_DIR_TOKEN, str(round_dir))] + [(t_, d_) for d_, t_ in _local_dirs()]
+    pat = re.compile("|".join(re.escape(t) for t, _ in sorted(pairs, key=lambda p_: -len(p_[0]))))
+    by = dict(pairs)
+    return _map_strings(data, lambda s_: pat.sub(lambda m: by[m.group(0)], s_))
+
+
 def state_record(data, frozen):
-    """What the head-only file holds: STATE.json and frozen.json as they are, the time and who wrote it -- never a log,
-    a summary's text or a secret (STATE.json holds none)."""
-    return {"schema": STATE_SCHEMA, "updated_at": now(), "host": host(), "pid": os.getpid(), "state": data,
-            "frozen": frozen}
+    """What the head-only file holds: STATE.json (portable_state: no path of this machine) and frozen.json, the time
+    and who wrote it -- never a log, a summary's text or a secret (STATE.json holds none)."""
+    return {"schema": STATE_SCHEMA, "updated_at": now(), "host": host(), "pid": os.getpid(),
+            "state": portable_state(data), "frozen": frozen}
 
 
 PUBLISH = True             # the self-check turns the saved copy off for the fixtures that do not test it
@@ -5435,7 +5513,10 @@ def cmd_adopt(a, out=print):
             f"running. A round may be adopted once its state is {ADOPT_STALE // 60} min old")
         return 3
     (rdir / "round").mkdir(parents=True, exist_ok=True)
+    data = local_state(data, rdir, forks)           # the saved copy names no path of its machine: this session's own
     data["round_dir"] = str(rdir)
+    if frozen is not None:
+        data["frozen"] = str(rdir / "round/frozen.json")   # where the frozen plan is written below
     canon = {s_.lower(): s_ for s_ in forks}
     for slug, F in data.get("forks", {}).items():
         F["dir"] = forks[canon[slug.lower()]]
@@ -5754,7 +5835,10 @@ def no_agent_work(st, it):
 def skip_idle_head(st, it):
     """After a head's re-pin was skipped: when the head's work branch holds nothing beyond origin's head (no authors'
     code, fix or bump this round), its gates, review, PR, release and records are skipped too -- one full gate run and
-    the review jobs on an unchanged branch otherwise (review 2026-10-30). -> the ids skipped."""
+    the review jobs on an unchanged branch otherwise (review 2026-10-30). -> the ids skipped. Any other skipped item --
+    a round-level one with no fork, such as the promotion review when no release was cut -- skips nothing else."""
+    if it.get("step") != "repin-head" or not it.get("fork"):
+        return []
     F = st.fork(it["fork"])
     try:
         br = st.item(f"{F['name']}@{it['version']}:setup")["extra"]["branch"]
@@ -9685,9 +9769,42 @@ def self_check_settings_state(expect):
                                    "forks": {"o/sf": {"name": "sf", "kind": "single", "base": "1.21.1",
                                                       "head": "neoforge-1.21.1", "dir": str(hd), "versions": []}},
                                    "items": items}), encoding="utf-8")
+        # the saved copy is published text: no path of the machine that wrote it, and adopt gets its own back
+        own = os.path.expanduser("~")
+        loc = {"round_dir": "/home/someone/rnd", "frozen": "/home/someone/rnd/frozen.json",
+               "forks": {"o/Ex": {"dir": "/home/someone/rnd/core"}, "o/dep": {"dir": "C:\\Users\\someone\\dep"},
+                         "o/repo": {"dir": "/repo"}},
+               "items": [{"result": {"log": "/home/someone/rnd/round/logs/o@1_ci-check.log",
+                                     "summary": "/home/someone/rnd/round/summaries/o@1_review.md"},
+                          "note": "seen in /home/someone/rnd-other/x, /Users/someone/y, C:\\Users\\someone\\dep\\b, "
+                                  "/tmp/claude-0/s/z, /private/var/folders/ab/cd/T/q, https://github.com/o/repo/pull/5 "
+                                  "and /srv/home/someone/rnd/w, error in src/main/java/com/example/home/HomeScreen.java:12, "
+                                  "https://example.com/home/page"}],
+               "waivers": [{"signature": f"{own}/.gradle/caches/x missing"}]}
+        rec_ = json.dumps(state_record(json.loads(json.dumps(loc)), None))
+        back = local_state(json.loads(rec_)["state"], "/r2", {"o/ex": "/c2", "o/DEP": "/d2", "o/repo": "/e2"})
+        expect(not re.search(r"(?<![\w/])/home/someone|(?<![\w/])/Users/|[A-Z]:\\\\Users|/tmp/claude-|/var/folders/", rec_)
+               and "com/example/home/HomeScreen.java:12" in back["items"][0]["note"]
+               and "https://example.com/home/page" in back["items"][0]["note"]
+               and "/srv/home/someone/rnd/w" in back["items"][0]["note"]
+               and (own in ("/", "~") or own not in rec_)
+               and back["round_dir"] == "/r2" and back["frozen"] == "/r2/frozen.json"
+               and back["forks"]["o/Ex"]["dir"] == "/c2" and back["forks"]["o/dep"]["dir"] == "/d2"
+               and back["items"][0]["result"] == {"log": "/r2/round/logs/o@1_ci-check.log",
+                                                   "summary": "/r2/round/summaries/o@1_review.md"}
+               and "https://github.com/o/repo/pull/5" in back["items"][0]["note"]
+               and back["waivers"] == loc["waivers"]
+               and local_state(loc, "/r2", {}) == loc,
+               f"the saved state names no machine path (round and clone dirs, homes and session temp dirs as tokens, a "
+               f"URL, a path with a home or Users segment inside it, or a longer path left whole) and adopt's local_state puts this machine's back, a waiver's "
+               f"signature matching again; an old absolute copy is unchanged: {rec_} {back}")
         c1 = publish_state(sp1, force=True)
         c2 = publish_state(sp1)
         saved = json.loads(git(hb, "show", f"neoforge-1.21.1:{ROUND_STATE_PATH}").stdout or "{}")
+        expect(str(rd) not in json.dumps(saved) and str(hd) not in json.dumps(saved)
+               and saved.get("state", {}).get("round_dir") == ROUND_DIR_TOKEN
+               and saved["state"]["forks"]["o/sf"]["dir"] == fork_dir_token("o/sf"),
+               f"the published state holds tokens, never the round's or the clone's directory: {saved.get('state')}")
         changed = git(hb, "show", "--name-only", "--format=", "neoforge-1.21.1").stdout.split()
         expect(c1 and c2 is None and saved.get("state", {}).get("plan", {}).get("issue") == 12
                and saved.get("frozen") == {"forks": [{"repo": "o/sf"}]} and changed == [ROUND_STATE_PATH]
@@ -9727,6 +9844,7 @@ def self_check_settings_state(expect):
         expect(rc_fresh == 3 and rc_plan == 2 and rc_ok == 0 and rs2["round_dir"] == str(rd2.resolve())
                and rs2["forks"]["o/sf"]["dir"] == str(clone2.resolve()) and rel2["status"] == "pending"
                and "pid" not in rel2 and (rd2 / "round/frozen.json").is_file()
+               and pathlib.Path(rs2["frozen"]).resolve() == (rd2 / "round/frozen.json").resolve()
                and age_seconds(lease["updated_at"]) < 600 and lease["state"].get("adopted")
                and any("resumed" in ln for ln in buf),
                f"#357: adopt refuses a fresh state and another plan, then restores a stale one with this clone, the "
@@ -10271,11 +10389,17 @@ def self_check():
             items = [{"id": f"idle@1.21.1:{s_}", "fork": "o/idle", "version": "1.21.1", "step": s_, "status": "pending",
                       "extra": {"branch": "keep-current/2026-10-30"} if s_ == "setup" else {}, "result": {}}
                      for s_ in ("setup", "repin-head", "gates", "review", "pr", "release")]
-            def fork(self, _):
-                return {"dir": str(ih / "w"), "head": "neoforge-1.21.1", "name": "idle"}
+            def fork(self, slug):       # as State.fork: a slug not in the round is a KeyError
+                return {"o/idle": {"dir": str(ih / "w"), "head": "neoforge-1.21.1", "name": "idle"}}[slug]
             def item(self, i_):
                 return next(x for x in self.items if x["id"] == i_)
         sh_ = _StH()
+        # a round-level item (no fork, no version) skipped with nothing to do -- the promotion review when no release
+        # was cut -- is not a head's re-pin: nothing else is skipped, and the drive does not crash on its empty fork
+        rr_ = {"id": "round:review", "fork": "", "version": "", "step": "promote-review", "status": "skipped",
+               "extra": {}, "result": {}}
+        expect(skip_idle_head(sh_, rr_) == [] and all(x["status"] == "pending" for x in sh_.items),
+               "a round-level item skipped (the promotion review) skips nothing else and needs no fork")
         skipped_ = skip_idle_head(sh_, sh_.item("idle@1.21.1:repin-head"))
         expect(sorted(skipped_) == ["idle@1.21.1:gates", "idle@1.21.1:pr", "idle@1.21.1:release", "idle@1.21.1:review"]
                and sh_.item("idle@1.21.1:release")["result"].get("skipped"),
