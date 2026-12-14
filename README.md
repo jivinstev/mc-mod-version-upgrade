@@ -475,7 +475,11 @@ lines to `$PT_PROPS`), and `"home_prop"` gives every playtest a new empty folder
 default branch with the tag of every pre-release it cuts, a `-rN` re-cut included (a workflow_dispatch: a release made
 with the workflow token starts no workflow, and a release event would run the tag's commit, which does not carry this
 workflow). Port CI workflows rendered before that are stale (`port-ci.py check`), so the weekly round regenerates them.
-It also runs by hand with a tag. A tag no leg runs for runs no playtest and stores no record. Every shard runs on `windows-latest`:
+It also runs by hand with a tag. A tag no leg runs for runs no playtest and stores no record. Before any game is
+installed, its first job lints every playtest the tag runs (`playtest-ci.py lint --config FILE --tag TAG --repo DIR`:
+the check `playtest.py run` makes before it boots the carrier), so a script the grammar refuses, or one the config
+names that is missing, fails the run in seconds and stores nothing; a lint warning fails nothing. A repository whose
+`playtest-ci.yml` was installed before this step gets it by installing again. Every shard runs on `windows-latest`:
 - it installs that tag's pre-release the way a player's launcher would (`real-install.py install --prerelease
   --with-carrier`), refusing a plan that installs any other release;
 - it puts Mesa's llvmpipe beside the game's `java.exe`;
