@@ -151,6 +151,49 @@ def load_names_lines(lines):
     return out
 
 
+NAMES_VAR = "FORBIDDEN_NAMES"
+
+
+def env_names():
+    """[(label, compiled pattern)] for the names in $FORBIDDEN_NAMES (comma or newline separated): a list kept in the
+    machine's or cloud environment and never in a file, for names (people, places) that must not be written down
+    anywhere a repository could pick them up. Each is a whole word in any case. The label is "$FORBIDDEN_NAMES #k",
+    never the name, so a finding does not print what it guards. They add to a --names list and never stand in for
+    one: --strict still needs the file."""
+    raw = [n.strip() for n in re.split(r"[,\n]", os.environ.get(NAMES_VAR, "")) if n.strip()]
+    return [(f"${NAMES_VAR} #{k}", re.compile(r"(?<![A-Za-z0-9])" + r"\s+".join(re.escape(w) for w in n.split())
+                                              + r"(?![A-Za-z0-9])", re.I))
+            for k, n in enumerate(raw, 1)]   # a two-word name matches across a line wrap too
+
+
+def staged_text(root):
+    """The text a commit would record: the added lines (and paths) of the staged diff."""
+    r = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--no-renames", "-U0", "--no-color"],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("git diff --cached: " + r.stderr.decode("utf-8", "replace").strip())
+    d = r.stdout.decode("utf-8", "replace")
+    return "\n".join(l for l in d.splitlines()
+                     if (l.startswith("+") and not l.startswith("+++")) or l.startswith("+++ b/"))
+
+
+def message_text(path):
+    """A commit message file as git will record it: comment lines (core.commentChar, default #) dropped, and nothing
+    from the scissors line on (`commit -v` puts the staged diff, removed lines included, below it)."""
+    text = pathlib.Path(path).read_text(errors="replace", encoding="utf-8")
+    r = subprocess.run(["git", "config", "core.commentChar"], capture_output=True, text=True, encoding="utf-8")
+    cc = (r.stdout.strip() if r.returncode == 0 else "") or "#"
+    if cc == "auto":
+        cc = "#"
+    out = []
+    for l in text.splitlines():
+        if l.startswith(cc) and l.rstrip().endswith(">8 ------------------------"):
+            break
+        if not l.startswith(cc):
+            out.append(l)
+    return "\n".join(out)
+
+
 def push_range_text(root, rev_args):
     """The text a push would publish: every commit message plus the added lines (and the paths) of the
     diff, for `git log`/`git diff` over REV_ARGS (e.g. ["old..new"] or ["new", "--not", "--remotes"])."""
@@ -177,6 +220,11 @@ def main():
     ap.add_argument("--push-range", nargs=argparse.REMAINDER, metavar="REV", default=None,   # LAST: takes "--not --remotes" too
                     help="instead of the tree, name-check what a push would publish: the commit messages and "
                          "added lines of this git revision selection (e.g. NEW --not --remotes). Needs --names.")
+    ap.add_argument("--staged", action="store_true",
+                    help="instead of the tree, name-check the lines the staged commit adds (the pre-commit hook). "
+                         "Uses the --names list and $FORBIDDEN_NAMES; quiet and 0 when neither names anything.")
+    ap.add_argument("--message", metavar="FILE", default=None,
+                    help="instead of the tree, name-check a commit message file (the commit-msg hook); as --staged.")
     ap.add_argument("--strict", action="store_true",
                     help="fail if the name list is unavailable. Use on any push to main/CI.")
     a = ap.parse_args()
@@ -194,10 +242,28 @@ def main():
         if a.names:
             print(f"check-no-ip: names from {where}")
 
+    extra = env_names()
+    if a.staged or a.message:
+        names = (load_names(a.names) or []) + extra
+        if not names:
+            return 0
+        what = "the staged lines" if a.staged else "the commit message"
+        try:
+            text = staged_text(root) if a.staged else message_text(a.message)
+        except (RuntimeError, OSError) as e:
+            print(f"check-no-ip: FAIL -- could not read {what}: {e}", file=sys.stderr)
+            return 2
+        hits = sorted({n for n, rx in names if rx.search(text)})
+        if hits:
+            print(f"check-no-ip: FAIL -- {what} {'name' if a.staged else 'names'} a forbidden name: {hits}", file=sys.stderr)
+            return 1
+        return 0
+
     if a.push_range is not None:
         names = load_names(a.names)
+        names = (names or []) + extra if (names or extra) else None
         if names is None:
-            print("check-no-ip: FAIL -- --push-range needs a readable --names list", file=sys.stderr)
+            print("check-no-ip: FAIL -- --push-range needs a readable --names list or $FORBIDDEN_NAMES", file=sys.stderr)
             return 2
         try:
             text = push_range_text(root, a.push_range)
@@ -258,7 +324,9 @@ def main():
                   file=sys.stderr)
             return 2
         print(f"check-no-ip: WARNING — {msg}")
-    else:
+    if extra:
+        names = (names or []) + extra
+    if names:
         for f in files:
             if f.suffix.lower() in BINARY_SUFFIXES:
                 continue
@@ -270,7 +338,8 @@ def main():
             text = f"{f.relative_to(root).as_posix()}\n{text}"   # / on Windows too: re: entries use /
             for n, rx in names:
                 if rx.search(text):
-                    violations.append((f, f"names a third-party mod: {n!r}"))
+                    what = "a name kept in the environment" if n.startswith("$" + NAMES_VAR) else "a third-party mod"
+                    violations.append((f, f"names {what}: {n!r}"))
         print(f"check-no-ip: name check ran against {len(names)} forbidden name(s)")
 
     if violations:

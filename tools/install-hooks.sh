@@ -42,14 +42,15 @@ python3 "$root/tools/check-no-ip.py" "$@" || {
   echo "pre-push: REFUSED — the IP gate failed. Nothing has been pushed." >&2
   exit 1
 }
-# With a name list, also check what THIS push publishes: commit messages and added lines of the pushed
-# commits (the tree scan above cannot see a message, or a name added and removed within the push).
-if [ -n "$names" ]; then
+# With a name list or $FORBIDDEN_NAMES, also check what THIS push publishes: commit messages and added lines of the
+# pushed commits (the tree scan above cannot see a message, or a name added and removed within the push).
+if [ -n "$names" ] || [ -n "${FORBIDDEN_NAMES:-}" ]; then
   zero="0000000000000000000000000000000000000000"
+  nameargs=(); [ -n "$names" ] && nameargs=(--names "$names")
   while read -r lsha rsha; do
     [ -z "$lsha" ] || [ "$lsha" = "$zero" ] && continue
     if [ "$rsha" = "$zero" ]; then range=("$lsha" --not --remotes); else range=("$rsha..$lsha"); fi
-    python3 "$root/tools/check-no-ip.py" --root "$root" --names "$names" --push-range "${range[@]}" || {
+    python3 "$root/tools/check-no-ip.py" --root "$root" ${nameargs[@]+"${nameargs[@]}"} --push-range "${range[@]}" || {
       echo "pre-push: REFUSED — the push names a forbidden name (see above). Nothing has been pushed." >&2
       exit 1
     }
@@ -151,6 +152,16 @@ if [ -f "$root/tools/licence-scan.py" ]; then
     exit 1
   }
 fi
+# Names (tools/check-no-ip.py --staged): the lines this commit adds may not name anything on the forbidden-name list
+# (FORBIDDEN_NAMES_FILE) or in $FORBIDDEN_NAMES, the names kept only in the environment; quiet and 0 with neither.
+if [ -f "$root/tools/check-no-ip.py" ]; then
+  . "$root/tools/python.sh" || exit 1
+  out="$(python3 "$root/tools/check-no-ip.py" --root "$root" --staged 2>&1)" || {
+    printf '%s\n' "$out" | grep -v '^check-no-ip: names from' >&2
+    echo "pre-commit: REFUSED — the name check failed (above). Nothing was committed." >&2
+    exit 1
+  }
+fi
 [ -f "$root/tools/check-similarity.py" ] || exit 0   # a branch from before the gate
 git diff --cached --name-only --diff-filter=AMRC -- templates/ | grep -qE '\.java(\.example|\.template)?$' || exit 0
 . "$root/tools/python.sh" || exit 1   # python3 on Windows too
@@ -171,4 +182,20 @@ fi
 exit 0
 HOOK
 chmod +x .git/hooks/pre-commit
-echo "installed: .git/hooks/pre-commit  (check-compat.py, check-encoding.py and the system bash -n on staged .py/.sh; licence-scan.py --staged; check-similarity.py --staged when template Java is staged)"
+echo "installed: .git/hooks/pre-commit  (check-compat.py, check-encoding.py and the system bash -n on staged .py/.sh; licence-scan.py and check-no-ip.py --staged; check-similarity.py --staged when template Java is staged)"
+# The commit-msg hook name-checks the message itself, which no tree or diff scan sees until the push.
+cat > .git/hooks/commit-msg <<'HOOK'
+#!/usr/bin/env bash
+set -uo pipefail
+root="$(git rev-parse --show-toplevel)"
+[ -f "$root/tools/check-no-ip.py" ] || exit 0
+. "$root/tools/python.sh" || exit 1
+out="$(python3 "$root/tools/check-no-ip.py" --root "$root" --message "$1" 2>&1)" || {
+  printf '%s\n' "$out" | grep -v '^check-no-ip: names from' >&2
+  echo "commit-msg: REFUSED — the name check failed on the message (above). Nothing was committed." >&2
+  exit 1
+}
+exit 0
+HOOK
+chmod +x .git/hooks/commit-msg
+echo "installed: .git/hooks/commit-msg  (check-no-ip.py --message)"
