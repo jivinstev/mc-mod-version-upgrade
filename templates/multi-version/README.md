@@ -83,13 +83,16 @@ check in the repo asked whether the MODEL resource exists rather than whether an
 points at it. Run it on BOTH targets: the files are inert on 1.21.1, and a resource nobody reads
 today is a resource that rots by the next release.
 
-**`gen-spawn-egg-art.py --ns <namespace>`** draws the two greyscale spawn-egg layers (§V42c).
-26.x deleted vanilla's egg template, both its textures, and any spawn-egg tint source, so every
-modded egg is the missing cube until the mod supplies its own. Point the shared egg models at
-`<ns>:item/template_spawn_egg` and overlay **only that template** — the old target parents it
-straight back to vanilla's (byte-identical behaviour on the version people are playing), the new
-one gives it these two layers. The tool asserts every overlay carries a template, so a third
-target that forgets one fails by path rather than silently un-tinting every egg.
+**`vanilla-egg-template.py --out src/<new overlay>/resources`** puts vanilla's spawn-egg template back
+(§V42c): the supported way to get eggs that look exactly as they did on 1.21.1, in the mod's own
+colours. 1.21.5 deleted `minecraft:item/template_spawn_egg` and both its textures, so every modded
+egg is the missing cube. The tool writes those three files, byte for byte (sha1-pinned, read from
+Mojang's 1.21.1 client jar: a local launcher's, the cache, or a one-time download), back at their
+old `assets/minecraft/` paths. So the shared egg models keep saying
+`{"parent": "minecraft:item/template_spawn_egg"}` on every target, with no per-mod template and no
+drawing; only the new target's resource overlay carries the three files. Wire `--check` (offline)
+into `check` with the same `--out`. Do not draw a lookalike: earlier ports did, and players
+noticed the spots straight away.
 
 **An egg needs no tint source of its own.** Its two colours are fixed literals per item, which is
 exactly what vanilla's `minecraft:constant` source is for — so `--egg-tints <java>` reads them out

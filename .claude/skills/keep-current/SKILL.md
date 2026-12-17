@@ -87,7 +87,8 @@ run is green, and it is then gated against the dependency's NEW build.
    `--upstream` branch does not reach.
    **The merged data files are then put in the port's version's forms** (every kind of fork; #161 U6): a recipe,
    advancement or loot table the authors wrote for an older Minecraft is dropped at load with no other error (a
-   1.21.1 ingredient on 1.21.2+, a 1.21 entity predicate on 26.2). port-sync runs the version-branch data converters
+   1.21.1 ingredient on 1.21.2+, a 1.21 entity predicate on 26.2; from 1.21.5 an egg model brought in restores
+   vanilla's spawn-egg template, `tools/vanilla-egg-template.py`). port-sync runs the version-branch data converters
    (`tools/fork-port.py` `convert_data`, and `fix-datapack-layout.py --apply` when its `--verify` finds a pre-1.21
    layout) on the files the merge brought in, and commits what changed on its own, "data forms for <mc> after the
    authors' merge"; a file a converter refuses is listed in `.port/<mc>/DATA-FORMS.md` -- convert it by hand. After
