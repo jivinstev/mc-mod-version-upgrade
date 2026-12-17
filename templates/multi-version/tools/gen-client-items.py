@@ -86,8 +86,8 @@ NS = a.ns
 ROOT = a.root
 MODELS = os.path.join(ROOT, "src/main/resources/assets", NS, "models/item")
 # 26.x is the only target that READS these definitions, so layer counts are resolved through the
-# 26.x view of the models: its resource overlay wins where it replaces a shared file. The spawn-egg
-# template is exactly that case -- one overlaid file gives all 38 eggs their two tintable layers.
+# 26.x view of the models: its resource overlay wins where it replaces a shared file. A spawn egg parents
+# vanilla's restored template (vanilla-egg-template.py), so it resolves to no layers here and keeps both colours.
 OVERLAY_MODELS = os.path.join(ROOT, "src", a.overlay, "resources/assets", NS, "models/item")
 ITEMS = os.path.join(ROOT, "src/main/resources/assets", NS, "items")
 TINT = a.tint

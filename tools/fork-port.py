@@ -242,7 +242,7 @@ def convert_data(repo, mc, props_text="", deps_text="", layout=True, only=None, 
     GeckoLib major). only: paths under src/main/resources (the files a merge brought in): a file is written only when
     it, or what it is made from (an item's model, a GeckoLib 4.x asset), is one of them -- so a definition the next
     version up made by hand is never written here and turned into a conflict at the next merge-up. The egg template is
-    made from every egg model at once: written on a full run, or when `only` holds an item model (egg_template=False:
+    made from every egg model at once, so it runs on the tree's state whatever `only` holds (egg_template=False:
     never, for a caller reading one file back).
     -> (written paths under src/main/resources, refused)"""
     repo = pathlib.Path(repo)
@@ -266,9 +266,10 @@ def convert_data(repo, mc, props_text="", deps_text="", layout=True, only=None, 
             refused += list(ref)
         layer_client_items(repo, tdir, mc)
         layer_geckolib_assets(repo, tdir, mc)
-        # made from every egg model at once: a full run, or a merge that brought in an item model (data_form_of, which
-        # reads one file back, never: it would fetch the 1.21.1 jar for nothing)
-        egg_run = egg_template and (only is None or any("/models/item/" in r for r in only))
+        # made from every egg model at once, so it runs on the tree's STATE, not on what a merge brought in: every
+        # full run and every merge repairs a port whose eggs still miss it (data_form_of, which reads one file back,
+        # never: it would fetch the 1.21.1 jar for nothing)
+        egg_run = egg_template
         if egg_run:
             refused += layer_spawn_egg_template(repo, tdir, mc)
         out = tdir / "resources"
@@ -444,7 +445,8 @@ def data_forms_after_merge(repo, mc, trailer="", say=print):
         ["git", "-C", str(repo), "diff", "--name-only", f"{top}^1", top, "--", "src/main/resources"],
         capture_output=True, text=True, encoding="utf-8").stdout.split()}
     _, refused = convert_data(repo, mc, rd("branch.properties") or rd("port.properties"), rd("DEPS.md"), only=merged)
-    refused = [x for x in refused if x.startswith("fix-datapack-layout:") or x.split(":", 1)[0] in merged]
+    refused = [x for x in refused if x.startswith(("fix-datapack-layout:", "spawn-egg template:"))
+               or x.split(":", 1)[0] in merged]
     report = rec / DATA_FORMS_REPORT
     if refused:
         rec.mkdir(parents=True, exist_ok=True)
@@ -572,14 +574,25 @@ def layer_spawn_egg_template(repo, tdir, target):
     import runpy
     g = runpy.run_path(str(ROOT / "tools/vanilla-egg-template.py"), run_name="vanilla_egg_template")
     res = repo / "src/main/resources"
-    if not g["uses_template"](res):
-        return []
+    notes = []
+    for f in sorted(res.glob("assets/*/models/item/template_spawn_egg.json")) if (res / "assets").is_dir() else []:
+        if f.parent.parent.parent.name == "minecraft":
+            continue
+        try:
+            drawn = "layer0" in (json.loads(f.read_text(encoding="utf-8")).get("textures") or {})
+        except (ValueError, OSError, AttributeError):
+            drawn = False
+        if drawn:   # an earlier port's own drawn egg: the look players objected to
+            notes.append(f"spawn-egg template: {f.relative_to(res).as_posix()} draws its own layers; make it "
+                         f"{{\"parent\": \"minecraft:item/template_spawn_egg\"}} and delete them (CATALOG V42c)")
+    if not g["uses_template"](res) or not g["check"](res):
+        return notes              # no egg uses vanilla's template, or the tree already carries it exactly
     try:
         got = g["files"]()
     except g["Unavailable"] as e:
-        return [f"spawn-egg template: {e} (run tools/vanilla-egg-template.py --out src/main/resources)"]
+        return notes + [f"spawn-egg template: {e} (run tools/vanilla-egg-template.py --out src/main/resources)"]
     g["write"](tdir / "resources", {rel: b for rel, b in got.items() if not (res / rel).is_file()})
-    return []
+    return notes
 
 
 def layer_recipes(repo, tdir, target):
@@ -2319,7 +2332,11 @@ class Run:
         """The layer's data conversions, written into the branch's own src/main/resources (convert_data)."""
         props = self.fb.read_file(self.tdir / "branch.properties")
         deps = self.fb.read_file(self.tdir / "DEPS.md") if (self.tdir / "DEPS.md").is_file() else ""
-        return len(convert_data(self.repo, self.t, props, deps, layout=False)[0])
+        written, refused = convert_data(self.repo, self.t, props, deps, layout=False)
+        for r in refused:
+            if r.startswith("spawn-egg template:"):
+                print(f"fork-port {self.t}: {r}")
+        return len(written)
 
     def s_stage(self):
         at = self.repo / "src/main/resources/META-INF/accesstransformer.cfg"
@@ -3551,6 +3568,15 @@ def self_check():
         expect(not (td / "resources/assets/minecraft/items").exists(),
                "spawn-egg template: the restored vanilla template is not given an item definition of its own")
         restored.unlink(); shutil.rmtree(repo / "src/main/resources/assets/minecraft")
+        drawn = repo / "src/main/resources/assets/examplemod/models/item/template_spawn_egg.json"
+        drawn.write_text('{"parent": "item/generated", "textures": {"layer0": "examplemod:item/spawn_egg"}}', encoding="utf-8")
+        os.environ.update(MMVU_OFFLINE="1", MMVU_CACHE=str(repo / "cache"))
+        try:
+            ref2 = layer_spawn_egg_template(repo, td, "1.21.5")
+        finally:
+            os.environ.clear(); os.environ.update(env)
+        drawn.unlink()
+        expect(any("draws its own layers" in r for r in ref2), f"spawn-egg template: a drawn mod template is named ({ref2})")
         expect((ref == [] and vet["check"](td / "resources") == [])
                or (len(ref) == 1 and "spawn-egg template" in ref[0] and not tpl.exists()),
                f"spawn-egg template: vanilla's exact three files, or one refused line when there is no source ({ref})")
@@ -3578,11 +3604,40 @@ def self_check():
             data_form_of("1.21.5", "assets/examplemod/models/item/mob_spawn_egg.json", b'{"parent": "item/template_spawn_egg"}')
         finally:
             globals()["layer_spawn_egg_template"] = saved
-        expect(n_merge == 1 and all(r in w for r in EGG_TEMPLATE_FILES) and len(calls) == 1,
-               f"single-version: a merge bringing an item model restores the template; a recipe-only merge and a "
-               f"one-file read-back do not run it ({calls}, {w})")
+        expect(n_merge == 1 and all(r in w for r in EGG_TEMPLATE_FILES) and len(calls) == 2,
+               f"single-version: a merge restores the template whatever it brought in (it runs on the tree's state); "
+               f"a one-file read-back does not run it ({calls}, {w})")
         expect(tuple(sorted(EGG_TEMPLATE_FILES)) == tuple(sorted(_vet["FILES"])),
                "EGG_TEMPLATE_FILES names tools/vanilla-egg-template.py's three files")
+    # ---- single-version, through port-sync's data_forms_after_merge: no source for the template's bytes is REPORTED
+    # in .port/<mc>/DATA-FORMS.md (not dropped by the merged-files filter), and a second run commits nothing
+    with tempfile.TemporaryDirectory() as d:
+        repo = pathlib.Path(d) / "fork"; md = repo / "src/main/resources/assets/examplemod/models/item"; md.mkdir(parents=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")
+        git("init", "-q"); git("config", "user.email", "t@example.com"); git("config", "user.name", "t")
+        git("config", "core.autocrlf", "false")
+        (md / "sword.json").write_text('{"parent": "item/handheld"}', encoding="utf-8")
+        git("add", "-A"); git("commit", "-qm", "base")
+        git("checkout", "-qb", "authors")
+        (md / "mob_spawn_egg.json").write_text('{"parent": "minecraft:item/template_spawn_egg"}', encoding="utf-8")
+        git("add", "-A"); git("commit", "-qm", "authors: an egg")
+        git("checkout", "-q", "-"); git("merge", "-q", "--no-ff", "-m", "merge authors", "authors")
+        env = dict(os.environ)
+        os.environ.update(MMVU_OFFLINE="1", MMVU_CACHE=str(pathlib.Path(d) / "cache"), HOME=d, USERPROFILE=d,
+                          APPDATA=d)
+        os.environ.pop("MINECRAFT_DIR", None)
+        try:
+            _c, ref, _h = data_forms_after_merge(repo, "1.21.5", say=lambda x: None)
+            h = git("rev-parse", "HEAD").stdout
+            data_forms_after_merge(repo, "1.21.5", say=lambda x: None)
+            again = git("rev-parse", "HEAD").stdout == h
+        finally:
+            os.environ.clear(); os.environ.update(env)
+        rep = repo / ".port/1.21.5" / DATA_FORMS_REPORT
+        expect(any(r.startswith("spawn-egg template:") for r in ref) and rep.is_file()
+               and "spawn-egg template" in rep.read_text(encoding="utf-8") and again,
+               f"single-version: a template with no source is listed in DATA-FORMS.md after the merge, and a re-run "
+               f"commits nothing ({ref})")
     # ---- GeckoLib 5 assets: copied to geckolib/{models,animations}, a hand overlay kept, other ledger lines kept, 4.x gets none
     with tempfile.TemporaryDirectory() as d:
         repo = pathlib.Path(d); ad = repo / "src/main/resources/assets/examplemod"

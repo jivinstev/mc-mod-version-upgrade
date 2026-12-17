@@ -902,11 +902,15 @@ so the eggs look exactly as they did on 1.21.1, each in its mod's two colours:
     python3 tools/vanilla-egg-template.py --out src/main/resources          # or a target's resource overlay
     python3 tools/vanilla-egg-template.py --out src/main/resources --check  # offline; wire into the build's check
 
-It reads them from Mojang's 1.21.1 client jar (your launcher's copy, its cache, or a one-time download) and
-checks each against a pinned sha1. On a version branch from 1.21.5, `fork-port.py` does it by itself whenever a
-mod's egg model uses the template, and `port-sync.py` does it again after an authors' merge that brings in an
-item model. They are Mojang's textures: fine for a port you keep for your own game, so decide knowingly before
-publishing a jar that carries them. Do not draw a lookalike egg instead (CATALOG V42c).
+It reads them from Mojang's 1.21.1 client jar (a cached copy, your launcher's, or a one-time download) and
+checks each against a pinned sha1. From 1.21.5, `fork-port.py` (a version branch's setup) and `port-sync.py` (after
+every authors' merge, on both kinds of fork) do it by themselves whenever a mod's egg model uses the template, so
+the next merge also repairs a port already on 1.21.5+ that is missing it; a port with its own drawn egg template,
+or a run with no source for the bytes, is named in `.port/<mc>/DATA-FORMS.md`. The jar route (`port.py`,
+`era-hop.py`) does not run it yet: run the tool by hand there.
+
+They are Mojang's textures: fine for a port you keep for your own game, so decide knowingly before publishing a jar
+that carries them (`port-publish.py` does not check for them). Do not draw a lookalike egg instead (CATALOG V42c).
 
 ## Ported mods are for your own machine
 

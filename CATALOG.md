@@ -2200,14 +2200,14 @@ is indexed *by* layer — too few and the last sprite can never be coloured. Run
 **both** targets even though only one reads the files: on the old version the directory is inert,
 and asserting it there anyway is what stops the check rotting on the version nobody runs today.
 
-**V42c. 🔴 26.x DELETED the vanilla spawn-egg template, both its textures, AND any spawn-egg tint
-source — every modded egg must now supply its own art. (Completes V24, and is the second layer
-V42b unmasked.)** · **Pattern:** the universal modded-egg model,
+**V42c. 🔴 1.21.5 DELETED the vanilla spawn-egg template, both its textures, AND any spawn-egg tint
+source — put vanilla's back (tools/vanilla-egg-template.py). (Completes V24, and is the second layer
+V42b unmasked; measured first on 26.2, and the deletion is at 1.21.5, see the augment below.)** · **Pattern:** the universal modded-egg model,
 `{"parent": "minecraft:item/template_spawn_egg"}`, which on 1.21.1 is a two-layer greyscale egg
 (`item/spawn_egg` + `item/spawn_egg_overlay`) that the game tints per mob from the two colours
 passed to the item constructor · **Symptom:** the model fails to resolve and the egg is the missing
 cube — and on a port it will not even be the FIRST thing you see ·
-**Fix:** verified against the 26.2 client jar — `models/item/template_spawn_egg.json`, `textures/
+**Fix:** verified against the 26.2 client jar (and 1.21.5's) — `models/item/template_spawn_egg.json`, `textures/
 item/spawn_egg.png` and `textures/item/spawn_egg_overlay.png` are **all three gone**, and
 `ItemTintSources` registers `constant / dye / firework / grass / map_color / potion / team_color
 / custom_model_data` and **nothing for spawn eggs**. Vanilla stopped needing them: each of its ~80

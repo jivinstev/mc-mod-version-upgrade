@@ -30,8 +30,8 @@ WHY THIS EXISTS (CATALOG V42c)
 
 WHERE THE BYTES COME FROM
     Mojang's official 1.21.1 client jar. Each of the three files is checked against a pinned sha1 whatever the source,
-    so every port gets exactly the same three files. Sources, in order: --jar; the official launcher's
-    `versions/1.21.1/1.21.1.jar` (or `$MINECRAFT_DIR`); this tool's cache (`$MMVU_CACHE`, default `~/.mmvu/cache`);
+    so every port gets exactly the same three files. Sources, in order: --jar; this tool's cache (`$MMVU_CACHE`,
+    default `~/.mmvu/cache`); the official launcher's `versions/1.21.1/1.21.1.jar` (or `$MINECRAFT_DIR`'s);
     else a download of the client jar from its content-addressed Mojang URL (sha1 pinned, ~27 MB, once: the three
     files are cached and the jar is not kept; `MMVU_OFFLINE=1` forbids the download). --check never reads the
     network.
