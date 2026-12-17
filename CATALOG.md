@@ -2212,17 +2212,29 @@ item/spawn_egg.png` and `textures/item/spawn_egg_overlay.png` are **all three go
 `ItemTintSources` registers `constant / dye / firework / grass / map_color / potion / team_color
 / custom_model_data` and **nothing for spawn eggs**. Vanilla stopped needing them: each of its ~80
 eggs is now a hand-drawn sprite (`zombie_spawn_egg` is plain `item/generated` over
-`item/zombie_spawn_egg`). A mod with 38 eggs cannot follow that, so it draws the two greyscale
-layers ONCE itself and tints them through its own tint source (V42b) with the same two colours the
-constructor already takes. **Draw them, do not copy them out of the 1.21.1 jar** — that would be
-shipping Mojang's art in the mod jar; a 16×16 ellipse plus speckles is ~60 lines against `zlib` and
-`struct`, needing no image library.
-· **In a §W tree it is ONE overlaid resource, not 38.** Point every egg at
-`<modid>:item/template_spawn_egg` in the shared tree and overlay only that template: the old target
-parents it to vanilla's (so the shipping version is byte-identical and keeps vanilla's own tinting),
-the new one gives it your two layers. The colours then move from "accepted and ignored" in the
-compat pair to two real tint-table rules, registered at item-construction time — which is common to
-both dists, so a dedicated-server gate can see them without driving any client-only registration.
+`item/zombie_spawn_egg`). A mod with 38 eggs cannot follow that. **The supported fix is to put
+vanilla's three files back:** `tools/vanilla-egg-template.py --out <resources>` writes
+`assets/minecraft/models/item/template_spawn_egg.json`, `textures/item/spawn_egg.png` and
+`spawn_egg_overlay.png`, byte for byte, sha1-pinned, read from Mojang's 1.21.1 client jar (a local
+launcher's, the cache, or a one-time download). Every egg model keeps
+`{"parent": "minecraft:item/template_spawn_egg"}` exactly as on 1.21.1, and its two colours ride in
+its item definition as `minecraft:constant` tints (V42b, M67). The eggs then look exactly as they
+did. `fork-port.py` does this itself from 1.21.5 (`layer_spawn_egg_template`, on a full data run
+and on a merge that brings in an item model); a §W tree runs the tool into the new target's
+resource overlay and wires `--check`. These are Mojang's textures, so a jar carrying them ships
+Mojang art: fine for a port kept for your own game, a decision to make knowingly for one you
+publish.
+· ⚠ **Do not draw a lookalike instead.** This entry used to say draw the two layers yourself
+(an ellipse plus speckles) to avoid shipping Mojang's art. Six ports did, across 173 eggs: first
+the wrong SIZE (9 px wide against vanilla's 12, a 4-px cliff at the bottom), then, with the size
+fixed and gated, a grid of equal 2x2 spots that a player spotted at once in the creative tab. A
+drawn egg is a copy someone has to keep matching by eye; the real files cannot drift and the
+sha1 pins make every port identical.
+· **In a §W tree it is three files in ONE overlay, and no template of your own.** The shared egg
+models parent vanilla's template on every target; the old target already has it, the new
+target's resource overlay carries the three restored files, so there is nothing per-mod to keep
+in step. (The earlier shape, a `<ns>:item/template_spawn_egg` overlaid per target, still works:
+point the new target's copy at `minecraft:item/template_spawn_egg` and restore the files.)
 · **🔴 THE SEQUENCING LESSON, and it is §144's shape one era later:** none of this was visible
 while V42b's definitions were missing, because `getItemModel` returns the missing model **before**
 resolving the model chain — so 231 missing-binding warnings *masked* 38 dead parents completely.
@@ -2230,7 +2242,7 @@ Fixing the first defect is what surfaced the second, and the client log went fro
 "a different problem" rather than to green. **Expect a second wave after any resource-layer fix, and
 read it as progress**: a short-circuit upstream hides everything downstream of it, so the count of
 distinct failures is not a measure of how much is left.
-· **AUGMENT -- ⚠ the template goes at 1.21.5:** `item/template_spawn_egg` and its textures are in the 1.21.4 client resources and not in 1.21.5's (vanilla's eggs became individual sprites), so the missing-model egg and the fix above (the mod's own two greyscale layers, tinted through its item definition, M67) belong to the 1.21.5 hop. (A dependent fork's 1.21.5 port: 11 eggs.)
+· **AUGMENT -- ⚠ the template goes at 1.21.5:** `item/template_spawn_egg` and its textures are in the 1.21.4 client resources and not in 1.21.5's (vanilla's eggs became individual sprites), so the missing-model egg and the fix above (vanilla's template restored by tools/vanilla-egg-template.py, tinted through its item definition, M67) belong to the 1.21.5 hop; fork-port's layer_spawn_egg_template runs from 1.21.5. (A dependent fork's 1.21.5 port: 11 eggs.)
 
 **V43. A REMOVED client mechanism needs an `Optional`-returning compat pair, not a weaker
 assertion.** · **Pattern:** a Gate-C test asserting on something whose whole mechanism is gone —

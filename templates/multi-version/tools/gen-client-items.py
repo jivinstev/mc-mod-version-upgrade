@@ -36,9 +36,8 @@ tint entries as it has sprite layers, and a parent-based model (a block item) ge
 
 SPAWN EGGS ARE THE ONE CASE THAT WANTS NO TINT SOURCE OF ITS OWN (catalog V42c)
 ------------------------------------------------------------------------------
-26.x deleted the vanilla spawn-egg template and both its textures, and registers no spawn-egg
-tint source -- so every modded egg is the missing cube until the mod supplies its own two
-greyscale layers. But an egg's two colours are FIXED LITERALS per item, which is exactly what
+1.21.5 deleted the vanilla spawn-egg template and both its textures (vanilla-egg-template.py puts
+them back), and registers no spawn-egg tint source. But an egg's two colours are FIXED LITERALS per item, which is exactly what
 vanilla's own `minecraft:constant` source is for: pass `--egg-tints <java>` and each egg gets
 two constant tints read straight out of the registration call that already carries them. No
 tint source to register, no Java, no client-side wiring -- pure data.

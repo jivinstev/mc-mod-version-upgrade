@@ -184,7 +184,7 @@ tree. Then:
   pre-release that is not done marks `.port/<mc>/DEPS.md`, which promotion and publishing refuse; `library=true` in
   `.port/<mc>/port.properties` skips Gate C's spawn and battle, the round's dependent gate standing in), and the
 authors' merged data files are put in the port's version's forms right after the merge (#161 U6: `port-sync.py` runs
-the version-branch data converters -- 1.21.2 recipes, 26.2 entity predicates, 26.3 data, a stranded pre-1.21 layout --
+the version-branch data converters -- 1.21.2 recipes, the 1.21.5 spawn-egg template, 26.2 entity predicates, 26.3 data, a stranded pre-1.21 layout --
 on the files the merge brought in and commits what changed on its own, "data forms for <mc> after the authors'
 merge", a refused file listed in `.port/<mc>/DATA-FORMS.md`; `port-sync.py --repo DIR --data-forms` after a resolved
 conflict; the version-branch cascade does the same after each merge-up, which before converted data only when a
@@ -892,6 +892,21 @@ Nothing to install.
 In the cloud you can port and test, but there's no Minecraft to play it in, and the session's files
 are deleted when it ends. So when a port finishes, **ask Claude to send you the jar**: it arrives as a
 download in the Claude app. Then put it in your Minecraft `mods` folder at home.
+
+## Spawn eggs on Minecraft 1.21.5 and later
+
+1.21.5 deleted the shared spawn-egg picture every modded egg was drawn from, so a ported mod's eggs show
+as the purple-and-black missing cube. The supported fix puts vanilla's own three files back, byte for byte,
+so the eggs look exactly as they did on 1.21.1, each in its mod's two colours:
+
+    python3 tools/vanilla-egg-template.py --out src/main/resources          # or a target's resource overlay
+    python3 tools/vanilla-egg-template.py --out src/main/resources --check  # offline; wire into the build's check
+
+It reads them from Mojang's 1.21.1 client jar (your launcher's copy, its cache, or a one-time download) and
+checks each against a pinned sha1. On a version branch from 1.21.5, `fork-port.py` does it by itself whenever a
+mod's egg model uses the template, and `port-sync.py` does it again after an authors' merge that brings in an
+item model. They are Mojang's textures: fine for a port you keep for your own game, so decide knowingly before
+publishing a jar that carries them. Do not draw a lookalike egg instead (CATALOG V42c).
 
 ## Ported mods are for your own machine
 
