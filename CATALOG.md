@@ -2200,9 +2200,9 @@ is indexed *by* layer — too few and the last sprite can never be coloured. Run
 **both** targets even though only one reads the files: on the old version the directory is inert,
 and asserting it there anyway is what stops the check rotting on the version nobody runs today.
 
-**V42c. 🔴 1.21.5 DELETED the vanilla spawn-egg template, both its textures, AND any spawn-egg tint
+**V42c. 🔴 26.x DELETED the vanilla spawn-egg template, both its textures, AND any spawn-egg tint
 source — put vanilla's back (tools/vanilla-egg-template.py). (Completes V24, and is the second layer
-V42b unmasked; measured first on 26.2, and the deletion is at 1.21.5, see the augment below.)** · **Pattern:** the universal modded-egg model,
+V42b unmasked; measured first on 26.2, but the deletion is at 1.21.5, see the augment below.)** · **Pattern:** the universal modded-egg model,
 `{"parent": "minecraft:item/template_spawn_egg"}`, which on 1.21.1 is a two-layer greyscale egg
 (`item/spawn_egg` + `item/spawn_egg_overlay`) that the game tints per mob from the two colours
 passed to the item constructor · **Symptom:** the model fails to resolve and the egg is the missing
