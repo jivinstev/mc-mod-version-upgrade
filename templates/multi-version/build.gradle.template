@@ -422,3 +422,7 @@ def onlyIn = tasks.register('checkOnlyIn', Exec) {
     commandLine(python, 'tools/audit-onlyin.py', "mods/${projectDir.name}", "--mc=${mcTarget}")
 }
 tasks.named('check') { dependsOn onlyIn }
+
+// The audits above read the prepared TEXT, so without this `check -x test` compiles nothing and can
+// print BUILD SUCCESSFUL over a javac error (catalogue X182). Compiling is part of checking.
+tasks.named('check') { dependsOn 'compileJava', 'compileTestJava' }
