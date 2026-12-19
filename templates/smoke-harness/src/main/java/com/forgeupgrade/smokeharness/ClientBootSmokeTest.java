@@ -101,6 +101,8 @@ public class ClientBootSmokeTest {
     private enum Phase { WAIT_TITLE, WAIT_INGAME, SURVIVE, GAUNTLET, PLAYTEST, DONE }
     private static Phase phase = Phase.WAIT_TITLE;
     private static int ticks = 0;
+    /** WAIT_TITLE ticks spent on a screen that is not the title, for the "still waiting" heartbeat. */
+    private static int stuckTicks = 0;
 
     private static int gauntletStep = 0;
     private static int gauntletStepTicks = 0;
@@ -165,7 +167,37 @@ public class ClientBootSmokeTest {
             mc.setScreen(new TitleScreen());
             return;
         }
-        if (!(mc.screen instanceof TitleScreen)) return;
+        // NeoForge raises its loading-error screen for WARNINGS as well as errors (one third-party
+        // deprecation notice is enough, e.g. a library's deprecated `logoFile`), and a player clicks
+        // past it. Left up, the client renders frames until the runner's watchdog and the run reads as
+        // a hang (catalogue X16). Warnings only: say each one, so a green run still shows them (X41),
+        // then go on to the title. Errors: defensive only -- on NeoForge 21.1 a loading error never starts the
+        // game bus (no tick reaches here) and on 26.x errors go to FatalErrorReporting, not this screen -- but
+        // if one ever shows here the mods did not load, which is the finding: FAIL with them.
+        // Matched by simple name: the class moved packages between NeoForge lines.
+        if (mc.screen != null && mc.screen.getClass().getSimpleName().equals("LoadingErrorScreen")) {
+            if (net.neoforged.fml.ModLoader.hasErrors()) {
+                for (var issue : net.neoforged.fml.ModLoader.getLoadingErrors())
+                    say(TAG + ": mod-loading error: " + net.neoforged.fml.i18n.FMLTranslations.translateIssueEnglish(issue));
+                say(TAG + ": FAIL — NeoForge's loading-error screen is up with mod-loading ERRORS (above); the mods did not load");
+                finish(mc);
+                return;
+            }
+            var warnings = net.neoforged.fml.ModLoader.getLoadingWarnings();
+            for (var issue : warnings)
+                say(TAG + ": mod-loading warning: " + net.neoforged.fml.i18n.FMLTranslations.translateIssueEnglish(issue));
+            say(TAG + ": dismissing LoadingErrorScreen (" + warnings.size() + " mod-loading warning(s) above, no errors)");
+            mc.setScreen(new TitleScreen());
+            return;
+        }
+        if (!(mc.screen instanceof TitleScreen)) {
+            // Name what the client is sitting on: "crashed" and "fine, on a screen nobody dismissed" are
+            // opposite findings that only the log tells apart (X16).
+            if (++stuckTicks % 200 == 0)
+                say(TAG + ": still waiting for the title screen, on "
+                    + (mc.screen == null ? "no screen" : mc.screen.getClass().getName()));
+            return;
+        }
         if (++ticks < TITLE_SETTLE_TICKS) return;
 
         if (MODE == Mode.LAUNCH) {
