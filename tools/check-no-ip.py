@@ -166,6 +166,19 @@ def env_names():
             for k, n in enumerate(raw, 1)]   # a two-word name matches across a line wrap too
 
 
+def published_text(root):
+    """read(path) -> the file's text on the main branch already published (origin's, as last fetched), "" when it is
+    not there; None when this clone knows no published main branch."""
+    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
+        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                          capture_output=True).returncode == 0:
+            def read(path):
+                r = subprocess.run(["git", "-C", str(root), "show", f"{ref}:{path}"], capture_output=True)
+                return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+            return read
+    return None
+
+
 def staged_text(root):
     """The text a commit would record: the added lines (and paths) of the staged diff."""
     r = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--no-renames", "-U0", "--no-color"],
@@ -327,6 +340,10 @@ def main():
     if extra:
         names = (names or []) + extra
     if names:
+        # a name kept in the environment can be one this repository published before it was guarded: refusing the tree
+        # for it refuses every push, whatever the push holds, and protects nothing. Where the published file has the
+        # name at least as often it is listed, not refused; the push-range check still refuses every line that adds one
+        published, already = (published_text(root) if extra else None), []
         for f in files:
             if f.suffix.lower() in BINARY_SUFFIXES:
                 continue
@@ -335,11 +352,23 @@ def main():
             except OSError:
                 continue
             # The PATH is content too: a directory named after a mod publishes the name.
-            text = f"{f.relative_to(root).as_posix()}\n{text}"   # / on Windows too: re: entries use /
+            rel = f.relative_to(root).as_posix()
+            text = f"{rel}\n{text}"   # / on Windows too: re: entries use /
             for n, rx in names:
-                if rx.search(text):
-                    what = "a name kept in the environment" if n.startswith("$" + NAMES_VAR) else "a third-party mod"
-                    violations.append((f, f"names {what}: {n!r}"))
+                if not rx.search(text):
+                    continue
+                if n.startswith("$" + NAMES_VAR):
+                    old = published(rel) if published else ""
+                    if old and len(rx.findall(f"{rel}\n{old}")) >= len(rx.findall(text)):
+                        already.append(f"{rel} ({n})")
+                        continue
+                    violations.append((f, f"names a name kept in the environment: {n!r}"))
+                else:
+                    violations.append((f, f"names a third-party mod: {n!r}"))
+        if already:
+            print(f"check-no-ip: WARNING — {len(already)} place(s) already published on the main branch hold a name kept in "
+                  f"the environment; not refused, and still public: {', '.join(already[:6])}"
+                  + (f" and {len(already) - 6} more" if len(already) > 6 else ""))
         print(f"check-no-ip: name check ran against {len(names)} forbidden name(s)")
 
     if violations:

@@ -535,7 +535,9 @@ Names that must not be written into any file, this list included (people, places
 every name check, and a finding prints `$FORBIDDEN_NAMES #k`, never the name. The hooks `./tools/install-hooks.sh`
 installs check them, with the list, at every commit: the pre-commit hook on the staged lines
 (`check-no-ip.py --staged`) and a commit-msg hook on the message (`check-no-ip.py --message FILE`), both quiet when
-neither names anything; the pre-push hook then checks the tree and the pushed range as before.
+neither names anything; the pre-push hook then checks the tree and the pushed range. A file that already holds such a
+name on the published main branch is listed as a warning, not refused (refusing it would stop every push and protect
+nothing); a push that adds the name, there or anywhere else, is refused.
 
 In short -- what to ask, and the command it runs (the full detail is in the table after this one):
 
