@@ -5522,40 +5522,60 @@ LOCAL_WORK = ("decisions", "upstream", "authors", "mergeup", "resync", "sync", "
               "bump", "repin", "repin-head", "fix", "setup")
 
 
+def pr_landed(slug, d, base, pr):
+    """Did the PR a `pr` item recorded already merge into `base`? Its commit is on origin's base, or GitHub says so."""
+    sha = (pr or {}).get("sha")
+    if sha and is_ancestor(d, sha, f"origin/{base}"):
+        return True
+    n = (pr or {}).get("pr")
+    return bool(n and gh(f"repos/{slug}/pulls/{n}").get("merged_at"))
+
+
 def requeue_lost(data, out=print):
     """Adopting a round another machine started: that machine's commits exist here only once pushed. A version not
-    merged yet whose finished steps worked on its branch is, in this clone, one of three: pushed as the round's work
-    branch (the local branch is brought up to it: nothing to redo), already ahead of origin here (the same clone), or
-    lost -- then every finished step of it goes back to pending, and the fork's closing steps with it. Trusted as
-    `ok`, a lost merge-up sent its version on without the authors' code (weekly round 2026-12-30: five merge-ups
-    recorded ok, none of them pushed when the machine went). -> the versions sent back, `name@version`."""
+    merged yet whose finished steps worked on its branch is, in this clone, one of four: its PR merged already, the
+    machine gone before the merge step finished (left as it is: that step goes on from there); pushed as the round's
+    work branch (the local branch is brought up to it: nothing to redo); ahead of origin here already (the same clone);
+    or lost -- then every step of it goes back to pending with nothing of its old runs kept (a commit id this clone
+    does not have, fixer counts, a job that was out), and the fork's closing steps with it. Trusted as `ok`, a lost
+    merge-up sent its version on without the authors' code (weekly round 2026-12-30: five merge-ups recorded ok, none
+    of them pushed when the machine went). A base branch that cannot be fetched raises StepError: "not there" and
+    "could not look" are not the same answer. -> the versions sent back, `name@version`."""
     st, lost = State("", data), []
     for it in [x for x in st.items if x["step"] == "merge" and x["status"] not in ("ok", "skipped") and x.get("version")]:
         seg = [x for x in st.items if x["fork"] == it["fork"] and x["version"] == it["version"] and not x.get("final")]
         if not any(x["status"] == "ok" and x["step"] in LOCAL_WORK for x in seg):
             continue
+        name = it["id"].split(":")[0]
         d, local, base = st.fork(it["fork"])["dir"], branch_of(st, it), base_of(st, it)
         work = f"keep-current/{data['date']}" + (f"-{it['version']}" if is_vb(st, it) else "")
-        git(d, "fetch", "-q", "origin")
+        if not remote_has(d, base):
+            raise StepError(f"{name}: cannot fetch origin/{base}: whether its work was pushed cannot be told")
         has = lambda ref: git(d, "rev-parse", "--verify", "--quiet", ref).returncode == 0
         new = lambda ref: has(ref) and git(d, "rev-list", "-1", f"origin/{base}..{ref}").stdout.strip()
+        if pr_landed(it["fork"], d, base, next((x.get("result") for x in seg if x["step"] == "pr"), None)):
+            out(f"round: {name}: its PR merged before the other machine went: it goes on from there")
+            continue
         if new(f"refs/heads/{local}"):
             continue
-        if new(f"refs/remotes/origin/{work}"):
+        if remote_has(d, work) and new(f"refs/remotes/origin/{work}"):
             wt = worktree_of(d, local)
             r = (git(wt, "merge", "-q", "--ff-only", f"origin/{work}") if wt
                  else git(d, "branch", "-q", "-f", "--no-track", local, f"origin/{work}"))
             if r.returncode == 0:
-                out(f"round: {it['id'].split(':')[0]}: its work is on origin/{work}: {local} brought up to it")
+                out(f"round: {name}: its work is on origin/{work}: {local} brought up to it")
                 continue
         for x in seg:
-            if x["status"] in ("ok", "skipped"):
-                x.update(status="pending", result={}, note=f"adopted from another machine: {local}'s commits were never "
-                                                           "pushed and are not in this clone: done again")
+            x.update(result={}, fixes=0, attempts=0)
+            for k in ("pid", "host", "pstart", "fixing", "flaky_retry", "again", "rerun_after_fail"):
+                x.pop(k, None)
+            if x["status"] != "blocked":             # a blocked one waits for the owner's answer, as before
+                x.update(status="pending", note=f"adopted from another machine: {local}'s commits were never pushed "
+                                                "and are not in this clone: done again")
         for x in st.items:
             if x.get("final") and x["fork"] == it["fork"] and x["status"] in ("ok", "skipped"):
-                x.update(status="pending", result={}, note=f"re-queued: {it['id'].split(':')[0]} is done again")
-        lost.append(it["id"].split(":")[0])
+                x.update(status="pending", result={}, note=f"re-queued: {name} is done again")
+        lost.append(name)
     if lost:
         out(f"round: not pushed when the other machine went, so done again here: {', '.join(lost)}")
     return lost
@@ -5581,6 +5601,12 @@ def restore_decisions(data, rdir, frozen, out=print):
                  if d_.get("choice") == "patch" and not d_.get("patch") and todo & set(d_.get("versions") or todo)]
         if empty and job["status"] in ("ok", "skipped"):
             job.update(status="pending", result={}, note="adopted from another machine: its decisions file is not here")
+            # only the first version's merge-up waits for this job by itself; a later one waits for the version below it,
+            # which may be done already, and would start with the empty answers
+            for x in st.items:
+                if x["fork"] == job["fork"] and x["step"] == "mergeup" and x["status"] not in ("ok", "skipped") \
+                        and (x.get("extra") or {}).get("decisions_file") and job["id"] not in x["deps"]:
+                    x["deps"] = [*x["deps"], job["id"]]
             out(f"round: {job['id']}: {len(empty)} decision(s) have no diff here: written again")
 
 
@@ -5631,6 +5657,11 @@ def cmd_adopt(a, out=print):
         out(f"round: the saved state was updated {int(age // 60)} min ago by {rec.get('host')}: its driver may still be "
             f"running. A round may be adopted once its state is {ADOPT_STALE // 60} min old")
         return 3
+    for d in forks.values():                        # a single-branch clone holds neither the version nor the work branches
+        why = fetch_version_branches(d)
+        if why:
+            out(f"round: {d}: {why}")
+            return 2
     (rdir / "round").mkdir(parents=True, exist_ok=True)
     data = local_state(data, rdir, forks)           # the saved copy names no path of its machine: this session's own
     data["round_dir"] = str(rdir)
@@ -5648,7 +5679,11 @@ def cmd_adopt(a, out=print):
             for k in ("pid", "host", "pstart"):
                 it.pop(k, None)
             it["note"] = f"adopted from {rec.get('host')}: interrupted there; " + (it.get("note") or "")[:1000]
-    requeue_lost(data, out)
+    try:
+        requeue_lost(data, out)
+    except Exception as e:      # noqa: BLE001 -- GitHub or a fetch failed: nothing is adopted on a guess
+        out(f"round: not adopted: {type(e).__name__}: {e}")
+        return 2
     restore_decisions(data, rdir, frozen, out)
     data["adopted"] = {"at": now(), "from_host": rec.get("host"), "from_updated_at": rec.get("updated_at"),
                        "home": f"{home[0]}:{home[1]}"}
@@ -9988,10 +10023,14 @@ def self_check_settings_state(expect):
         mk = lambda v_, step_, status_, **k_: dict({"id": f"lf@{v_}:{step_}", "fork": "o/lf", "version": v_, "step": step_,
                                                     "kind": "tool", "arg": "", "status": status_, "deps": [], "dirs": [],
                                                     "result": {"x": 1}}, **k_)
+        git(lc, "config", "remote.origin.fetch", "+refs/heads/neoforge-*:refs/remotes/origin/neoforge-*", check=True)
+        git(lc, "update-ref", "-d", "refs/remotes/origin/keep-current/2026-12-02-1.21.3", check=True)   # single-branch clone
         data_ = {"date": "2026-12-02", "forks": {"o/lf": {"name": "lf", "kind": "branches", "base": "1.21.1",
                                                           "head": "neoforge-1.21.1", "dir": str(lc)}},
                  "items": [mk("1.21.3", "mergeup", "ok"), mk("1.21.3", "merge", "pending"),
                            mk("1.21.4", "mergeup", "ok"), mk("1.21.4", "review", "ok"), mk("1.21.4", "fix", "skipped"),
+                           mk("1.21.4", "gates", "running", pid=7, host="lost"),
+                           mk("1.21.4", "resync", "failed", fixes=2, fixing=True),
                            mk("1.21.4", "merge", "pending"), mk("1.21.5", "mergeup", "ok"), mk("1.21.5", "merge", "ok"),
                            mk("1.21.8", "mergeup", "blocked"), mk("1.21.8", "merge", "pending"),
                            mk("1.21.1", "ledger", "ok", final=True)]}
@@ -9999,11 +10038,38 @@ def self_check_settings_state(expect):
         got_ = requeue_lost(data_, said_.append)
         by_ = {x["id"]: x["status"] for x in data_["items"]}
         expect(got_ == ["lf@1.21.4"] and by_["lf@1.21.4:mergeup"] == by_["lf@1.21.4:review"] == by_["lf@1.21.4:fix"]
-               == by_["lf@1.21.1:ledger"] == "pending" and by_["lf@1.21.3:mergeup"] == by_["lf@1.21.5:mergeup"] == "ok"
+               == by_["lf@1.21.4:gates"] == by_["lf@1.21.4:resync"] == by_["lf@1.21.1:ledger"] == "pending"
+               and not [x for x in data_["items"] if x["version"] == "1.21.4" and (x["result"] or x.get("fixes")
+                                                                                    or x.get("fixing") or x.get("pid"))]
+               and by_["lf@1.21.3:mergeup"] == by_["lf@1.21.5:mergeup"] == "ok"
                and by_["lf@1.21.8:mergeup"] == "blocked"
                and git(lc, "rev-parse", "neoforge-1.21.3").stdout.strip() == t3,
                f"THE MEASURED CASE: an unpushed version is done again; a pushed one continues from its work branch; a "
                f"merged one and a blocked one stay: {got_} {by_} {said_}")
+        # its PR merged on GitHub and the machine gone before the merge step said so: nothing is undone, the release follows
+        landed = {"date": "2026-12-02", "forks": data_["forks"],
+                  "items": [mk("1.21.4", "mergeup", "ok"), mk("1.21.4", "merge", "blocked"),
+                            mk("1.21.4", "pr", "ok", result={"pr": 5, "sha": git(lc, "rev-parse", "origin/neoforge-1.21.4")
+                                                                          .stdout.strip()})]}
+        expect(requeue_lost(landed, lambda *_: None) == [] and landed["items"][0]["status"] == landed["items"][2]["status"]
+               == "ok" and landed["items"][2]["result"].get("pr") == 5, "a version whose PR has merged is not lost")
+        landed["items"][2]["result"]["sha"] = "b" * 40           # squashed there: the commit itself is nowhere, GitHub knows
+        real_gh, asked_ = globals()["gh"], []
+        try:
+            for merged_, want_ in (("2026-12-30T00:00:00Z", []), (None, ["lf@1.21.4"])):
+                globals()["gh"] = lambda path, *a_, **k_: (asked_.append(path), {"merged_at": merged_})[1]
+                got_m = requeue_lost(json.loads(json.dumps(landed)), lambda *_: None)
+                expect(got_m == want_ and asked_[-1:] == ["repos/o/lf/pulls/5"], f"the PR asked for on GitHub: {got_m} {asked_}")
+        finally:
+            globals()["gh"] = real_gh
+        git(lc, "remote", "set-url", "origin", str(tmp / "gone"), check=True)
+        try:
+            requeue_lost(json.loads(json.dumps(data_)), lambda *_: None)
+            raised = False
+        except StepError:
+            raised = True
+        git(lc, "remote", "set-url", "origin", str(lb), check=True)
+        expect(raised, "origin cannot be read: refused, never taken for 'not pushed'")
         for x in data_["items"]:
             x.update(status="ok" if x["step"] == "mergeup" else x["status"])
         git(lc, "branch", "-q", "--no-track", "neoforge-1.21.4", "origin/neoforge-1.21.4", check=True)
@@ -10015,17 +10081,18 @@ def self_check_settings_state(expect):
         fz_ = {"forks": [{"repo": "o/lf", "head_cascade": True, "cascade": {"range": "neoforge-1.21.1..1.21.8", "decisions": [
             {"id": "aa", "file": "A.java", "choice": "patch", "versions": ["1.21.8"]}]}}]}
         dj = mk("1.21.3", "decisions", "ok")
-        d2_ = dict(data_, items=[dj, *data_["items"]])
+        later = mk("1.21.8", "mergeup", "pending", extra={"decisions_file": True})     # the version below it is done
+        d2_ = dict(data_, items=[dj, later])
         rdd = tmp / "rd-dec"
         restore_decisions(d2_, rdd, fz_, lambda *_: None)
         pd_ = rdd / "round/decisions/o__lf.decisions.json"
-        got_ = dj["status"]
+        got_ = (dj["status"], [x["id"] for x in runnable(State("", d2_))])
         full = json.loads(pd_.read_text(encoding="utf-8"))
         full["decisions"][0]["patch"] = "--- a\n"
         pd_.write_text(json.dumps(full), encoding="utf-8")
         dj["status"] = "ok"
         restore_decisions(d2_, rdd, fz_, lambda *_: None)
-        expect(got_ == "pending" and dj["status"] == "ok" and json.loads(pd_.read_text(encoding="utf-8")) == full
+        expect(got_ == ("pending", [dj["id"]]) and dj["status"] == "ok" and json.loads(pd_.read_text(encoding="utf-8")) == full
                and full["range"] == "neoforge-1.21.1..1.21.8",
                f"adopt: a missing decisions file is the frozen plan's, its job done again; a complete one is kept: {got_}")
         # #417: init finds this plan's saved round and adopts it (here refused: the lease just taken is fresh) instead

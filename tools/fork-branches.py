@@ -3424,9 +3424,9 @@ RUN_OUTPUT_NAMES = ("GATES.md", "GATES-RED.md", "RESIDUE.md", "COST.md", "TEST-I
 
 
 def run_output(path, t):
-    """Is `path` one of the records a fork-port.py run writes into version t's .port/<t>/ (never jar content)?"""
-    return path.replace("\\", "/").startswith(f"{REC}/{t}/") and path.rsplit("/", 1)[-1] in RUN_OUTPUT_NAMES \
-        and path.count("/") == 2
+    """Is `path` one of the records a fork-port.py run writes into version t's .port/<t>/ (never jar content)? One rule
+    with the steps that refuse an unclean tree: fork-port.py run_record."""
+    return fp().run_record(path, t)
 
 
 def run_gates(work, t, gates, say=print, untaken_ok=None):

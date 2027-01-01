@@ -506,9 +506,8 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   library first) builds `round/STATE.json` -- or, when a head branch holds a saved round of the same plan (#417:
   `.port/ROUND-STATE.json`, a round another session started and stopped), adopts it as `round.py adopt` does, its
   agent jobs that were out back to pending for drive to hand out again (exit 3, nothing built, while that copy is under
-  an hour old; `--force` starts a new round). Commits the other machine never pushed are gone: a version not merged
-  whose work is neither on origin's work branch nor in this clone is done again from its start, and the decisions file
-  is written again from the saved plan: per fork and version, in ladder order, the steps below as typed items with
+  an hour old; `--force` starts a new round; a version not merged whose commits the other machine never pushed is done
+  again from its start, and the decisions file is written again from the saved plan): per fork and version, in ladder order, the steps below as typed items with
   their dependencies -- the library before its dependents, each version after the one below it cascaded (pipelined), the head
   before the versions. It also pins the round's Port CI kit (STATE.json `kit`: the newest published at init; #337):
   every `ci-check`, setup regeneration, re-pin render and `pr` workflow check runs against that kit, so a kit tagged

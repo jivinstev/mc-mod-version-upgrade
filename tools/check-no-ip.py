@@ -166,17 +166,25 @@ def env_names():
             for k, n in enumerate(raw, 1)]   # a two-word name matches across a line wrap too
 
 
-def published_text(root):
-    """read(path) -> the file's text on the main branch already published (origin's, as last fetched), "" when it is
-    not there; None when this clone knows no published main branch."""
-    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
-        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-                          capture_output=True).returncode == 0:
-            def read(path):
-                r = subprocess.run(["git", "-C", str(root), "show", f"{ref}:{path}"], capture_output=True)
-                return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
-            return read
-    return None
+def published_text(root, remote):
+    """read(path) -> the file's text on `remote`'s main branch as it is now ("" when it is not there); None when it
+    cannot be read. `remote` is the one being pushed to (the pre-push hook passes its URL), asked now: another remote's
+    main, or this one's as last fetched (before a rewrite took the name out), is no evidence of what is public there."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    r = git("ls-remote", "--", remote, "refs/heads/main")
+    tip = r.stdout.decode("utf-8", "replace").split("\t")[0].strip()
+    if r.returncode or not re.fullmatch(r"[0-9a-f]{40,64}", tip):
+        return None
+    if git("cat-file", "-e", f"{tip}^{{commit}}").returncode:
+        git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", remote, "refs/heads/main")
+        if git("cat-file", "-e", f"{tip}^{{commit}}").returncode:
+            return None
+
+    def read(path):
+        r = git("show", f"{tip}:{path}")
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+    return read
 
 
 def staged_text(root):
@@ -238,6 +246,9 @@ def main():
                          "Uses the --names list and $FORBIDDEN_NAMES; quiet and 0 when neither names anything.")
     ap.add_argument("--message", metavar="FILE", default=None,
                     help="instead of the tree, name-check a commit message file (the commit-msg hook); as --staged.")
+    ap.add_argument("--pushing-to", metavar="REMOTE", default=None,
+                    help="the remote (URL) a push goes to (the pre-push hook passes it): a name from $FORBIDDEN_NAMES that "
+                         "its main branch already holds as often in that file is a warning. Without it, a violation.")
     ap.add_argument("--strict", action="store_true",
                     help="fail if the name list is unavailable. Use on any push to main/CI.")
     a = ap.parse_args()
@@ -342,8 +353,8 @@ def main():
     if names:
         # a name kept in the environment can be one this repository published before it was guarded: refusing the tree
         # for it refuses every push, whatever the push holds, and protects nothing. Where the published file has the
-        # name at least as often it is listed, not refused; the push-range check still refuses every line that adds one
-        published, already = (published_text(root) if extra else None), []
+        # name at least as often, on the remote this push goes to, it is listed, not refused; the push-range check still refuses every line that adds one
+        published, already = (published_text(root, a.pushing_to) if extra and a.pushing_to else None), []
         for f in files:
             if f.suffix.lower() in BINARY_SUFFIXES:
                 continue
@@ -360,13 +371,13 @@ def main():
                 if n.startswith("$" + NAMES_VAR):
                     old = published(rel) if published else ""
                     if old and len(rx.findall(f"{rel}\n{old}")) >= len(rx.findall(text)):
-                        already.append(f"{rel} ({n})")
+                        already.append(f"{'(a path holding the name)' if rx.search(rel) else rel} ({n})")
                         continue
                     violations.append((f, f"names a name kept in the environment: {n!r}"))
                 else:
                     violations.append((f, f"names a third-party mod: {n!r}"))
         if already:
-            print(f"check-no-ip: WARNING — {len(already)} place(s) already published on the main branch hold a name kept in "
+            print(f"check-no-ip: WARNING — {len(already)} place(s) already published on the remote's main branch hold a name kept in "
                   f"the environment; not refused, and still public: {', '.join(already[:6])}"
                   + (f" and {len(already) - 6} more" if len(already) > 6 else ""))
         print(f"check-no-ip: name check ran against {len(names)} forbidden name(s)")

@@ -536,8 +536,9 @@ every name check, and a finding prints `$FORBIDDEN_NAMES #k`, never the name. Th
 installs check them, with the list, at every commit: the pre-commit hook on the staged lines
 (`check-no-ip.py --staged`) and a commit-msg hook on the message (`check-no-ip.py --message FILE`), both quiet when
 neither names anything; the pre-push hook then checks the tree and the pushed range. A file that already holds such a
-name on the published main branch is listed as a warning, not refused (refusing it would stop every push and protect
-nothing); a push that adds the name, there or anywhere else, is refused.
+name on the main branch of the remote being pushed to, read at that moment, is listed as a warning, not refused
+(refusing it would stop every push and protect nothing); a push that adds the name, there or anywhere else, is refused,
+and so is every such name when that remote cannot be read.
 
 In short -- what to ask, and the command it runs (the full detail is in the table after this one):
 

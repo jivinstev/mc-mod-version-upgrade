@@ -17,6 +17,7 @@ cat > .git/hooks/pre-push <<'HOOK'
 #!/usr/bin/env bash
 set -uo pipefail
 root="$(git rev-parse --show-toplevel)"
+push_url="${2:-}"   # git passes the remote's name and its URL
 pushes=""
 while read -r local_ref local_sha remote_ref remote_sha; do
   pushes="$pushes$local_sha $remote_sha"$'\n'
@@ -37,6 +38,7 @@ names="${FORBIDDEN_NAMES_FILE:-}"   # the environment wins; every agent working 
 names="${names/#\~/$HOME}"
 set -- --root "$root"
 [ -n "$names" ] && set -- "$@" --names "$names" --strict
+[ -n "$push_url" ] && set -- "$@" --pushing-to "$push_url"   # a guarded name already public THERE is no refusal
 . "$root/tools/python.sh" || exit 1   # python3 on Windows too
 python3 "$root/tools/check-no-ip.py" "$@" || {
   echo "pre-push: REFUSED — the IP gate failed. Nothing has been pushed." >&2

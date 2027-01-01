@@ -412,15 +412,15 @@ def regenerate_generated(repo, mc, trailer="", say=print, runner=None, log=None,
     if not changed:
         say(f"regenerate {mc}: {', '.join(paths)} already current")
         return [], None, None
-    r = g("commit", "-q", "-m", f"regenerate {', '.join(paths)} for {mc}\n\n" + "".join(f"{ln}\n" for ln in changed)
-          + (trailer or "\nMade by tools/fork-port.py regenerate_generated (.port/GENERATED.json)."),
-          "--", *(ln.split("\t")[-1] for ln in changed))
+    names = staged_names(repo, *paths)
+    r = commit_only(repo, f"regenerate {', '.join(paths)} for {mc}\n\n" + "".join(f"{ln}\n" for ln in changed)
+                    + (trailer or "\nMade by tools/fork-port.py regenerate_generated (.port/GENERATED.json)."), names)
     if r.returncode:
         g("reset", "-q")
         return [], None, f"the commit failed: {(r.stderr or r.stdout).strip()[-300:]}"
     c = g("rev-parse", "HEAD").stdout.strip()
     say(f"regenerate {mc}: committed {c[:12]} ({len(changed)} file(s))")
-    return [ln.split("\t")[-1] for ln in changed], c, None
+    return names, c, None
 
 
 def data_forms_after_merge(repo, mc, trailer="", say=print):
@@ -469,9 +469,9 @@ def data_forms_after_merge(repo, mc, trailer="", say=print):
         say(f"data forms {mc}: every merged data file is in {mc}'s form" + (f"; {len(refused)} refused, as before"
                                                                              if refused else ""))
         return [], refused, None
-    r = g("commit", "-q", "-m", f"data forms for {mc} after the authors' merge\n\n"
-          + "".join(f"{l}\n" for l in changed) + (trailer or "\nMade by tools/fork-port.py convert_data."),
-          "--", *(l.split("\t")[-1] for l in changed))
+    r = commit_only(repo, f"data forms for {mc} after the authors' merge\n\n"
+                    + "".join(f"{l}\n" for l in changed) + (trailer or "\nMade by tools/fork-port.py convert_data."),
+                    staged_names(repo, *mine))
     if r.returncode:
         say(f"data forms {mc}: the commit failed: {(r.stderr or r.stdout).strip()[-300:]}")
         return changed, refused, None
@@ -1045,8 +1045,29 @@ def dirty_beyond_records(repo, mc):
     2026-12-30: a merge-up gated green, then refused twice over its own COST.md, and the round blocked)."""
     r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
                        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
-    own = {f".port/{mc}/{n}" for n in RUN_OUTPUTS}
-    return [x[3:] for x in r.stdout.split("\0") if len(x) > 3 and x[3:] not in own]
+    return [x[3:] for x in r.stdout.split("\0") if len(x) > 3 and not run_record(x[3:], mc)]
+
+
+def run_record(path, mc):
+    """Is `path` a record a gate run wrote for version mc: .port/<mc>/<RUN_OUTPUTS>, or, in a repository of several
+    mods, one mod's own .port/<mc>/<mod>/GATES.md or GATES-RED.md?"""
+    parts = path.replace("\\", "/").split("/")
+    return parts[:2] == [".port", mc] and (len(parts) == 3 and parts[2] in RUN_OUTPUTS
+                                           or len(parts) == 4 and parts[3] in ("GATES.md", "GATES-RED.md"))
+
+
+def staged_names(repo, *paths):
+    """The staged paths under `paths`, as they are (git quotes a name outside ASCII in its plain output)."""
+    return [x for x in subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "--",
+                                       *paths], capture_output=True, text=True, encoding="utf-8",
+                                      errors="surrogateescape").stdout.split("\0") if x]
+
+
+def commit_only(repo, msg, names):
+    """Commit exactly the staged `names`, whatever else is staged; the names go by stdin, so neither a name outside
+    ASCII nor a long list (Windows' command line) can fail it."""
+    return subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg, "--pathspec-from-file=-", "--pathspec-file-nul"],
+                          input="\0".join(names), capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
 VERDICTS = ("ok", "not-ok")
 # REVIEW.md row kinds: stub / overlay / resources / renames are what review_items() requires a verdict on (a version
 # branch's `changed` file stands for a layer's `overlay`, and `deleted` names a file it lacks that its parent has:
@@ -4431,16 +4452,23 @@ def self_check_regenerate():
         (rec_ / "COST.md").write_text("one run\ntwo runs\n", encoding="utf-8")
         g("add", "-A")                                   # staged even: still no part of the commit
         (rec_ / "GATES-RED.md").write_text("red\n", encoding="utf-8")
-        changed, c, why = run()
-        expect(not why and c and g("show", "--format=", "--name-only", "HEAD").stdout.split()
-               == ["src/main/resources/precompiled/store.json"]
-               and {x[3:] for x in g("status", "--porcelain").stdout.splitlines()}
-               == {".port/1.21.10/COST.md", ".port/1.21.10/GATES-RED.md"},
+        (rec_ / "onemod").mkdir()                        # several mods: each one's own red record, new after a red run
+        (rec_ / "onemod/GATES-RED.md").write_text("red\n", encoding="utf-8")
+
+        def accented(r_, t_, l_):
+            (store / "caf\u00e9.json").write_text("{}\n", encoding="utf-8")
+            return runner(r_, t_, l_)
+        changed, c, why = run(runner=accented)
+        expect(not why and c and g("show", "--format=", "--name-only", "-z", "HEAD").stdout.strip("\0").split("\0") == changed
+               == ["src/main/resources/precompiled/caf\u00e9.json", "src/main/resources/precompiled/store.json"]
+               and {x[3:] for x in g("status", "--porcelain", "-uall").stdout.splitlines()}
+               == {".port/1.21.10/COST.md", ".port/1.21.10/GATES-RED.md", ".port/1.21.10/onemod/GATES-RED.md"},
                f"a gate run's uncommitted records do not stop the remake and are not committed with it: {changed} {why}")
         (repo / ".port/1.21.10/branch.txt").write_text("an edit\n", encoding="utf-8")
         expect(".port/1.21.10/branch.txt" in (run()[2] or ""), "any other uncommitted file there still stops it, named")
         (repo / ".port/1.21.10/branch.txt").unlink()
         (rec_ / "GATES-RED.md").unlink()
+        (rec_ / "onemod/GATES-RED.md").unlink()
         g("reset", "-q", "--hard")
         for bad, want in (({"generated": [{"paths": ["x/"], "gradle": ["--init-script=evil.gradle"]}]}, "not a Gradle task"),
                           ({"generated": [{"paths": ["x/"], "gradle": ["remake; rm -rf /"]}]}, "not a Gradle task"),
