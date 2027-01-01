@@ -9,6 +9,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/python.sh || exit 1   # python3 on Windows too
 ROOT="$PWD"
+# this machine's own guarded names are not these fixtures' (they copy LICENSE and templates): each case sets its own
+unset FORBIDDEN_NAMES
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
@@ -126,6 +128,25 @@ if [ "$r3" != 0 ] && ! printf '%s' "$pushed" | grep -qi zorblatt \
    && printf '%s' "$pout" | grep -q 'the push names a forbidden name' && ! printf '%s' "$pout" | grep -qi zorblatt; then
   echo "  PASS  pre-push: with only \$FORBIDDEN_NAMES, a --no-verify commit naming one is not pushed"; pass=$((pass+1))
 else echo "  FAIL  pre-push let an environment name through (exit $r3)"; fail=$((fail+1)); fi
+# a name this repository published before it was guarded: listed, never a refusal of every push; one more of it, another
+# remote, or a main branch the name was since taken out of (not fetched here) is refused
+H2="$G/two"; git init -q "$H2"; git -C "$H2" config core.autocrlf false; git init -q --bare "$G/pub.git"; git init -q --bare "$G/other.git"
+hq() { git -C "$H2" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+printf 'x\n' > "$H2/a.md"; hq add a.md; hq commit -q -m clean; clean="$(hq rev-parse HEAD)"
+printf 'by Zorblatt\n' > "$H2/a.md"; hq add a.md; hq commit -q -m base; hq remote add origin "$G/pub.git"
+envscan() { ( cd "$H2" && FORBIDDEN_NAMES="zorblatt" env -u FORBIDDEN_NAMES_FILE python3 "$ROOT/tools/check-no-ip.py" --root . "$@" 2>&1 ); }
+hq push -q origin HEAD:refs/heads/main; hq push -q "$G/other.git" "$clean:refs/heads/main"
+envscan >/dev/null; r0=$?                                         # no remote given: refused as before
+out="$(envscan --pushing-to "$G/pub.git")"; r1=$?
+envscan --pushing-to "$G/other.git" >/dev/null; r2=$?             # never public there
+envscan --pushing-to "$G/nowhere.git" >/dev/null; r3=$?           # cannot be read
+printf 'by Zorblatt\nand Zorblatt again\n' > "$H2/a.md"; envscan --pushing-to "$G/pub.git" >/dev/null; r4=$?
+printf 'by Zorblatt\n' > "$H2/a.md"; printf 'Zorblatt\n' > "$H2/b.md"; hq add b.md; envscan --pushing-to "$G/pub.git" >/dev/null; r5=$?
+hq rm -q --cached b.md; rm -f "$H2/b.md"
+git -C "$G/pub.git" update-ref refs/heads/main "$clean"; envscan --pushing-to "$G/pub.git" >/dev/null; r6=$?   # scrubbed since
+if [ "$r0$r1$r2$r3$r4$r5$r6" = 1011111 ] && printf '%s' "$out" | grep -q 'already published' && ! printf '%s' "$out" | grep -qi zorblatt; then
+  echo "  PASS  an environment name already public on the remote pushed to is listed; anything else is refused"; pass=$((pass+1))
+else echo "  FAIL  a published environment name: wanted 1011111, got $r0$r1$r2$r3$r4$r5$r6: $out"; fail=$((fail+1)); fi
 rm -rf "$G"
 
 echo "5. the VENDORED.tsv / SPDX gate"

@@ -287,7 +287,8 @@ re-merge here: git's own merge does it, with the rename rows applied as a tool.
      `cascade --repo DIR --apply-decisions FILE --gates ab` applies each one at every version that holds it, oldest
      first, clears the entries, logs them in `.port/DECISIONS.md`, merges up and writes the new plan; an answer that
      raises a new conflict higher up (rare) comes back as at most one follow-up issue. Run straight after `read-plan`
-     (the weekly round: no `--apply` before it), it runs this step's `--apply` first so each decision has its entry. A
+     (the weekly round: no `--apply` before it), it runs this step's `--apply` first so each decision has its entry;
+     that pass only merges, and each version is regenerated and gated once, with its decisions in. A
      `patch` with no diff -- read-plan's default for a decision nobody answered -- is what `--apply` does with it: the
      file stays merged without the authors' change and its entry open (the version not done); write the diff (in the
      port branch's names, from the entry or `CASCADE-PLAN.md`) or choose take/keep/content, and run it again.
@@ -505,7 +506,8 @@ it small, so the orchestration is a tool, which replaces the four rules above:
   library first) builds `round/STATE.json` -- or, when a head branch holds a saved round of the same plan (#417:
   `.port/ROUND-STATE.json`, a round another session started and stopped), adopts it as `round.py adopt` does, its
   agent jobs that were out back to pending for drive to hand out again (exit 3, nothing built, while that copy is under
-  an hour old; `--force` starts a new round): per fork and version, in ladder order, the steps below as typed items with
+  an hour old; `--force` starts a new round; a version not merged whose commits the other machine never pushed is done
+  again from its start, and the decisions file is written again from the saved plan): per fork and version, in ladder order, the steps below as typed items with
   their dependencies -- the library before its dependents, each version after the one below it cascaded (pipelined), the head
   before the versions. It also pins the round's Port CI kit (STATE.json `kit`: the newest published at init; #337):
   every `ci-check`, setup regeneration, re-pin render and `pr` workflow check runs against that kit, so a kit tagged

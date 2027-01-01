@@ -370,7 +370,7 @@ def regenerate_generated(repo, mc, trailer="", say=print, runner=None, log=None,
     hop's merge (fork-branches.py cascade, before the hop's gates) and before the round's gate run on every kind of fork,
     so a version never ships a store made from the code below it (weekly round 2026-12-02: five rungs' releases refused
     on a stale precompiled store until a hand PR regenerated it). Nothing declared: nothing runs. Never on a tree with
-    uncommitted changes. The build's pinned jars go into ~/.m2 first (a version branch's port_jar.* pins, a head's
+    uncommitted changes, but for a gate run's own records (dirty_beyond_records), which the commit leaves out. The build's pinned jars go into ~/.m2 first (a version branch's port_jar.* pins, a head's
     workflow pins: layer-deps.py), as before any local build. runner(repo, tasks, log) -> exit code (default:
     tools/port_gates.py gradle).
     -> (changed paths, the commit or None, None) or ([], None, why) when it could not run or a task failed."""
@@ -381,8 +381,9 @@ def regenerate_generated(repo, mc, trailer="", say=print, runner=None, log=None,
     if not ents:
         return [], None, None
     g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")
-    if g("status", "--porcelain").stdout.strip():
-        return [], None, "the working tree has uncommitted changes"
+    dirty = dirty_beyond_records(repo, mc)
+    if dirty:
+        return [], None, f"the working tree has uncommitted changes: {', '.join(dirty[:4])}"
     if pins:
         ld = load("layer_deps_regen", "layer-deps.py")
         try:
@@ -407,18 +408,19 @@ def regenerate_generated(repo, mc, trailer="", say=print, runner=None, log=None,
             return [], None, f"./gradlew {' '.join(e['gradle'])} exited {rc} (log: {log})"
         paths += e["paths"]
     g("add", "-A", "--", *paths)
-    changed = [ln for ln in g("diff", "--cached", "--name-status").stdout.splitlines() if ln]
+    changed = [ln for ln in g("diff", "--cached", "--no-renames", "--name-status", "--", *paths).stdout.splitlines() if ln]
     if not changed:
         say(f"regenerate {mc}: {', '.join(paths)} already current")
         return [], None, None
-    r = g("commit", "-q", "-m", f"regenerate {', '.join(paths)} for {mc}\n\n" + "".join(f"{ln}\n" for ln in changed)
-          + (trailer or "\nMade by tools/fork-port.py regenerate_generated (.port/GENERATED.json)."))
+    names = staged_names(repo, *paths)
+    r = commit_only(repo, f"regenerate {', '.join(paths)} for {mc}\n\n" + "".join(f"{ln}\n" for ln in changed)
+                    + (trailer or "\nMade by tools/fork-port.py regenerate_generated (.port/GENERATED.json)."), names)
     if r.returncode:
         g("reset", "-q")
         return [], None, f"the commit failed: {(r.stderr or r.stdout).strip()[-300:]}"
     c = g("rev-parse", "HEAD").stdout.strip()
     say(f"regenerate {mc}: committed {c[:12]} ({len(changed)} file(s))")
-    return [ln.split("\t")[-1] for ln in changed], c, None
+    return names, c, None
 
 
 def data_forms_after_merge(repo, mc, trailer="", say=print):
@@ -428,10 +430,12 @@ def data_forms_after_merge(repo, mc, trailer="", say=print):
     1.21.2+, a 1.21 entity predicate on 26.2). What changed is committed on its own, "data forms for <mc> after the
     authors' merge"; what a converter refused, of the files the last merge brought in, is listed in
     .port/<mc>/DATA-FORMS.md (rewritten each run, removed when nothing is refused), so a second run on the same tree
-    commits nothing. Never run on a tree with uncommitted changes. -> (changed paths, refused, the commit or None)"""
+    commits nothing. Never run on a tree with uncommitted changes, but for a gate run's own records
+    (dirty_beyond_records). -> (changed paths, refused, the commit or None)"""
     repo = pathlib.Path(repo)
-    if subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8").stdout.strip():
-        say(f"data forms {mc}: skipped: the working tree has uncommitted changes")
+    dirty = dirty_beyond_records(repo, mc)
+    if dirty:
+        say(f"data forms {mc}: skipped: the working tree has uncommitted changes: {', '.join(dirty[:4])}")
         return [], [], None
     rec = repo / ".port" / mc
     rd = lambda n: (rec / n).read_text(encoding="utf-8", errors="replace") if (rec / n).is_file() else ""
@@ -458,14 +462,16 @@ def data_forms_after_merge(repo, mc, trailer="", say=print):
         report.unlink()
     g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")
     rel = f".port/{mc}/{DATA_FORMS_REPORT}"
-    g("add", "-A", "--", "src/main/resources", *([rel] if report.is_file() or g("ls-files", "--", rel).stdout else []))
-    changed = [l for l in g("diff", "--cached", "--name-status").stdout.splitlines() if l]
+    mine = ["src/main/resources", *([rel] if report.is_file() or g("ls-files", "--", rel).stdout else [])]
+    g("add", "-A", "--", *mine)
+    changed = [l for l in g("diff", "--cached", "--no-renames", "--name-status", "--", *mine).stdout.splitlines() if l]
     if not changed:
         say(f"data forms {mc}: every merged data file is in {mc}'s form" + (f"; {len(refused)} refused, as before"
                                                                              if refused else ""))
         return [], refused, None
-    r = g("commit", "-q", "-m", f"data forms for {mc} after the authors' merge\n\n"
-          + "".join(f"{l}\n" for l in changed) + (trailer or "\nMade by tools/fork-port.py convert_data."))
+    r = commit_only(repo, f"data forms for {mc} after the authors' merge\n\n"
+                    + "".join(f"{l}\n" for l in changed) + (trailer or "\nMade by tools/fork-port.py convert_data."),
+                    staged_names(repo, *mine))
     if r.returncode:
         say(f"data forms {mc}: the commit failed: {(r.stderr or r.stdout).strip()[-300:]}")
         return changed, refused, None
@@ -1028,6 +1034,40 @@ NOT_JAR_FILES = frozenset(REVIEW_OUTPUTS) | {"STUBS.json", "BEHAVIOUR.json", "IN
 # records matched by their path from the repository root, not their name: the fork's README (a README under src/ is
 # jar content). A change to one makes neither gates nor a review stale.
 ROOT_RECORDS = ("README.md",)
+# what a gate run itself writes into .port/<t>/ (fork-branches.py RUN_OUTPUT_NAMES, the same list: its self-check)
+RUN_OUTPUTS = tuple(n for n in REVIEW_OUTPUTS if n not in ("BEHAVIOUR.json", "KNOWN-ISSUES.json"))
+
+
+def dirty_beyond_records(repo, mc):
+    """The uncommitted paths of `repo`'s checkout (untracked ones included) that are not records a gate run wrote into
+    .port/<mc>/. fork-port.py appends its cost record after every run and leaves it uncommitted, so a step that
+    refuses an unclean tree and runs after a gate run must not read that record as somebody's edit (weekly round
+    2026-12-30: a merge-up gated green, then refused twice over its own COST.md, and the round blocked)."""
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
+                       capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+    return [x[3:] for x in r.stdout.split("\0") if len(x) > 3 and not run_record(x[3:], mc)]
+
+
+def run_record(path, mc):
+    """Is `path` a record a gate run wrote for version mc: .port/<mc>/<RUN_OUTPUTS>, or, in a repository of several
+    mods, one mod's own .port/<mc>/<mod>/GATES.md or GATES-RED.md?"""
+    parts = path.replace("\\", "/").split("/")
+    return parts[:2] == [".port", mc] and (len(parts) == 3 and parts[2] in RUN_OUTPUTS
+                                           or len(parts) == 4 and parts[3] in ("GATES.md", "GATES-RED.md"))
+
+
+def staged_names(repo, *paths):
+    """The staged paths under `paths`, as they are (git quotes a name outside ASCII in its plain output)."""
+    return [x for x in subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--no-renames", "--name-only", "-z", "--",
+                                       *paths], capture_output=True, text=True, encoding="utf-8",
+                                      errors="surrogateescape").stdout.split("\0") if x]
+
+
+def commit_only(repo, msg, names):
+    """Commit exactly the staged `names`, whatever else is staged; the names go by stdin, so neither a name outside
+    ASCII nor a long list (Windows' command line) can fail it."""
+    return subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg, "--pathspec-from-file=-", "--pathspec-file-nul"],
+                          input="\0".join(names), capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
 VERDICTS = ("ok", "not-ok")
 # REVIEW.md row kinds: stub / overlay / resources / renames are what review_items() requires a verdict on (a version
 # branch's `changed` file stands for a layer's `overlay`, and `deleted` names a file it lacks that its parent has:
@@ -4404,6 +4444,32 @@ def self_check_regenerate():
         (repo / "Code.java").write_text("dirty\n", encoding="utf-8")
         expect("uncommitted" in (run()[2] or ""), "a dirty tree: never regenerated over")
         g("checkout", "--", "Code.java")
+        # a gate run's own records (fork-port.py appends COST.md and leaves it) are no edit: remade, left out of the commit
+        rec_ = repo / ".port/1.21.10"
+        rec_.mkdir(exist_ok=True)
+        (rec_ / "COST.md").write_text("one run\n", encoding="utf-8")
+        g("add", "-A"); g("commit", "-qm", "a cost record")
+        (rec_ / "COST.md").write_text("one run\ntwo runs\n", encoding="utf-8")
+        g("add", "-A")                                   # staged even: still no part of the commit
+        (rec_ / "GATES-RED.md").write_text("red\n", encoding="utf-8")
+        (rec_ / "onemod").mkdir()                        # several mods: each one's own red record, new after a red run
+        (rec_ / "onemod/GATES-RED.md").write_text("red\n", encoding="utf-8")
+
+        def accented(r_, t_, l_):
+            (store / "caf\u00e9.json").write_text("{}\n", encoding="utf-8")
+            return runner(r_, t_, l_)
+        changed, c, why = run(runner=accented)
+        expect(not why and c and g("show", "--format=", "--name-only", "-z", "HEAD").stdout.strip("\0").split("\0") == changed
+               == ["src/main/resources/precompiled/caf\u00e9.json", "src/main/resources/precompiled/store.json"]
+               and {x[3:] for x in g("status", "--porcelain", "-uall").stdout.splitlines()}
+               == {".port/1.21.10/COST.md", ".port/1.21.10/GATES-RED.md", ".port/1.21.10/onemod/GATES-RED.md"},
+               f"a gate run's uncommitted records do not stop the remake and are not committed with it: {changed} {why}")
+        (repo / ".port/1.21.10/branch.txt").write_text("an edit\n", encoding="utf-8")
+        expect(".port/1.21.10/branch.txt" in (run()[2] or ""), "any other uncommitted file there still stops it, named")
+        (repo / ".port/1.21.10/branch.txt").unlink()
+        (rec_ / "GATES-RED.md").unlink()
+        (rec_ / "onemod/GATES-RED.md").unlink()
+        g("reset", "-q", "--hard")
         for bad, want in (({"generated": [{"paths": ["x/"], "gradle": ["--init-script=evil.gradle"]}]}, "not a Gradle task"),
                           ({"generated": [{"paths": ["x/"], "gradle": ["remake; rm -rf /"]}]}, "not a Gradle task"),
                           ({"generated": [{"paths": ["../outside/"], "gradle": ["remake"]}]}, "inside it"),
@@ -4418,7 +4484,7 @@ def self_check_regenerate():
             expect(why and want in why and not c and not calls, f"a malformed declaration is refused, nothing run: {bad} {why}")
         # a version's own declaration wins over the head's
         (repo / ".port/GENERATED.json").write_text(json.dumps(spec), encoding="utf-8")
-        (repo / ".port/1.21.10").mkdir()
+        (repo / ".port/1.21.10").mkdir(exist_ok=True)
         (repo / ".port/1.21.10/GENERATED.json").write_text(json.dumps(
             {"generated": [{"paths": ["src/main/resources/precompiled/"], "gradle": [":mod:remakeStore121"]}]}), encoding="utf-8")
         g("add", "-A"); g("commit", "-qm", "per-version")

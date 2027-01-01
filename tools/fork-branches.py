@@ -3424,9 +3424,9 @@ RUN_OUTPUT_NAMES = ("GATES.md", "GATES-RED.md", "RESIDUE.md", "COST.md", "TEST-I
 
 
 def run_output(path, t):
-    """Is `path` one of the records a fork-port.py run writes into version t's .port/<t>/ (never jar content)?"""
-    return path.replace("\\", "/").startswith(f"{REC}/{t}/") and path.rsplit("/", 1)[-1] in RUN_OUTPUT_NAMES \
-        and path.count("/") == 2
+    """Is `path` one of the records a fork-port.py run writes into version t's .port/<t>/ (never jar content)? One rule
+    with the steps that refuse an unclean tree: fork-port.py run_record."""
+    return fp().run_record(path, t)
 
 
 def run_gates(work, t, gates, say=print, untaken_ok=None):
@@ -3667,7 +3667,8 @@ def port_ref_refused(repo, tip, name, first, upstream=None):
 
 
 def cascade(repo, spec, gates="ab", dry_run=False, say=print, runner=None, mode=None, budget=DEFAULT_BUDGET_LINES,
-            out_dir=None, port_ref=None, upstream=None, _guarded=False, untaken_ok=None, head_merge=None, reuse_ab=False):
+            out_dir=None, port_ref=None, upstream=None, _guarded=False, untaken_ok=None, head_merge=None, reuse_ab=False,
+            defer_gates=None):
     """`FROM..TO`: merge FROM's branch into the next branch up TO's chain, then that one into the next, ... up to TO,
     running the no-model gates on each branch a merge changed. FROM is a version or the port branch (its name, or
     `port`). Pushes nothing.
@@ -3682,6 +3683,8 @@ def cascade(repo, spec, gates="ab", dry_run=False, say=print, runner=None, mode=
     port branch's tip -- a fix made on a branch cut from what the versions took, so none of the head's untaken authors'
     code goes with it (port_ref_refused). A cascade FROM a version branch carries only what that branch took (each
     merge's port commit is its merge-base with the port branch), never the head's untaken code.
+    defer_gates (apply_decisions' first pass; text saying why): merge only. Nothing is regenerated or gated; each merge
+    is recorded as ungated, so the pass after the decisions regenerates and gates it once, with the authors' code in.
     -> 0, 1 (stopped), 2 (bad input)."""
     repo = pathlib.Path(repo).resolve()
     try:
@@ -3807,6 +3810,10 @@ def cascade(repo, spec, gates="ab", dry_run=False, say=print, runner=None, mode=
         fp().data_forms_after_merge(work, t, TRAILER, say=lambda x: say(f"fork-branches: cascade: {t}: {x}"))
         # #368: the files the fork's build generates from its code (.port/GENERATED.json), remade from the merged tree
         # and committed on their own before the gates: a store kept from the version below is stale against this merge
+        if defer_gates:
+            mark_ungated(repo, t, git(work, "rev-parse", "HEAD").stdout.strip(), defer_gates)
+            rows.append((t, "merged, not gated yet", defer_gates))
+            continue
         if mode != "plan-run":
             _c, _commit, rwhy = fp().regenerate_generated(work, t, TRAILER, say=lambda x: say(f"fork-branches: cascade: {t}: {x}"))
             if rwhy:
@@ -4079,7 +4086,8 @@ def apply_decisions(repo, path, gates="ab", say=print, budget=DEFAULT_BUDGET_LIN
     .port/DECISIONS.md, one commit per version; then the cascade --apply over the range, which merges the commits up
     and writes the new plan (a new decision it raises goes into a follow-up ISSUE.md). Pushes nothing. -> exit code.
     Run straight after read-plan (no earlier --apply): an answer no REMERGE.json entry holds yet makes it run the
-    cascade --apply first, so every decision has its entry. A `patch` with no diff (read-plan's default for a decision
+    cascade --apply first, so every decision has its entry; that first pass merges only, and the merge is regenerated and
+    gated once, after the decisions are applied. A `patch` with no diff (read-plan's default for a decision
     the fixer has not written yet) is what --apply itself does with it: the file stays merged without the authors'
     change, its entry open, the version not done, until the fixer answers it with the diff (or take/keep/content).
     to: ONE hop of the block's range, the version below `to` into `to`, and only the answers `to` holds (the round's
@@ -4158,8 +4166,12 @@ def apply_decisions(repo, path, gates="ab", say=print, budget=DEFAULT_BUDGET_LIN
     if first:
         say(f"fork-branches: --apply-decisions: {len(set(answers) - held())} answer(s) with no REMERGE.json entry yet "
             "(no earlier --apply): running cascade --apply first")
+        # merge only: until the decisions are in, a decided file is the version's own, without the authors' code that the
+        # files merged around it call, so a build or gate run here is red for a reason the plan already answers (weekly
+        # rounds 2026-12-23 and 2026-12-30: fixers rewrote by hand what the decisions held). The pass below gates it
         rc0 = cascade(repo, spec, gates, say=say, mode="apply", budget=budget, out_dir=out_dir, runner=runner,
-                      untaken_ok=untaken_ok)
+                      untaken_ok=untaken_ok,
+                      defer_gates="the plan's decisions are applied first" if gates != "none" else None)
         if rc0:
             say("fork-branches: --apply-decisions: the cascade --apply stopped; no decision applied"); return rc0
     done_ids, failed, waiting = set(), [], []
@@ -6233,6 +6245,73 @@ def _check_regenerate_parent(expect):
                 m.regenerate_generated = real
 
 
+def _check_decisions_before_gates(expect):
+    """cascade --apply-decisions on a version not merged yet (the round's mergeup step): the plan's decisions are in
+    before anything is regenerated or gated, and the one gate run's own uncommitted record blocks nothing after it
+    (weekly round 2026-12-30: the build failed on the authors' code the plan held, then the remake refused the gate
+    run's COST.md, twice, and the round blocked)."""
+    em, pl = ("src/main/java/com/example/mod/ExampleMod.java", "src/main/java/com/example/mod/Plain.java")
+    with tempfile.TemporaryDirectory() as d:
+        r, g, _run = _migrated_fixture(d)
+        vs = ("1.21.3", "1.21.4", "1.21.5")
+        spec = {"generated": [{"paths": ["gen/"], "gradle": ["remakeStore"]}]}
+        for v in vs:
+            w, _w = worktree_for(r, v)
+            (w / ".port").mkdir(exist_ok=True)
+            (w / ".port/GENERATED.json").write_text(json.dumps(spec) + "\n", encoding="utf-8")
+            (w / "gen").mkdir(exist_ok=True)
+            (w / "gen/store.txt").write_text("v = 1\n", encoding="utf-8")
+            (w / f".port/{v}/COST.md").write_text("# Cost\n", encoding="utf-8")
+            git(w, "add", "-A", check=True); git(w, "commit", "-qm", "the generated store", check=True)
+        w5, _w = worktree_for(r, "1.21.5")
+        _hand(w5, {em: ("Thing t;", "Thing t; int h5;")}, "1.21.5 hand change")
+        _authors(r, g, {em: ("Thing t;", "Thing t; int AUTHORS_FIX;"), pl: ("int v = 1;", "int v = 2;")}, "authors")
+        pdir = pathlib.Path(d) / "plan"
+        _quiet(cascade, r, "neoforge-1.21.1..1.21.5", mode="plan", out_dir=pdir)
+        plan = json.loads((pdir / "CASCADE-PLAN.json").read_text(encoding="utf-8"))
+        ids = [x["id"] for x in plan["decisions"] if x["file"] == em]
+        dec = pathlib.Path(d) / "o__lib.decisions.json"
+        dec.write_text(json.dumps({"range": "neoforge-1.21.1..1.21.5", "decisions": [
+            {"id": i, "file": em, "choice": "take", "by": "plan", "reason": "theirs"} for i in ids]}), encoding="utf-8")
+        builds, runs = [], []
+
+        def compiles(w_):       # Plain's new code calls what ExampleMod's authors' change adds
+            return b"AUTHORS_FIX" in (pathlib.Path(w_) / em).read_bytes()
+
+        def fake(w_, tasks, log_):
+            builds.append(compiles(w_))
+            if not builds[-1]:
+                return 1
+            (pathlib.Path(w_) / "gen/store.txt").write_text("v = 2\n", encoding="utf-8")
+            return 0
+
+        def gates_(w_, t_, g_, s_=print):
+            runs.append((t_, compiles(w_)))
+            with open(pathlib.Path(w_) / f".port/{t_}/COST.md", "a", encoding="utf-8") as f_:
+                f_.write("\n## fork-port.py run\n")          # fork-port.py's cost stage: appended, never committed
+            return 17 if runs[-1][1] else 12
+        m = fp()
+        real = m.regenerate_generated
+        m.regenerate_generated = lambda *a_, **k_: real(*a_, **dict(k_, runner=fake, pins=False))
+        try:
+            for v in vs:
+                rc, out = _quiet(apply_decisions, r, dec, "ab", out_dir=pdir, runner=gates_, to=v)
+                expect(rc == 0, f"THE MEASURED CASE: --apply-decisions --to {v} goes green in one command: {out[-900:]}")
+            tip = ref_files(r, resolve_branch(r, "neoforge-1.21.5"))
+            expect(len(ids) == 1 and runs == [(v, True) for v in vs] and all(builds) and not ungated(r)
+                   and b"AUTHORS_FIX" in tip[em] and tip["gen/store.txt"] == b"v = 2\n",
+                   f"each version is built and gated once, with the decisions in: {runs} {builds} {ungated(r)}")
+            # the gate run's record is still uncommitted there; the next authors' change goes up over it
+            expect(git(w5, "status", "--porcelain").stdout.split()[-1:] == [".port/1.21.5/COST.md"], "control: COST.md is dirty")
+            _authors(r, g, {pl: ("int v = 2;", "int v = 3;")}, "authors: v = 3")
+            rc, out = _quiet(cascade, r, "port..1.21.5", "ab", runner=gates_)
+            files = git(r, "log", "-1", "--format=", "--name-only", "neoforge-1.21.5").stdout
+            expect(rc == 0 and "uncommitted changes" not in out and "COST.md" not in files,
+                   f"a later merge-up over that record: remade, and the record in no commit of it: {out[-600:]} {files}")
+        finally:
+            m.regenerate_generated = real
+
+
 def _check_ungated_rerun(expect):
     """A cascade stopped red at a version leaves the merge on its branch; the next run gates it instead of calling it
     up to date, and once it is green the run after says up to date and gates nothing."""
@@ -7588,6 +7667,7 @@ def _check_prerelease_pin(expect):
     names = {e.value for n in ast.parse((ROOT / "tools/ci-gates.py").read_text(encoding="utf-8")).body
              if isinstance(n, ast.Assign) and any(getattr(x, "id", "") == "GATE_OUTPUTS" for x in n.targets)
              for e in getattr(n.value, "elts", [])}
+    expect(set(RUN_OUTPUT_NAMES) == set(fp().RUN_OUTPUTS), "RUN_OUTPUT_NAMES is fork-port.py's RUN_OUTPUTS")
     expect(set(RUN_OUTPUT_NAMES) <= names, f"RUN_OUTPUT_NAMES are all ci-gates.py GATE_OUTPUTS: {set(RUN_OUTPUT_NAMES) - names}")
 
 
@@ -9259,6 +9339,7 @@ def self_check():
         _check_ungated_rerun(expect)
         _check_regenerate(expect)
         _check_regenerate_parent(expect)
+        _check_decisions_before_gates(expect)
         _check_ab_reuse(expect)
         _check_check_done_rows(expect)
         _check_ci_check(expect)
