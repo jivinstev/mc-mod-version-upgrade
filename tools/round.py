@@ -5517,12 +5517,80 @@ def age_seconds(stamp):
     return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
 
 
+# the steps that leave commits on a version's local branch (or answers in the round directory) until its PR pushes them
+LOCAL_WORK = ("decisions", "upstream", "authors", "mergeup", "resync", "sync", "reconcile", "adopt", "backlog", "lowest",
+              "bump", "repin", "repin-head", "fix", "setup")
+
+
+def requeue_lost(data, out=print):
+    """Adopting a round another machine started: that machine's commits exist here only once pushed. A version not
+    merged yet whose finished steps worked on its branch is, in this clone, one of three: pushed as the round's work
+    branch (the local branch is brought up to it: nothing to redo), already ahead of origin here (the same clone), or
+    lost -- then every finished step of it goes back to pending, and the fork's closing steps with it. Trusted as
+    `ok`, a lost merge-up sent its version on without the authors' code (weekly round 2026-12-30: five merge-ups
+    recorded ok, none of them pushed when the machine went). -> the versions sent back, `name@version`."""
+    st, lost = State("", data), []
+    for it in [x for x in st.items if x["step"] == "merge" and x["status"] not in ("ok", "skipped") and x.get("version")]:
+        seg = [x for x in st.items if x["fork"] == it["fork"] and x["version"] == it["version"] and not x.get("final")]
+        if not any(x["status"] == "ok" and x["step"] in LOCAL_WORK for x in seg):
+            continue
+        d, local, base = st.fork(it["fork"])["dir"], branch_of(st, it), base_of(st, it)
+        work = f"keep-current/{data['date']}" + (f"-{it['version']}" if is_vb(st, it) else "")
+        git(d, "fetch", "-q", "origin")
+        has = lambda ref: git(d, "rev-parse", "--verify", "--quiet", ref).returncode == 0
+        new = lambda ref: has(ref) and git(d, "rev-list", "-1", f"origin/{base}..{ref}").stdout.strip()
+        if new(f"refs/heads/{local}"):
+            continue
+        if new(f"refs/remotes/origin/{work}"):
+            wt = worktree_of(d, local)
+            r = (git(wt, "merge", "-q", "--ff-only", f"origin/{work}") if wt
+                 else git(d, "branch", "-q", "-f", "--no-track", local, f"origin/{work}"))
+            if r.returncode == 0:
+                out(f"round: {it['id'].split(':')[0]}: its work is on origin/{work}: {local} brought up to it")
+                continue
+        for x in seg:
+            if x["status"] in ("ok", "skipped"):
+                x.update(status="pending", result={}, note=f"adopted from another machine: {local}'s commits were never "
+                                                           "pushed and are not in this clone: done again")
+        for x in st.items:
+            if x.get("final") and x["fork"] == it["fork"] and x["status"] in ("ok", "skipped"):
+                x.update(status="pending", result={}, note=f"re-queued: {it['id'].split(':')[0]} is done again")
+        lost.append(it["id"].split(":")[0])
+    if lost:
+        out(f"round: not pushed when the other machine went, so done again here: {', '.join(lost)}")
+    return lost
+
+
+def restore_decisions(data, rdir, frozen, out=print):
+    """Adopting a round: the plan's decisions file (read-plan --decisions-dir wrote it, the decisions job then put each
+    `patch`'s diff into it) was only on the other machine. Written again here from the frozen plan where it is missing;
+    and where an answer a merge-up still has to apply is a `patch` with no diff, the fork's decisions job is done
+    again: recorded ok, the merge-ups would leave every such file without the authors' change."""
+    st = State("", data)
+    for f in (frozen or {}).get("forks", []):
+        cas = f.get("cascade") or {}
+        job = next((x for x in st.items if x["fork"].lower() == f["repo"].lower() and x["step"] == "decisions"), None)
+        if not job or not cas.get("decisions") or f.get("head_cascade") is False:
+            continue
+        p = pathlib.Path(rdir) / "round/decisions" / (job["fork"].replace("/", "__") + ".decisions.json")
+        if not p.is_file():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(cas, indent=1) + "\n", encoding="utf-8")
+        todo = {x["version"] for x in st.items if x["fork"] == job["fork"] and x["step"] == "mergeup" and x["status"] != "ok"}
+        empty = [d_["id"] for d_ in json.loads(p.read_text(encoding="utf-8")).get("decisions", [])
+                 if d_.get("choice") == "patch" and not d_.get("patch") and todo & set(d_.get("versions") or todo)]
+        if empty and job["status"] in ("ok", "skipped"):
+            job.update(status="pending", result={}, note="adopted from another machine: its decisions file is not here")
+            out(f"round: {job['id']}: {len(empty)} decision(s) have no diff here: written again")
+
+
 def cmd_adopt(a, out=print):
     """#357: a round another session started, adopted here from the copy its driver saved on the state home's head
     branch: refused while that copy was updated within ADOPT_STALE (another driver may still be running it), and when
     the plan or the forks given differ from it. The state is restored into this session's round/ with the clones given
-    here (each fork's `dir`, the round directory), its running items put back as interrupted, the lease taken (the
-    copy saved again from here) -- then exactly what `resume` does."""
+    here (each fork's `dir`, the round directory), its running items put back as interrupted, a version whose commits
+    were lost with that machine put back to its start (requeue_lost) and its decisions file restored, the lease taken (the copy saved again from
+    here) -- then exactly what `resume` does."""
     rdir = pathlib.Path(a.round_dir).resolve()
     sp = rdir / STATE_DEFAULT if a.round_dir not in (".", "") or not a.state else pathlib.Path(a.state).resolve()
     if sp.exists():
@@ -5580,6 +5648,8 @@ def cmd_adopt(a, out=print):
             for k in ("pid", "host", "pstart"):
                 it.pop(k, None)
             it["note"] = f"adopted from {rec.get('host')}: interrupted there; " + (it.get("note") or "")[:1000]
+    requeue_lost(data, out)
+    restore_decisions(data, rdir, frozen, out)
     data["adopted"] = {"at": now(), "from_host": rec.get("host"), "from_updated_at": rec.get("updated_at"),
                        "home": f"{home[0]}:{home[1]}"}
     sp.parent.mkdir(parents=True, exist_ok=True)
@@ -9901,6 +9971,63 @@ def self_check_settings_state(expect):
                f"#357: adopt refuses a fresh state and another plan, then restores a stale one with this clone, the "
                f"lost step re-queued, the lease taken, and resumes: {rc_fresh} {rc_plan} {rc_ok} {rel2} {buf[-3:]}")
         expect(cmd_adopt(ad(), lambda *_: None) == 2, "#357: adopt refuses over a round this session already has")
+        # the lost machine's commits: a merge-up recorded ok is done again unless its branch was pushed or is here
+        lo = repo("lostfork", "neoforge-1.21.1", {"A.java": "class A {}\n"})
+        for v_ in ("1.21.3", "1.21.4", "1.21.5", "1.21.8"):
+            git(lo, "branch", "-q", f"neoforge-{v_}", check=True)
+        lb = bare_of(lo, "lostfork")
+        git(lo, "push", "-q", "origin", "--all", check=True)
+
+        def ahead(v_, to):
+            t_ = git(lo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"merged into {v_}", check=True).stdout.strip()
+            git(lo, "push", "-q", "origin", f"{t_}:refs/heads/{to}", check=True) if to else None
+            return t_
+        t3 = ahead("1.21.3", "keep-current/2026-12-02-1.21.3")
+        lc = tmp / "lostclone"
+        git(tmp, "clone", "-q", str(lb), str(lc), check=True)
+        mk = lambda v_, step_, status_, **k_: dict({"id": f"lf@{v_}:{step_}", "fork": "o/lf", "version": v_, "step": step_,
+                                                    "kind": "tool", "arg": "", "status": status_, "deps": [], "dirs": [],
+                                                    "result": {"x": 1}}, **k_)
+        data_ = {"date": "2026-12-02", "forks": {"o/lf": {"name": "lf", "kind": "branches", "base": "1.21.1",
+                                                          "head": "neoforge-1.21.1", "dir": str(lc)}},
+                 "items": [mk("1.21.3", "mergeup", "ok"), mk("1.21.3", "merge", "pending"),
+                           mk("1.21.4", "mergeup", "ok"), mk("1.21.4", "review", "ok"), mk("1.21.4", "fix", "skipped"),
+                           mk("1.21.4", "merge", "pending"), mk("1.21.5", "mergeup", "ok"), mk("1.21.5", "merge", "ok"),
+                           mk("1.21.8", "mergeup", "blocked"), mk("1.21.8", "merge", "pending"),
+                           mk("1.21.1", "ledger", "ok", final=True)]}
+        said_ = []
+        got_ = requeue_lost(data_, said_.append)
+        by_ = {x["id"]: x["status"] for x in data_["items"]}
+        expect(got_ == ["lf@1.21.4"] and by_["lf@1.21.4:mergeup"] == by_["lf@1.21.4:review"] == by_["lf@1.21.4:fix"]
+               == by_["lf@1.21.1:ledger"] == "pending" and by_["lf@1.21.3:mergeup"] == by_["lf@1.21.5:mergeup"] == "ok"
+               and by_["lf@1.21.8:mergeup"] == "blocked"
+               and git(lc, "rev-parse", "neoforge-1.21.3").stdout.strip() == t3,
+               f"THE MEASURED CASE: an unpushed version is done again; a pushed one continues from its work branch; a "
+               f"merged one and a blocked one stay: {got_} {by_} {said_}")
+        for x in data_["items"]:
+            x.update(status="ok" if x["step"] == "mergeup" else x["status"])
+        git(lc, "branch", "-q", "--no-track", "neoforge-1.21.4", "origin/neoforge-1.21.4", check=True)
+        expect("lf@1.21.4" in requeue_lost(data_, lambda *_: None), "a local branch with nothing new is no evidence of the work")
+        next(x for x in data_["items"] if x["id"] == "lf@1.21.4:mergeup")["status"] = "ok"
+        git(lc, "branch", "-q", "-f", "neoforge-1.21.4", "neoforge-1.21.3", check=True)
+        expect("lf@1.21.4" not in requeue_lost(data_, lambda *_: None), "the work here in this clone: kept")
+        # the decisions file the other machine held: restored from the frozen plan, its diffs written again when needed
+        fz_ = {"forks": [{"repo": "o/lf", "head_cascade": True, "cascade": {"range": "neoforge-1.21.1..1.21.8", "decisions": [
+            {"id": "aa", "file": "A.java", "choice": "patch", "versions": ["1.21.8"]}]}}]}
+        dj = mk("1.21.3", "decisions", "ok")
+        d2_ = dict(data_, items=[dj, *data_["items"]])
+        rdd = tmp / "rd-dec"
+        restore_decisions(d2_, rdd, fz_, lambda *_: None)
+        pd_ = rdd / "round/decisions/o__lf.decisions.json"
+        got_ = dj["status"]
+        full = json.loads(pd_.read_text(encoding="utf-8"))
+        full["decisions"][0]["patch"] = "--- a\n"
+        pd_.write_text(json.dumps(full), encoding="utf-8")
+        dj["status"] = "ok"
+        restore_decisions(d2_, rdd, fz_, lambda *_: None)
+        expect(got_ == "pending" and dj["status"] == "ok" and json.loads(pd_.read_text(encoding="utf-8")) == full
+               and full["range"] == "neoforge-1.21.1..1.21.8",
+               f"adopt: a missing decisions file is the frozen plan's, its job done again; a complete one is kept: {got_}")
         # #417: init finds this plan's saved round and adopts it (here refused: the lease just taken is fresh) instead
         # of building a new state; another plan's frozen input finds none
         fz3 = tmp / "frozen-417.json"
